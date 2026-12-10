@@ -1132,12 +1132,119 @@ test.describe("flight-deck 3D model boxes", () => {
     await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
   });
 
+  test("fit fills the view with the box plan, below the toolbar, and box labels never overlap", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Group boxes by").selectOption("workstream");
+    await page.getByLabel("Floors").selectOption("status");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    // The fit is a 600ms camera move after the layout settles.
+    await page.waitForTimeout(1000);
+
+    const framing = await canvas3d.evaluate((element) => {
+      type Box = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+        __flightDeck3dBoxes: { boxes: Box[] };
+      };
+      const points = host.__flightDeck3dBoxes.boxes.flatMap((box) => [-0.5, 0.5].flatMap((dx) => [-0.5, 0.5].flatMap((dy) => [-0.5, 0.5].map((dz) =>
+        host.__flightDeck3d.graph2ScreenCoords(box.center.x + dx * box.size.x, box.center.y + dy * box.size.y, box.center.z + dz * box.size.z)))));
+      const toolbar = element.parentElement!.querySelector(".graph-toolbar")!.getBoundingClientRect();
+      const canvas = element.getBoundingClientRect();
+      return {
+        width: element.clientWidth,
+        height: element.clientHeight,
+        toolbarBottom: toolbar.bottom - canvas.top,
+        minX: Math.min(...points.map((p) => p.x)),
+        maxX: Math.max(...points.map((p) => p.x)),
+        minY: Math.min(...points.map((p) => p.y)),
+        maxY: Math.max(...points.map((p) => p.y))
+      };
+    });
+    expect(framing.minX).toBeGreaterThanOrEqual(-2);
+    expect(framing.maxX).toBeLessThanOrEqual(framing.width + 2);
+    expect(framing.minY).toBeGreaterThanOrEqual(framing.toolbarBottom - 2);
+    expect(framing.maxY).toBeLessThanOrEqual(framing.height + 2);
+    const filled = Math.max((framing.maxX - framing.minX) / framing.width, (framing.maxY - framing.minY) / (framing.height - framing.toolbarBottom));
+    expect(filled).toBeGreaterThan(0.8);
+
+    await expect(canvas3d).toHaveAttribute("data-box-labels", /^[1-9]\d*\/\d+$/);
+    const overlaps = await canvas3d.evaluate((element) => {
+      const rects = (element as HTMLElement & { __flightDeck3dLabelRects: { key: string; left: number; top: number; width: number; height: number }[] }).__flightDeck3dLabelRects;
+      const found: string[] = [];
+      rects.forEach((a, i) => rects.slice(i + 1).forEach((b) => {
+        if (a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height) found.push(`${a.key} / ${b.key}`);
+      }));
+      return found;
+    });
+    expect(overlaps).toEqual([]);
+  });
+
+  test("Free fit frames the records", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(canvas3d).toHaveAttribute("data-box-count", "0");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.waitForTimeout(1000);
+    const framing = await canvas3d.evaluate((element) => {
+      type Node3D = { x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+      };
+      const points = host.__flightDeck3d.graphData().nodes.map((node) => host.__flightDeck3d.graph2ScreenCoords(node.x, node.y, node.z));
+      const inside = points.filter((p) => p.x >= 0 && p.x <= element.clientWidth && p.y >= 0 && p.y <= element.clientHeight);
+      return {
+        inside: inside.length / points.length,
+        spanX: (Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x))) / element.clientWidth,
+        spanY: (Math.max(...points.map((p) => p.y)) - Math.min(...points.map((p) => p.y))) / element.clientHeight
+      };
+    });
+    expect(framing.inside).toBeGreaterThanOrEqual(0.9);
+    expect(Math.max(framing.spanX, framing.spanY)).toBeGreaterThan(0.6);
+  });
+
   test("Schema 3D has no layout switch and no boxes", async ({ page }) => {
     await openSchemaMode(page);
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
     await expect(page.getByRole("group", { name: "3D layout" })).toHaveCount(0);
     await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
+  });
+});
+
+test.describe("flight-deck connection bar", () => {
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  test("hiding the connection bar gives the graph its height and is remembered", async ({ page }) => {
+    const shell = page.locator(".graph-shell").first();
+    const before = (await shell.boundingBox())!.height;
+    await page.getByRole("button", { name: "Hide connection bar" }).click();
+    await expect(page.locator("#connection-bar")).toHaveCount(0);
+    await expect.poll(async () => (await shell.boundingBox())!.height).toBeGreaterThan(before + 40);
+    // The tab row keeps the connection name and the connect switch.
+    const compact = page.getByRole("group", { name: "Connection", exact: true });
+    await expect(compact.getByRole("button", { name: /^(Connect|Disconnect)$/ })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Data" })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Show connection bar" })).toBeVisible();
+    await expect(page.locator("#connection-bar")).toHaveCount(0);
+    await page.getByRole("button", { name: "Show connection bar" }).click();
+    await expect(page.locator("#connection-bar")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Change connection" })).toBeVisible();
+    await page.reload();
+    await expect(page.locator("#connection-bar")).toBeVisible();
   });
 });
 

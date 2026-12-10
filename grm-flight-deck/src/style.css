@@ -35,6 +35,10 @@ main {
   background: #0a0d0e;
 }
 
+main.connection-bar-hidden {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
 h1,
 h2,
 h3,
@@ -406,13 +410,63 @@ button:disabled {
   line-height: 1.25rem;
 }
 
+.workspace-nav-row {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  border-bottom: 1px solid #263139;
+  background: #0b1012;
+}
+
 .workspace-nav {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   gap: 0;
   align-items: center;
   padding: 0 1.15rem;
-  border-bottom: 1px solid #263139;
-  background: #0b1012;
+}
+
+.nav-connection {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 0.55rem;
+  align-items: center;
+  padding: 0.3rem 1.15rem 0.3rem 0;
+}
+
+.nav-connection .connection-summary-text {
+  min-width: 0;
+  max-width: min(32vw, 28rem);
+}
+
+.nav-connection .action-button {
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0.25rem 0.7rem;
+}
+
+.connection-dot {
+  flex: 0 0 auto;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: #5d6b70;
+}
+
+.connection-dot.connected {
+  background: #4fd08a;
+}
+
+.connection-dot.loading {
+  background: #f2c14e;
+}
+
+.connection-dot.failed {
+  background: #ff7a66;
 }
 
 .workspace-nav button {
@@ -1335,6 +1389,14 @@ pre {
     min-height: 100vh;
     grid-template-rows: auto auto auto auto;
     overflow: visible;
+  }
+
+  main.connection-bar-hidden {
+    grid-template-rows: auto auto auto;
+  }
+
+  .nav-connection .connection-summary-text {
+    display: none;
   }
 
   .topbar {
