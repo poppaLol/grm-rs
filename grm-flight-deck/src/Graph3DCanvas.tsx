@@ -1,0 +1,336 @@
+// 3D view of the same render model the 2D canvas draws. Loaded lazily so the
+// three.js bundle is only fetched when someone switches to 3D.
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import ForceGraph3D, { type ForceGraph3DInstance } from "3d-force-graph";
+import * as THREE from "three";
+import { Maximize, PanelRightOpen } from "lucide-react";
+
+import { buildVisualContainerMap } from "./containerMap";
+import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
+import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry } from "./graph3dModel";
+import { buildRenderModel } from "./renderModel";
+import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
+import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
+
+interface Graph3DCanvasProps {
+  snapshot: FlightDeckSnapshot | null;
+  graphView: GraphView;
+  onSelect: (item: SelectedGraphItem | null) => void;
+  onHover: (label: string | null) => void;
+  visualProjection: FlightDeckVisualProjection | null;
+  visualLayoutMode?: string;
+  visualContainers?: Record<string, VisualProjectionContainerOverlay>;
+  onOpenDetails?: () => void;
+  onDimensionChange: (dimension: RenderDimension) => void;
+}
+
+type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number };
+type ForceLink = Graph3DLink;
+type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
+
+const BACKGROUND = "#0a0d0e";
+const SELECTED_EMISSIVE = new THREE.Color("#ffb000");
+const FIT_PADDING = 60;
+
+export default function Graph3DCanvas({
+  snapshot,
+  graphView,
+  onSelect,
+  onHover,
+  visualProjection,
+  visualLayoutMode,
+  visualContainers,
+  onOpenDetails,
+  onDimensionChange
+}: Graph3DCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const graphRef = useRef<Graph | null>(null);
+  const materialsRef = useRef(new Map<string, THREE.MeshLambertMaterial>());
+  // Halo, outline, and shared link materials: disposed with the scene or on reload.
+  const extraMaterialsRef = useRef(new Map<string, THREE.Material>());
+  const selectedRef = useRef<string | null>(null);
+  const callbacksRef = useRef({ onSelect, onHover });
+  callbacksRef.current = { onSelect, onHover };
+  const [rendering, setRendering] = useState(false);
+
+  const data = useMemo(() => {
+    if (!snapshot) return null;
+    const containerMap = graphView === "data" && visualLayoutMode === "container-map"
+      ? buildVisualContainerMap(snapshot, visualContainers ?? {})
+      : null;
+    return toGraph3DData(buildRenderModel(snapshot, graphView, visualProjection, containerMap));
+  }, [snapshot, graphView, visualProjection, visualLayoutMode, visualContainers]);
+
+  // Create the WebGL scene once per mount.
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const geometries = unitGeometries();
+    const materials = materialsRef.current;
+    const extraMaterials = extraMaterialsRef.current;
+    const graph = new ForceGraph3D(element, {
+      controlType: "orbit",
+      rendererConfig: { antialias: true, preserveDrawingBuffer: true }
+    }) as unknown as Graph;
+    graphRef.current = graph;
+
+    graph
+      .backgroundColor(BACKGROUND)
+      .showNavInfo(false)
+      .width(element.clientWidth)
+      .height(element.clientHeight)
+      .nodeId("id")
+      .nodeLabel((node) => tooltip(`${node.render.model}`, node.render.label))
+      .nodeThreeObject((node) => nodeObject(node, geometries, materials, extraMaterials, selectedRef.current))
+      .linkLabel((link) => link.render ? tooltip(link.render.model, link.render.label) : "")
+      .linkColor((link) => link.color)
+      .linkWidth((link) => link.width)
+      .linkCurvature((link) => link.curvature)
+      .linkMaterial((link) => sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity })))
+      .linkDirectionalArrowLength((link) => link.arrowLength)
+      .linkDirectionalArrowRelPos(1)
+      .linkDirectionalArrowColor((link) => link.color)
+      .linkDirectionalParticles((link) => link.particles)
+      .linkDirectionalParticleWidth(1.2)
+      .linkDirectionalParticleColor((link) => link.color)
+      .linkDirectionalParticleSpeed(0.006)
+      .warmupTicks(40)
+      .cooldownTime(4000)
+      .onNodeHover((node) => {
+        element.style.cursor = node ? "pointer" : "";
+        callbacksRef.current.onHover(node ? `${node.render.model}: ${node.render.label}` : null);
+      })
+      .onLinkHover((link) => {
+        callbacksRef.current.onHover(link?.render ? `${link.render.model}: ${link.render.label}` : null);
+      })
+      .onNodeClick((node) => {
+        setSelected(node.id);
+        callbacksRef.current.onSelect({
+          kind: "node",
+          id: node.render.anchorId ?? node.render.id,
+          label: node.render.label,
+          model: node.render.model,
+          props: node.render.props
+        });
+        flyTo(graph, node);
+      })
+      .onLinkClick((link) => {
+        if (!link.render) return;
+        setSelected(null);
+        callbacksRef.current.onSelect({
+          kind: "edge",
+          id: link.render.sourceEntityId ?? link.render.id,
+          label: link.render.label,
+          model: link.render.model,
+          props: link.render.props
+        });
+      })
+      .onBackgroundClick(() => {
+        setSelected(null);
+        callbacksRef.current.onSelect(null);
+      });
+
+    const setSelected = (id: string | null) => {
+      selectedRef.current = id;
+      for (const [nodeId, material] of materials) {
+        material.emissive.copy(nodeId === id ? SELECTED_EMISSIVE : BLACK);
+        material.emissiveIntensity = nodeId === id ? 0.55 : 0;
+      }
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      graph.width(element.clientWidth).height(element.clientHeight);
+    });
+    resizeObserver.observe(element);
+    (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d = graph;
+
+    return () => {
+      resizeObserver.disconnect();
+      delete (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d;
+      graph._destructor();
+      disposeMaterials([...materials.values(), ...extraMaterials.values()]);
+      materials.clear();
+      extraMaterials.clear();
+      for (const geometry of Object.values(geometries)) geometry.dispose();
+      element.replaceChildren();
+      graphRef.current = null;
+    };
+  }, []);
+
+  // Load (or reload) the graph data; fit once the layout settles.
+  useEffect(() => {
+    const graph = graphRef.current;
+    const element = containerRef.current;
+    if (!graph || !element) return;
+    disposeMaterials([...materialsRef.current.values(), ...extraMaterialsRef.current.values()]);
+    materialsRef.current.clear();
+    extraMaterialsRef.current.clear();
+    selectedRef.current = null;
+    if (!data) {
+      graph.graphData({ nodes: [], links: [] });
+      element.dataset.nodeCount = "0";
+      element.dataset.linkCount = "0";
+      return;
+    }
+    setRendering(true);
+    let fitted = false;
+    graph.onEngineStop(() => {
+      if (fitted) return;
+      fitted = true;
+      graph.zoomToFit(600, FIT_PADDING);
+      setRendering(false);
+    });
+    (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
+    graph.graphData({
+      nodes: data.nodes.map((node) => ({ ...node })),
+      links: data.links.map((link) => ({ ...link }))
+    });
+    element.dataset.nodeCount = String(data.nodes.length);
+    element.dataset.linkCount = String(data.links.filter((link) => !link.membership).length);
+  }, [data]);
+
+  return (
+    <section className="graph-shell graph-shell-3d" aria-label="Graph visualisation">
+      <div className="graph-toolbar">
+        <DimensionToggle value="3d" onChange={onDimensionChange} />
+        <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => graphRef.current?.zoomToFit(600, FIT_PADDING)} disabled={!snapshot}>
+          <Maximize size={18} aria-hidden="true" />
+        </button>
+        {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
+      </div>
+      <div ref={containerRef} className="graph-canvas graph-canvas-3d" data-testid="graph-3d" />
+      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan</div>
+      {!snapshot && <div className="empty-state">Load a bounded workspace snapshot.</div>}
+      {snapshot && data && data.nodes.length === 0 && <div className="empty-state">No graph items match the current filter.</div>}
+      {rendering && (
+        <div className="rendering-overlay" role="status" aria-live="polite">
+          <span className="spinner" />
+          <span>Rendering graph</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+const BLACK = new THREE.Color("#000000");
+
+function unitGeometries(): Record<Node3DGeometry, THREE.BufferGeometry> {
+  return {
+    sphere: new THREE.SphereGeometry(1, 20, 14),
+    box: new THREE.BoxGeometry(1.7, 1.1, 1.1),
+    "hex-prism": new THREE.CylinderGeometry(1, 1, 1, 6).rotateX(Math.PI / 2),
+    octahedron: new THREE.OctahedronGeometry(1.2)
+  };
+}
+
+function nodeObject(
+  node: Graph3DNode,
+  geometries: Record<Node3DGeometry, THREE.BufferGeometry>,
+  materials: Map<string, THREE.MeshLambertMaterial>,
+  extraMaterials: Map<string, THREE.Material>,
+  selectedId: string | null
+): THREE.Object3D {
+  const material = new THREE.MeshLambertMaterial({
+    color: node.render.color,
+    transparent: node.translucent,
+    opacity: node.translucent ? 0.16 : 1,
+    depthWrite: !node.translucent
+  });
+  if (node.id === selectedId) {
+    material.emissive.copy(SELECTED_EMISSIVE);
+    material.emissiveIntensity = 0.55;
+  }
+  materials.set(node.id, material);
+  const mesh = new THREE.Mesh(geometries[node.geometry], material);
+  mesh.scale.setScalar(node.radius);
+  if (!node.halo && !node.translucent && !node.label) {
+    return mesh;
+  }
+  const group = new THREE.Group();
+  group.add(mesh);
+  if (node.translucent) {
+    const outline = new THREE.Mesh(
+      geometries.sphere,
+      sharedMaterial(extraMaterials, `outline:${node.render.color}`, () => new THREE.MeshBasicMaterial({ color: node.render.color, wireframe: true, transparent: true, opacity: 0.22 }))
+    );
+    outline.scale.setScalar(node.radius);
+    group.add(outline);
+  }
+  if (node.halo) {
+    const halo = new THREE.Mesh(
+      geometries.sphere,
+      sharedMaterial(extraMaterials, `halo:${node.halo.color}:${node.halo.opacity}`, () => new THREE.MeshBasicMaterial({ color: node.halo!.color, transparent: true, opacity: node.halo!.opacity, side: THREE.BackSide, depthWrite: false }))
+    );
+    halo.scale.setScalar(node.radius * 1.45);
+    group.add(halo);
+  }
+  if (node.label) {
+    const label = labelSprite(node.label, extraMaterials, node.id);
+    label.position.set(0, node.radius + 5, 0);
+    group.add(label);
+  }
+  return group;
+}
+
+// Text drawn to a canvas texture: no HTML parsing, and it stays readable at any angle.
+function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, key: string): THREE.Sprite {
+  const fontSize = 40;
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d")!;
+  const font = `600 ${fontSize}px system-ui, sans-serif`;
+  context.font = font;
+  const shown = text.length > 48 ? `${text.slice(0, 45)}...` : text;
+  canvas.width = Math.ceil(context.measureText(shown).width) + 24;
+  canvas.height = fontSize + 20;
+  context.font = font;
+  context.fillStyle = "rgba(10, 13, 14, 0.78)";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = "#dce8ea";
+  context.textBaseline = "middle";
+  context.fillText(shown, 12, canvas.height / 2);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.SpriteMaterial({ map: texture, depthWrite: false, transparent: true });
+  extraMaterials.set(`label:${key}`, material);
+  const sprite = new THREE.Sprite(material);
+  const height = 4.2;
+  sprite.scale.set((canvas.width / canvas.height) * height, height, 1);
+  return sprite;
+}
+
+function disposeMaterials(materials: THREE.Material[]) {
+  for (const material of materials) {
+    (material as THREE.Material & { map?: THREE.Texture | null }).map?.dispose();
+    material.dispose();
+  }
+}
+
+function sharedMaterial(cache: Map<string, THREE.Material>, key: string, create: () => THREE.Material): THREE.Material {
+  let material = cache.get(key);
+  if (!material) {
+    material = create();
+    cache.set(key, material);
+  }
+  return material;
+}
+
+function flyTo(graph: Graph, node: ForceNode) {
+  const { x = 0, y = 0, z = 0 } = node;
+  const distance = 70 + node.radius * 4;
+  const length = Math.hypot(x, y, z) || 1;
+  const ratio = 1 + distance / length;
+  graph.cameraPosition({ x: x * ratio, y: y * ratio, z: z * ratio }, { x, y, z }, 900);
+}
+
+// Tooltip content is built from text nodes: graph values are never parsed as HTML.
+function tooltip(heading: string, body: string): HTMLElement {
+  const element = document.createElement("div");
+  element.className = "graph-3d-tooltip";
+  const title = document.createElement("strong");
+  title.textContent = heading;
+  const text = document.createElement("span");
+  text.textContent = body;
+  element.append(title, text);
+  return element;
+}
