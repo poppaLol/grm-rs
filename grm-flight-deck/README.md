@@ -18,6 +18,22 @@ npm run dev
 
 Open `http://127.0.0.1:8081`.
 
+### Run in Docker
+
+Without a local Node toolchain, build the UI and gateway images and run them
+beside a GRM service in Docker Compose:
+
+```bash
+docker build --target grm-flight-deck-gateway-runtime -t grm-flight-deck-gateway:local .
+docker build -t grm-flight-deck-ui:local grm-flight-deck
+```
+
+Run the gateway with `GRM_SERVICE_ENDPOINT` pointing at the service (it binds
+`0.0.0.0:3001` in the container) and the UI with
+`GRM_FLIGHT_DECK_GATEWAY_UPSTREAM` pointing at the gateway. nginx serves the app
+on port 8081 and proxies `/api` to the gateway, so profiles leave `Gateway URL`
+blank. Publish only the UI port, on loopback.
+
 The app starts with fixture data enabled so the UI remains reviewable without a
 running service. To use real local service data, run a GRM workspace service and
 the read-only flight-deck HTTP adapter:

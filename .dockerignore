@@ -16,3 +16,4 @@ tmp/
 workspaces/
 test-dbs/
 *.log
+**/node_modules/

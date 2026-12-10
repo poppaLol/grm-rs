@@ -11,7 +11,8 @@ RUN cargo build --release \
     -p grm-service-api --bin grm-cert-fingerprint \
     -p grm-cli --bin grm \
     -p grm-mcp --bin grm-mcp \
-    -p grm-mcp --bin grm-mcp-http-smoke
+    -p grm-mcp --bin grm-mcp-http-smoke \
+    -p grm-flight-deck-gateway --bin grm-flight-deck-gateway
 
 FROM debian:stable-slim AS runtime-base
 
@@ -49,5 +50,17 @@ FROM runtime-base AS grm-mcp-smoke-runtime
 
 COPY --from=builder /src/target/release/grm-mcp /usr/local/bin/grm-mcp
 COPY --from=builder /src/target/release/grm-mcp-http-smoke /usr/local/bin/grm-mcp-http-smoke
+
+# Read-only HTTP adapter between the flight-deck UI and one GRM service.
+# Point GRM_SERVICE_ENDPOINT at the service; the UI image proxies /api here.
+FROM runtime-base AS grm-flight-deck-gateway-runtime
+
+COPY --from=builder /src/target/release/grm-flight-deck-gateway /usr/local/bin/grm-flight-deck-gateway
+
+ENV GRM_FLIGHT_DECK_GATEWAY_BIND=0.0.0.0:3001
+
+EXPOSE 3001
+
+CMD ["grm-flight-deck-gateway"]
 
 FROM grm-service-runtime AS default
