@@ -1246,6 +1246,39 @@ test.describe("flight-deck connection bar", () => {
     await page.reload();
     await expect(page.locator("#connection-bar")).toBeVisible();
   });
+
+  test("hiding the query bar gives the graph its height, flags an active filter, and is remembered", async ({ page }) => {
+    const shell = page.locator(".graph-shell").first();
+    const before = (await shell.boundingBox())!.height;
+    await page.getByRole("textbox", { name: "Search" }).fill("a");
+    await page.getByRole("button", { name: "Hide query bar" }).click();
+    await expect(page.locator("#query-bar")).toHaveCount(0);
+    await expect(page.locator(".query-message")).toHaveCount(0);
+    await expect.poll(async () => (await shell.boundingBox())!.height).toBeGreaterThan(before + 80);
+    // The search still narrows the graph, so the way back says so.
+    await expect(page.getByRole("button", { name: "Show query bar (filter active)" })).toBeVisible();
+
+    await page.reload();
+    const show = page.getByRole("button", { name: /^Show query bar/ });
+    await expect(show).toBeVisible();
+    await expect(page.locator("#query-bar")).toHaveCount(0);
+
+    // Schema keeps a way to reopen its panel while the bar is hidden.
+    await page.getByLabel("Workspace mode").getByRole("tab", { name: "Schema" }).click();
+    await expect(page.getByRole("button", { name: /^Show query bar/ })).toContainText("Filter");
+    if (await page.getByRole("button", { name: "Collapse schema panel" }).count()) {
+      await page.getByRole("button", { name: "Collapse schema panel" }).click();
+    }
+    await page.getByRole("button", { name: "Expand schema panel" }).click();
+    await expect(schemaPanel(page)).toBeVisible();
+
+    await page.getByLabel("Workspace mode").getByRole("tab", { name: "Data" }).click();
+    await page.getByRole("button", { name: /^Show query bar/ }).click();
+    await expect(page.locator("#query-bar")).toBeVisible();
+    await page.getByRole("button", { name: "Clear" }).click();
+    await page.reload();
+    await expect(page.locator("#query-bar")).toBeVisible();
+  });
 });
 
 async function selectForGlow(page: Page, id: string) {

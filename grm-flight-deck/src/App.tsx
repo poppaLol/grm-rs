@@ -36,20 +36,22 @@ import type {
 
 const graphStore = createFlightDeckGraphStore(window.localStorage);
 
-// The connection bar can be hidden to give the graph more height; the choice is remembered.
+// The connection and query bars can be hidden to give the graph more height; the choice is
+// remembered.
 export const CONNECTION_BAR_HIDDEN_STORAGE_KEY = "grm-flight-deck.connection-bar-hidden.v1";
+export const QUERY_BAR_HIDDEN_STORAGE_KEY = "grm-flight-deck.query-bar-hidden.v1";
 
-function readConnectionBarHidden(): boolean {
+function readHidden(key: string): boolean {
   try {
-    return window.localStorage.getItem(CONNECTION_BAR_HIDDEN_STORAGE_KEY) === "true";
+    return window.localStorage.getItem(key) === "true";
   } catch {
     return false;
   }
 }
 
-function writeConnectionBarHidden(hidden: boolean) {
+function writeHidden(key: string, hidden: boolean) {
   try {
-    window.localStorage.setItem(CONNECTION_BAR_HIDDEN_STORAGE_KEY, String(hidden));
+    window.localStorage.setItem(key, String(hidden));
   } catch {
     // Storage can be unavailable (private mode); the choice then lasts for this page only.
   }
@@ -1004,10 +1006,15 @@ export function App() {
   const queryControllerRef = useRef<AbortController | null>(null);
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
   const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
-  const [connectionBarHidden, setConnectionBarHidden] = useState(readConnectionBarHidden);
+  const [connectionBarHidden, setConnectionBarHidden] = useState(() => readHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY));
   const changeConnectionBarHidden = (hidden: boolean) => {
     setConnectionBarHidden(hidden);
-    writeConnectionBarHidden(hidden);
+    writeHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY, hidden);
+  };
+  const [queryBarHidden, setQueryBarHidden] = useState(() => readHidden(QUERY_BAR_HIDDEN_STORAGE_KEY));
+  const changeQueryBarHidden = (hidden: boolean) => {
+    setQueryBarHidden(hidden);
+    writeHidden(QUERY_BAR_HIDDEN_STORAGE_KEY, hidden);
   };
   const [renderDimension, setRenderDimension] = useState<RenderDimension>(() => readRenderDimension(window.localStorage));
   const changeRenderDimension = useCallback((dimension: RenderDimension) => {
@@ -1261,6 +1268,10 @@ export function App() {
   };
 
   const profileName = profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection";
+  // A hidden query bar can still be narrowing the graph; the button that brings it back says so.
+  const filterActive = graphView === "data"
+    ? Object.entries(DEFAULT_GRAPH_FILTER).some(([key, value]) => filter[key as keyof typeof filter] !== value)
+    : schemaFilter.trim() !== "";
   const connectButton = (
     <button type="button" className={`action-button ${connectionStatus === "connected" ? "connected-button" : ""}`} onClick={() => connectionStatus === "connected" ? disconnect() : void load(undefined, true)} aria-pressed={connectionStatus === "connected"} disabled={loading || Boolean(profileAction) || !selectedProfileId || (connectionStatus !== "connected" && settings.workspace.trim() === "")}>
       {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : connectionStatus === "connected" ? <Unplug size={16} aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
@@ -1473,6 +1484,27 @@ export function App() {
           </button>
         ))}
       </section>
+      <div className="nav-actions">
+      {/* The schema panel's expand button normally lives in the query bar. */}
+      {queryBarHidden && activeWorkspacePanel === "query" && graphView === "schema" && !schemaPanelOpen && (
+        <button type="button" className="icon-button" onClick={() => setSchemaPanelOpen(true)} aria-label="Expand schema panel" title="Expand schema panel" aria-expanded={false}>
+          <PanelLeftOpen size={18} aria-hidden="true" />
+        </button>
+      )}
+      {queryBarHidden && activeWorkspacePanel === "query" && (
+        <button
+          type="button"
+          className="secondary-button nav-query-button"
+          onClick={() => changeQueryBarHidden(false)}
+          aria-label={filterActive ? "Show query bar (filter active)" : "Show query bar"}
+          title={filterActive ? "Show query bar: a filter is narrowing the graph" : "Show query bar"}
+          aria-expanded={false}
+        >
+          <ChevronDown size={16} aria-hidden="true" />
+          {graphView === "data" ? "Query" : "Filter"}
+          {filterActive && <span className="filter-badge">filtered</span>}
+        </button>
+      )}
       {connectionBarHidden && (
         <div className="nav-connection" role="group" aria-label="Connection">
           <span className={`connection-dot ${connectionStatus}`} aria-hidden="true" />
@@ -1493,6 +1525,7 @@ export function App() {
           </button>
         </div>
       )}
+      </div>
       </div>
 
       {workspaceMode === "design" ? (
@@ -1556,7 +1589,8 @@ export function App() {
 
           {activeWorkspacePanel === "query" ? (
             <>
-              <section className="query-bar" aria-label={graphView === "schema" ? "Schema filter" : "Data query and filter"}>
+              {!queryBarHidden && (
+              <section className="query-bar" id="query-bar" aria-label={graphView === "schema" ? "Schema filter" : "Data query and filter"}>
                 {graphView === "schema" && !schemaPanelOpen && (
                   <button type="button" className="icon-button" onClick={() => setSchemaPanelOpen(true)} aria-label="Expand schema panel" title="Expand schema panel" aria-expanded={false}>
                     <PanelLeftOpen size={18} aria-hidden="true" />
@@ -1657,8 +1691,20 @@ export function App() {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  className="icon-button query-bar-hide"
+                  onClick={() => changeQueryBarHidden(true)}
+                  aria-label="Hide query bar"
+                  title="Hide query bar"
+                  aria-expanded={true}
+                  aria-controls="query-bar"
+                >
+                  <ChevronUp size={18} aria-hidden="true" />
+                </button>
               </section>
-              {queryMessage && (
+              )}
+              {queryMessage && !queryBarHidden && (
                 <section className={`query-message ${queryStatus}`} aria-live="polite">
                   {queryMessage}
                 </section>

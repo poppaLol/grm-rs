@@ -119,12 +119,22 @@ h3 {
 
 .query-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.65rem;
   align-items: end;
   padding: 0.75rem 1.15rem;
   border-bottom: 1px solid #263139;
   background: #0d1315;
+}
+
+.query-bar > * {
+  grid-column: 1;
+}
+
+/* The hide button sits at the right of the first row, beside the command input. */
+.query-bar > .query-bar-hide {
+  grid-column: 2;
+  grid-row: 1;
 }
 
 .query-controls-row,
@@ -429,13 +439,43 @@ button:disabled {
   padding: 0 1.15rem;
 }
 
+.nav-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  padding-right: 1.15rem;
+}
+
+.nav-actions:empty {
+  display: none;
+}
+
+.nav-query-button {
+  display: inline-flex;
+  gap: 0.4rem;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0.25rem 0.7rem;
+}
+
+.filter-badge {
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: #3a2f12;
+  color: #ffd166;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
 .nav-connection {
   flex: 0 1 auto;
   min-width: 0;
   display: flex;
   gap: 0.55rem;
   align-items: center;
-  padding: 0.3rem 1.15rem 0.3rem 0;
+  padding: 0.3rem 0;
 }
 
 .nav-connection .connection-summary-text {
@@ -899,6 +939,11 @@ button:disabled {
   min-height: 0;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+/* Keeps the graph in the growing row when the query bar and its message are hidden. */
+.graph-column > .query-workbench {
+  grid-row: 3;
 }
 
 .connected-button {
