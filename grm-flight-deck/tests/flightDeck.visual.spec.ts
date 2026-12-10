@@ -1101,7 +1101,32 @@ test.describe("flight-deck 3D model boxes", () => {
     });
     expect(escaped).toEqual([]);
 
-    await layout.getByRole("button", { name: "Free" }).click();
+    // Workstream boxes with status storeys: every record stays on its own storey.
+    await page.getByLabel("Group boxes by").selectOption("workstream");
+    await page.getByLabel("Floors").selectOption("status");
+    await expect.poll(() => canvas3d.evaluate((element) => {
+      const plan = (element as HTMLElement & { __flightDeck3dBoxes: { floors: { keys: string[] } | null; boxes: { key: string }[] } | null }).__flightDeck3dBoxes;
+      return Boolean(plan?.floors && plan.boxes.some((box) => box.key.startsWith("workstream:")));
+    })).toBe(true);
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    const offStorey = await canvas3d.evaluate((element) => {
+      type Cell = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] } };
+        __flightDeck3dBoxes: { cellOf: Map<string, Cell> };
+      };
+      return host.__flightDeck3d.graphData().nodes.filter((node) => {
+        const cell = host.__flightDeck3dBoxes.cellOf.get(node.id)!;
+        return (["x", "y", "z"] as const).some((axis) => Math.abs(node[axis] - cell.center[axis]) > cell.size[axis] / 2 + 0.5);
+      }).map((node) => node.id);
+    });
+    expect(offStorey).toEqual([]);
+    await page.reload();
+    await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
+    await expect(page.getByLabel("Floors")).toHaveValue("status");
+
+    await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
     await expect(canvas3d).toHaveAttribute("data-box-count", "0");
     await page.reload();
     await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");

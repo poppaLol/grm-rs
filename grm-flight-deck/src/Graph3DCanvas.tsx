@@ -9,6 +9,7 @@ import { Maximize, PanelRightOpen } from "lucide-react";
 import { buildVisualContainerMap } from "./containerMap";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry } from "./graph3dModel";
+import { buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
 import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
@@ -60,6 +61,32 @@ function writeLayout3D(layout: Layout3D) {
   }
 }
 
+export interface BoxLens {
+  grouping: BoxGrouping;
+  floors: BoxFloors;
+}
+export const BOX_LENS_STORAGE_KEY = "grm-flight-deck.layout-3d-boxes.v1";
+
+function readBoxLens(): BoxLens {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(BOX_LENS_STORAGE_KEY) ?? "{}") as Partial<BoxLens>;
+    return {
+      grouping: stored.grouping === "workstream" ? "workstream" : "model",
+      floors: stored.floors === "status" || stored.floors === "severity" ? stored.floors : "none"
+    };
+  } catch {
+    return { grouping: "model", floors: "none" };
+  }
+}
+
+function writeBoxLens(lens: BoxLens) {
+  try {
+    window.localStorage.setItem(BOX_LENS_STORAGE_KEY, JSON.stringify(lens));
+  } catch {
+    // As above: the choice then lasts for this page only.
+  }
+}
+
 export default function Graph3DCanvas({
   snapshot,
   graphView,
@@ -82,6 +109,12 @@ export default function Graph3DCanvas({
   callbacksRef.current = { onSelect, onHover };
   const [rendering, setRendering] = useState(false);
   const [layout3d, setLayout3d] = useState<Layout3D>(readLayout3D);
+  const [boxLens, setBoxLens] = useState<BoxLens>(readBoxLens);
+  const updateBoxLens = (change: Partial<BoxLens>) => {
+    const next = { ...boxLens, ...change };
+    setBoxLens(next);
+    writeBoxLens(next);
+  };
   const boxGroupRef = useRef<THREE.Group | null>(null);
   const boxGeometriesRef = useRef<{ fill: THREE.BufferGeometry; edges: THREE.BufferGeometry } | null>(null);
   const defaultForcesRef = useRef<DefaultForces | null>(null);
@@ -94,23 +127,23 @@ export default function Graph3DCanvas({
     return toGraph3DData(buildRenderModel(snapshot, graphView, visualProjection, containerMap));
   }, [snapshot, graphView, visualProjection, visualLayoutMode, visualContainers]);
 
-  // Data view: one box per model. Schema view: the same plan, from the snapshot, seeds the cards.
+  // Data view: one box per model or workstream, optionally in storeys. Schema view: the
+  // model plan, from the snapshot, seeds the cards.
+  const workstreamsAvailable = useMemo(() => data !== null && hasWorkstreams(data), [data]);
   const boxPlan = useMemo((): ModelBoxPlan | null => {
     if (!data || graphView !== "data" || layout3d !== "model-boxes") return null;
-    return planModelBoxes(
-      data.nodes.map((node) => ({ id: node.id, model: node.render.model, color: node.render.color })),
-      data.links.filter((link) => !link.membership).map((link) => ({ source: link.source, target: link.target }))
-    );
-  }, [data, graphView, layout3d]);
+    return buildBoxPlan(data, workstreamsAvailable ? boxLens.grouping : "model", boxLens.floors);
+  }, [data, graphView, layout3d, boxLens, workstreamsAvailable]);
   const schemaSeeds = useMemo(() => {
     if (!snapshot || graphView !== "schema") return null;
     const plan = planModelBoxes(
       snapshot.nodes.map((node) => ({ id: node.id, model: node.model, color: "" })),
       snapshot.edges.map((edge) => ({ source: edge.from, target: edge.to }))
     );
+    // The plan lies on the ground; the schema view faces it from above.
     return new Map(plan.boxes.map((box, i) => [`schema-node:${box.key}`, {
       x: box.center.x * SCHEMA_SEED_SCALE,
-      y: box.center.y * SCHEMA_SEED_SCALE,
+      y: -box.center.z * SCHEMA_SEED_SCALE,
       // A little depth so the live simulation can still use all three dimensions.
       z: ((i * 37) % 7 - 3) * 8
     }]));
@@ -313,7 +346,7 @@ export default function Graph3DCanvas({
     graph.onEngineStop(() => {
       if (fitted) return;
       fitted = true;
-      graph.zoomToFit(600, FIT_PADDING);
+      fitView(graph, boxPlan, 600);
       setRendering(false);
     });
     (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
@@ -340,7 +373,24 @@ export default function Graph3DCanvas({
             ))}
           </div>
         )}
-        <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => graphRef.current?.zoomToFit(600, FIT_PADDING)} disabled={!snapshot}>
+        {graphView === "data" && layout3d === "model-boxes" && (
+          <>
+            <select className="graph-3d-select" aria-label="Group boxes by" title="What each box holds"
+              value={workstreamsAvailable ? boxLens.grouping : "model"} onChange={(event) => updateBoxLens({ grouping: event.target.value as BoxGrouping })}>
+              <option value="model">By model</option>
+              <option value="workstream" disabled={!workstreamsAvailable}>By workstream</option>
+            </select>
+            <select className="graph-3d-select" aria-label="Floors" title="Stack each box into storeys"
+              value={boxLens.floors} onChange={(event) => updateBoxLens({ floors: event.target.value as BoxFloors })}>
+              <option value="none">No floors</option>
+              <option value="status">Floors: status</option>
+              <option value="severity">Floors: risk</option>
+            </select>
+          </>
+        )}
+        <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => {
+          if (graphRef.current) fitView(graphRef.current, boxPlan, 600);
+        }} disabled={!snapshot}>
           <Maximize size={18} aria-hidden="true" />
         </button>
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
@@ -464,11 +514,11 @@ function sharedMaterial(cache: Map<string, THREE.Material>, key: string, create:
 // would cross a wall is shortened to stop at it. Registered after the built-in forces, so
 // it has the last word on velocity each tick.
 function modelBoxForce(plan: ModelBoxPlan) {
-  const boxes = new Map(plan.boxes.map((box) => [box.key, box]));
   let nodes: ForceNode[] = [];
   const force = (alpha: number) => {
     for (const node of nodes) {
-      const box = boxes.get(plan.boxOf.get(node.id) ?? "");
+      // The node's storey when the plan has floors, otherwise its whole box.
+      const box = plan.cellOf.get(node.id);
       if (!box) continue;
       for (const axis of ["x", "y", "z"] as const) {
         const velocity = `v${axis}` as const;
@@ -519,7 +569,37 @@ function applyBoxForces(graph: Graph, plan: ModelBoxPlan | null, defaults: Defau
   }
 }
 
-// Translucent box, outline, and label per model: the same boxing the schema cards use.
+// Pulls the camera up and back so the plan and its storeys are both visible; without a box
+// plan, the library's straight-on fit.
+function fitView(graph: Graph, plan: ModelBoxPlan | null, ms: number) {
+  if (!plan || plan.boxes.length === 0) {
+    graph.zoomToFit(ms, FIT_PADDING);
+    return;
+  }
+  const min = { x: Infinity, y: 0, z: Infinity };
+  const max = { x: -Infinity, y: -Infinity, z: -Infinity };
+  for (const box of plan.boxes) {
+    for (const axis of ["x", "y", "z"] as const) {
+      min[axis] = Math.min(min[axis], box.center[axis] - box.size[axis] / 2);
+      max[axis] = Math.max(max[axis], box.center[axis] + box.size[axis] / 2);
+    }
+  }
+  const center = { x: (min.x + max.x) / 2, y: (min.y + max.y) / 2, z: (min.z + max.z) / 2 };
+  const radius = Math.hypot(max.x - min.x, max.y - min.y, max.z - min.z) / 2;
+  const camera = graph.camera() as THREE.PerspectiveCamera;
+  const vertical = THREE.MathUtils.degToRad(camera.fov);
+  const narrowest = Math.min(vertical, 2 * Math.atan(Math.tan(vertical / 2) * camera.aspect));
+  const distance = radius / Math.sin(narrowest / 2) * 0.82;
+  const direction = new THREE.Vector3(0.18, 0.62, 1).normalize();
+  graph.cameraPosition(
+    { x: center.x + direction.x * distance, y: center.y + direction.y * distance, z: center.z + direction.z * distance },
+    center,
+    ms
+  );
+}
+
+// Translucent box, outline, and label per group: the same boxing the schema cards use. With
+// floors, each storey is its own tinted box, and a legend names the storeys at the left.
 function boxObjects(
   plan: ModelBoxPlan,
   geometries: { fill: THREE.BufferGeometry; edges: THREE.BufferGeometry },
@@ -527,24 +607,43 @@ function boxObjects(
 ): THREE.Group {
   const group = new THREE.Group();
   group.name = "model-boxes";
-  for (const box of plan.boxes) {
+  const floorColors = new Map((plan.floors?.keys ?? []).map((key, i) => [key, plan.floors!.colors[i]]));
+  const addCell = (cell: { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } }, fillColor: string, edgeColor: string, edgeOpacity: number) => {
     const fill = new THREE.Mesh(
       geometries.fill,
-      sharedMaterial(extraMaterials, `box-fill:${box.color}`, () => new THREE.MeshBasicMaterial({ color: box.color, transparent: true, opacity: 0.045, depthWrite: false }))
+      sharedMaterial(extraMaterials, `box-fill:${fillColor}`, () => new THREE.MeshBasicMaterial({ color: fillColor, transparent: true, opacity: 0.045, depthWrite: false }))
     );
     const outline = new THREE.LineSegments(
       geometries.edges,
-      sharedMaterial(extraMaterials, `box-edge:${box.color}`, () => new THREE.LineBasicMaterial({ color: box.color, transparent: true, opacity: 0.55 }))
+      sharedMaterial(extraMaterials, `box-edge:${edgeColor}:${edgeOpacity}`, () => new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: edgeOpacity }))
     );
     for (const object of [fill, outline]) {
-      object.position.set(box.center.x, box.center.y, box.center.z);
-      object.scale.set(box.size.x, box.size.y, box.size.z);
+      object.position.set(cell.center.x, cell.center.y, cell.center.z);
+      object.scale.set(cell.size.x, cell.size.y, cell.size.z);
       group.add(object);
     }
-    const labelHeight = Math.min(26, Math.max(10, box.size.x / 7));
+  };
+  for (const box of plan.boxes) {
+    if (box.floors.length > 0) {
+      // Storeys are tinted by floor; the box colour stays on the outline.
+      for (const floor of box.floors) addCell(floor, floorColors.get(floor.key) ?? box.color, box.color, 0.4);
+    } else {
+      addCell(box, box.color, box.color, 0.55);
+    }
+    const labelHeight = Math.min(28, Math.max(15, box.size.x / 6));
     const label = labelSprite(`${box.label} · ${box.count}`, extraMaterials, `box:${box.key}`, labelHeight);
     label.position.set(box.center.x, box.center.y + box.size.y / 2 + labelHeight * 0.75, box.center.z + box.size.z / 2);
     group.add(label);
+  }
+  if (plan.floors && plan.boxes.length > 0) {
+    const left = Math.min(...plan.boxes.map((box) => box.center.x - box.size.x / 2));
+    const front = Math.max(...plan.boxes.map((box) => box.center.z + box.size.z / 2));
+    plan.floors.labels.forEach((text, i) => {
+      const legendHeight = 20;
+      const legend = labelSprite(text, extraMaterials, `floor:${plan.floors!.keys[i]}`, legendHeight);
+      legend.position.set(left - legend.scale.x / 2 - 16, (i + 0.5) * plan.floorHeight, front);
+      group.add(legend);
+    });
   }
   return group;
 }

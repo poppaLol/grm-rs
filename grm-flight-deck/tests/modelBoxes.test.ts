@@ -58,6 +58,13 @@ test("the plan is deterministic and ignores input order", () => {
   assert.deepEqual([...second.seeds].sort(), [...first.seeds].sort());
 });
 
+test("boxes stand on the ground plane", () => {
+  const { nodes, links } = fixtureInputs();
+  for (const box of planModelBoxes(nodes, links).boxes) {
+    assert.ok(Math.abs(box.center.y - box.size.y / 2) < 0.01, `${box.key} floats or sinks`);
+  }
+});
+
 test("box size grows with the number of records and keeps schema-card proportions", () => {
   const small = boxSize(1);
   const large = boxSize(177);
@@ -75,6 +82,6 @@ test("linked models sit closer than unlinked ones", () => {
   for (let i = 0; i < 6; i += 1) links.push({ source: `A${i}`, target: `D${i}` });
   const { boxes } = planModelBoxes(nodes, links);
   const at = new Map(boxes.map((box) => [box.key, box.center]));
-  const distance = (a: string, b: string) => Math.hypot(at.get(a)!.x - at.get(b)!.x, at.get(a)!.y - at.get(b)!.y);
+  const distance = (a: string, b: string) => Math.hypot(at.get(a)!.x - at.get(b)!.x, at.get(a)!.z - at.get(b)!.z);
   assert.ok(distance("A", "D") <= Math.min(distance("A", "B"), distance("A", "C")) + 1e-6);
 });

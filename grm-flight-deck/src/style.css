@@ -1490,3 +1490,14 @@ pre {
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
+
+.graph-3d-select {
+  align-self: center;
+  height: 1.9rem;
+  padding: 0 0.4rem;
+  border: 1px solid #263139;
+  border-radius: 5px;
+  background: #0f1518;
+  color: #c3d1d0;
+  font-size: 0.75rem;
+}
