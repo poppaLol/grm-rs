@@ -131,6 +131,33 @@ export function fitCamera(
   };
 }
 
+// The closest a camera looking at `target` along -direction can be while every point stays
+// inside the middle `span` (0..1) of the view on both axes. Points behind the target count:
+// the camera must stay in front of them.
+export function distanceToFrame(
+  points: Point3[],
+  target: Point3,
+  direction: Point3,
+  verticalFovDegrees: number,
+  aspect: number,
+  span = 0.8
+): number {
+  const back = normalize(direction) ?? { x: 0, y: 0, z: 1 };
+  const worldUp = Math.abs(back.y) > 0.999 ? { x: 0, y: 0, z: -1 } : { x: 0, y: 1, z: 0 };
+  const right = normalize(cross(worldUp, back))!;
+  const up = cross(back, right);
+  const tanV = Math.tan((verticalFovDegrees * Math.PI) / 360) * span;
+  const tanH = tanV * aspect;
+  let distance = 0;
+  for (const p of points) {
+    const rel = { x: p.x - target.x, y: p.y - target.y, z: p.z - target.z };
+    // A point at height h off the axis and z towards the camera fits once (D - z) * tan >= h.
+    const z = dot(rel, back);
+    distance = Math.max(distance, z + Math.abs(dot(rel, right)) / tanH, z + Math.abs(dot(rel, up)) / tanV);
+  }
+  return distance;
+}
+
 function boundsCentre(points: Point3[]): Point3 {
   const axis = (key: keyof Point3) => {
     let min = Infinity;

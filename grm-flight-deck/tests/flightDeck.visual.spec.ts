@@ -1181,6 +1181,59 @@ test.describe("flight-deck 3D model boxes", () => {
     expect(overlaps).toEqual([]);
   });
 
+  test("clicking a record centres it from the same angle, without diving in", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.waitForTimeout(1000);
+    type CameraState = { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number } };
+    const camera = () => canvas3d.evaluate((element): CameraState => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { camera(): { position: { x: number; y: number; z: number } }; controls(): { target: { x: number; y: number; z: number } } } }).__flightDeck3d;
+      const { x, y, z } = graph.camera().position;
+      const target = graph.controls().target;
+      return { position: { x, y, z }, target: { x: target.x, y: target.y, z: target.z } };
+    });
+    const before = await camera();
+    const point = await canvas3d.evaluate((element) => {
+      type Node3D = { x: number; y: number; z: number };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      const projected = graph.graphData().nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
+      projected.sort((a, b) => Math.hypot(a.x - rect.width / 2, a.y - rect.height / 2) - Math.hypot(b.x - rect.width / 2, b.y - rect.height / 2));
+      return { x: rect.left + projected[0].x, y: rect.top + projected[0].y };
+    });
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+    await page.waitForTimeout(1300);
+    const after = await camera();
+
+    // The camera now pivots on a record...
+    const pivotGap = await canvas3d.evaluate((element, target) => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: { x: number; y: number; z: number }[] } } }).__flightDeck3d;
+      return Math.min(...graph.graphData().nodes.map((node) => Math.hypot(node.x - target.x, node.y - target.y, node.z - target.z)));
+    }, after.target);
+    expect(pivotGap).toBeLessThan(1);
+    // ...seen from the same direction as before the click...
+    const offset = (state: CameraState) => ({ x: state.position.x - state.target.x, y: state.position.y - state.target.y, z: state.position.z - state.target.z });
+    const length = (v: { x: number; y: number; z: number }) => Math.hypot(v.x, v.y, v.z);
+    const [a, b] = [offset(before), offset(after)];
+    expect((a.x * b.x + a.y * b.y + a.z * b.z) / (length(a) * length(b))).toBeGreaterThan(0.999);
+    // ...no further back than it was, and not so close that the record fills the view: it is
+    // at most 16px in radius, unless the camera was already closer than that.
+    expect(length(b)).toBeLessThanOrEqual(length(a) + 1);
+    const radiusPx = await canvas3d.evaluate((element, target) => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { camera(): { fov: number; position: { x: number; y: number; z: number } }; graphData(): { nodes: { x: number; y: number; z: number; radius: number }[] } } }).__flightDeck3d;
+      const node = graph.graphData().nodes.reduce((best, n) =>
+        Math.hypot(n.x - target.x, n.y - target.y, n.z - target.z) < Math.hypot(best.x - target.x, best.y - target.y, best.z - target.z) ? n : best);
+      const camera = graph.camera();
+      const distance = Math.hypot(camera.position.x - node.x, camera.position.y - node.y, camera.position.z - node.z);
+      return (node.radius * element.clientHeight) / 2 / (distance * Math.tan((camera.fov * Math.PI) / 360));
+    }, after.target);
+    if (length(b) < length(a) - 1) expect(radiusPx).toBeLessThanOrEqual(16.5);
+  });
+
   test("Free fit frames the records", async ({ page }) => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
