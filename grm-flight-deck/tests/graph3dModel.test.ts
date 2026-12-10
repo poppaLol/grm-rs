@@ -63,7 +63,12 @@ test("edge strokes become width, arrows, and particle flow", () => {
   assert.equal(byId.get("e1")!.particles, 0);
   assert.equal(byId.get("e2")!.particles, 2);
   assert.equal(byId.get("e3")!.particles, 4);
+  // Ordinary links are plain lines without arrowheads; emphasised links get tubes and arrows.
+  assert.equal(byId.get("e1")!.width, 0);
+  assert.equal(byId.get("e1")!.arrowLength, 0);
+  assert.equal(byId.get("e2")!.width, 0.6);
   assert.equal(byId.get("e2")!.arrowLength, 3.15);
+  assert.equal(byId.get("e3")!.width, 0.6);
   assert.equal(byId.get("e3")!.arrowLength, 1.58);
   // Parallel edges between a and b fan out; the self-loop gets a visible loop.
   assert.deepEqual(["e1", "e2", "e3"].map((id) => byId.get(id)!.curvature), [0, 0.18, 0.36]);
