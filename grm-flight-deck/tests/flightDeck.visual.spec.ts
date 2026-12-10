@@ -1012,6 +1012,41 @@ test.describe("flight-deck Visual Design Space", () => {
     await page.mouse.click(point.x, point.y);
     await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
 
+    // Edges select too: click the middle of a straight link well away from any node,
+    // once the camera has finished flying to the selected node.
+    await page.waitForTimeout(1200);
+    const edgePoint = await canvas3d.evaluate((element) => {
+      type End = { id: string; x: number; y: number; z: number };
+      type Link3D = { id: string; source: End; target: End; membership: boolean; curvature: number; render: { model: string } | null };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: End[]; links: Link3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      const { nodes, links } = graph.graphData();
+      const nodeScreens = nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
+      for (const link of links) {
+        if (link.membership || !link.render || link.curvature !== 0) continue;
+        const a = graph.graph2ScreenCoords(link.source.x, link.source.y, link.source.z);
+        const b = graph.graph2ScreenCoords(link.target.x, link.target.y, link.target.z);
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const clear = nodeScreens.every((screen) => Math.hypot(screen.x - mid.x, screen.y - mid.y) > 28);
+        const inside = mid.x > 40 && mid.y > 80 && mid.x < rect.width - 40 && mid.y < rect.height - 40;
+        // The Selection panel may now cover part of the canvas.
+        const visible = element.contains(document.elementFromPoint(rect.left + mid.x, rect.top + mid.y));
+        if (clear && inside && visible && Math.hypot(a.x - b.x, a.y - b.y) > 60) {
+          return { id: link.id, model: link.render.model, x: rect.left + mid.x, y: rect.top + mid.y };
+        }
+      }
+      return null;
+    });
+    expect(edgePoint).not.toBeNull();
+    // Nudge off and back on so the hit radius is refreshed for the current zoom before clicking.
+    await page.mouse.move(edgePoint!.x + 2, edgePoint!.y + 2);
+    await page.mouse.move(edgePoint!.x, edgePoint!.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(edgePoint!.x, edgePoint!.y);
+    await expect(canvas3d).toHaveAttribute("data-selected-link", edgePoint!.id);
+    const selection = page.getByRole("complementary", { name: "Selection", exact: true });
+    await expect(selection.locator(".kind")).toContainText("edge");
+
     await page.reload();
     await expect(page.getByTestId("graph-3d").locator("canvas").first()).toBeVisible({ timeout: 15_000 });
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();

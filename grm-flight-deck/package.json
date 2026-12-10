@@ -30,5 +30,10 @@
     "esbuild": "^0.28.1",
     "typescript": "^5.8.0",
     "vite": "^7.0.0"
+  },
+  "overrides": {
+    "three-render-objects": {
+      "@tweenjs/tween.js": "^25.0.0"
+    }
   }
 }
