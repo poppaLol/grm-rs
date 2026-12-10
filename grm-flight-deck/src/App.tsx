@@ -434,41 +434,6 @@ function compactRecord<T extends object>(record: Record<string, T>): Record<stri
   );
 }
 
-function overlayWithGeneratedWorkbenchDefaults(
-  overlay: VisualProjectionOverlay,
-  projection: FlightDeckVisualProjection | null,
-  source: FlightDeckSnapshot["source"] | undefined
-): VisualProjectionOverlay {
-  const hasWorkSlice = projection?.edgeModels.find((edge) =>
-    edge.model === "HAS_WORK_SLICE" &&
-    edge.fromModel === "RoadmapItem" &&
-    edge.toModel === "WorkSlice"
-  );
-  if (source !== "service" || !hasWorkSlice || overlay.containers["edge:HAS_WORK_SLICE"]) {
-    return overlay;
-  }
-
-  return {
-    ...overlay,
-    containers: {
-      "edge:HAS_WORK_SLICE": {
-        parentModel: "RoadmapItem",
-        childModel: "WorkSlice",
-        viaEdgeModel: "HAS_WORK_SLICE",
-        renderAs: "section",
-        collapse: "expanded",
-        styleToken: "roadmap-section"
-      },
-      ...overlay.containers
-    },
-    layout: {
-      mode: overlay.layout.mode ?? "container-map",
-      style: overlay.layout.style ?? "groups",
-      ...overlay.layout
-    }
-  };
-}
-
 function SelectionPanel({
   selected,
   projection,
@@ -1060,13 +1025,9 @@ export function App() {
     () => schemaFilteredSnapshot(snapshot, schemaFilter),
     [snapshot, schemaFilter]
   );
-  const effectiveProjectionOverlay = useMemo(
-    () => overlayWithGeneratedWorkbenchDefaults(projectionOverlay, visualProjection, snapshot?.source),
-    [projectionOverlay, visualProjection, snapshot?.source]
-  );
   const effectiveVisualProjection = useMemo(
-    () => applyVisualProjectionOverlay(visualProjection, effectiveProjectionOverlay),
-    [effectiveProjectionOverlay, visualProjection]
+    () => applyVisualProjectionOverlay(visualProjection, projectionOverlay),
+    [projectionOverlay, visualProjection]
   );
   const graphSnapshot = graphView === "schema" ? schemaGraphSnapshot : visibleSnapshot;
   const schemaSidebarSnapshot = graphView === "schema" ? schemaGraphSnapshot : visibleSnapshot;
@@ -1466,7 +1427,7 @@ export function App() {
         <div className="design-workspace" role="tabpanel" id="workspace-panel-design" aria-labelledby="workspace-tab-design" tabIndex={0}>
           <ProjectionOverlayControls
             projection={visualProjection}
-            overlay={effectiveProjectionOverlay}
+            overlay={projectionOverlay}
             onOverlayChange={setProjectionOverlay}
             onReset={() => setProjectionOverlay(emptyVisualProjectionOverlay(selectedProfileId, settings.workspace))}
           />
@@ -1478,11 +1439,11 @@ export function App() {
               onSelect={handleSelect}
               onHover={setHovered}
               visualProjection={effectiveVisualProjection}
-              visualLayoutMode={effectiveProjectionOverlay.layout.mode}
-              visualLayoutStyle={effectiveProjectionOverlay.layout.style}
+              visualLayoutMode={projectionOverlay.layout.mode}
+              visualLayoutStyle={projectionOverlay.layout.style}
               onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
               onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
-              visualContainers={effectiveProjectionOverlay.containers}
+              visualContainers={projectionOverlay.containers}
             />
             {selectedItem && <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} />}
           </div>
@@ -1637,11 +1598,11 @@ export function App() {
                   onSelect={handleSelect}
                   onHover={setHovered}
                   visualProjection={effectiveVisualProjection}
-                  visualLayoutMode={effectiveProjectionOverlay.layout.mode}
-                  visualLayoutStyle={effectiveProjectionOverlay.layout.style}
+                  visualLayoutMode={projectionOverlay.layout.mode}
+                  visualLayoutStyle={projectionOverlay.layout.style}
                   onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
-                  visualContainers={effectiveProjectionOverlay.containers}
+                  visualContainers={projectionOverlay.containers}
                 />
                 <QueryInsightPanels
                   explainVisible={graphView === "data" && explainVisible}

@@ -528,15 +528,17 @@ test.describe("flight-deck Visual Design Space", () => {
       await expect(evidence.getByText(reason, { exact: true })).toBeVisible();
       await openDesignMode(page);
       const layout = designSpace(page).getByRole("region", { name: "Layout Mode" });
-      await expect(layout.getByRole("button", { name: "Container/map" })).toHaveClass(/active/);
-      expect((await renderedGraph(page)).nodes.filter((node) => node.classes.includes("visual-container"))).toHaveLength(5);
-      await layout.getByRole("button", { name: "Edge-network" }).click();
+      // Service workspaces start from the generated projection: no implicit container map.
+      await expect(layout.getByRole("button", { name: "Edge-network" })).toHaveClass(/active/);
+      await expect(layout.getByRole("button", { name: "Container/map" })).not.toHaveClass(/active/);
+      expect((await renderedGraph(page)).nodes.filter((node) => node.classes.includes("visual-container"))).toHaveLength(0);
+      await layout.getByRole("button", { name: "Container/map" }).click();
       await page.reload();
       // Service profiles persist settings, but reconnect explicitly after reload.
       await page.getByRole("button", { name: "Connect", exact: true }).click();
       await expect(page.getByText(/service snapshot:/i)).toBeVisible();
       await openDesignMode(page);
-      await expect(designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Edge-network" })).toHaveClass(/active/);
+      await expect(designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Container/map" })).toHaveClass(/active/);
     });
   }
 

@@ -240,10 +240,9 @@ omitted because their endpoints could not be loaded.
 
 Loaded relationship counts include only edges whose endpoints are present in the
 loaded graph. Fetch-limit truncation and endpoint omissions are reported
-separately. Service-backed RoadmapItem/WorkSlice schemas receive a browser-local
-container-map default through HAS_WORK_SLICE; fixture workspaces retain their
-existing defaults regardless of name. Explicit local layout choices take
-precedence.
+separately. Every workspace, fixture or service-backed, starts in Edge-network
+mode with the generated projection; container maps appear only after a local
+Design rule configures them, and "Reset to generated defaults" returns there.
 
 Gateway HTTP regression tests use an isolated service and temporary workspace:
 `cargo test -p grm-flight-deck-gateway`.
