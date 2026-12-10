@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "test": "npm run test:unit",
     "preview": "vite preview --host 127.0.0.1 --port 8081",
-    "test:unit": "esbuild tests/graphStore.test.ts --bundle --platform=node --format=esm --outfile=/tmp/grm-flight-deck-graphStore.test.mjs && node --test /tmp/grm-flight-deck-graphStore.test.mjs",
+    "test:unit": "esbuild tests/graphStore.test.ts tests/renderModel.test.ts --bundle --platform=node --format=esm --outdir=/tmp/grm-flight-deck-unit --out-extension:.js=.mjs && node --test /tmp/grm-flight-deck-unit/graphStore.test.mjs /tmp/grm-flight-deck-unit/renderModel.test.mjs",
     "test:e2e": "playwright test",
     "test:e2e:screenshots": "playwright test --project=chromium-system"
   },

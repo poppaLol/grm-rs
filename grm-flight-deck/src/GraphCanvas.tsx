@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { Core, ElementDefinition } from "cytoscape";
 import { Maximize, PanelRightOpen, RotateCcw } from "lucide-react";
 
-import { colorForModel, colorForToken } from "./modelColors";
+import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
-import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, JsonValue, SelectedGraphItem } from "./types";
+import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
 
 interface GraphCanvasProps {
   snapshot: FlightDeckSnapshot | null;
@@ -477,154 +477,62 @@ function hideNodeReticule(reticule: HTMLDivElement | null) {
 
 
 function graphElements(snapshot: FlightDeckSnapshot, graphView: GraphView, visualProjection: FlightDeckVisualProjection | null, containerMap: VisualContainerMap | null): ElementDefinition[] {
-  if (graphView === "schema") {
-    const schemaNodeModels = schemaNodes(snapshot);
-    const elements: ElementDefinition[] = [];
-    for (const model of schemaNodeModels) {
-      elements.push({
-        data: {
-          id: `schema-node:${model.name}`,
-          label: schemaNodeProjection(visualProjection, model.name)?.label ?? model.name,
-          displayLabel: schemaModelLabel(model, visualProjection),
-          model: model.name,
-          group: schemaNodeProjection(visualProjection, model.name)?.group ?? model.name,
-          color: colorForToken(schemaNodeProjection(visualProjection, model.name)?.colorToken, model.name),
-          shape: visualNodeShape(schemaNodeProjection(visualProjection, model.name)?.shape, true),
-          roleBorderColor: visualRoleBorder(schemaNodeProjection(visualProjection, model.name)?.visualRole),
-          roleBorderOpacity: visualRoleOpacity(schemaNodeProjection(visualProjection, model.name)?.visualRole),
-          roleBorderWidth: visualRoleWidth(schemaNodeProjection(visualProjection, model.name)?.visualRole),
-          nodeWidth: schemaModelWidth(model),
-          nodeHeight: schemaModelHeight(model),
-          width: schemaModelWidth(model),
-          height: schemaModelHeight(model),
-          textWidth: Math.max(120, schemaModelWidth(model) - 24),
-          props: {
-            kind: "node_model",
-            idField: model.idField,
-            fields: model.fields.map((field) => ({
-              name: field.name,
-              valueType: field.valueType,
-              required: field.required
-            }))
-          } satisfies Record<string, JsonValue>
-        },
-        classes: "schema-model"
-      });
-    }
+  return cytoscapeElements(buildRenderModel(snapshot, graphView, visualProjection, containerMap));
+}
 
-    for (const [index, edge] of schemaEdges(snapshot).entries()) {
-      const source = `schema-node:${edge.fromModel}`;
-      const target = `schema-node:${edge.toModel}`;
-      const isSelfLoop = source === target;
-      elements.push({
-        data: {
-          id: `schema-edge:${edge.model}:${index}`,
-          source,
-          target,
-          label: schemaEdgeProjection(visualProjection, edge.model)?.label ?? edge.model,
-          displayLabel: schemaEdgeProjection(visualProjection, edge.model)?.label ?? edge.model,
-          model: edge.model,
-          group: schemaEdgeProjection(visualProjection, edge.model)?.group ?? edge.model,
-          edgeWidth: visualEdgeWidth(schemaEdgeProjection(visualProjection, edge.model)?.lineWeight, schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-          edgeLineStyle: visualEdgeLineStyle(schemaEdgeProjection(visualProjection, edge.model)?.lineStyle, schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-          edgeColor: visualEdgeColor(schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-          edgeOpacity: visualEdgeOpacity(schemaEdgeProjection(visualProjection, edge.model)?.directionEmphasis),
-          arrowScale: visualArrowScale(schemaEdgeProjection(visualProjection, edge.model)?.directionEmphasis),
-          props: {
-            kind: "edge_model",
-            fromModel: edge.fromModel,
-            toModel: edge.toModel,
-            selfLoop: isSelfLoop
-          } satisfies Record<string, JsonValue>
-        },
-        classes: isSelfLoop ? "self-loop" : ""
-      });
+// Cytoscape adapter over the renderer-neutral model. The data keys are what the
+// stylesheet above and the browser regression tests read.
+function cytoscapeElements(model: RenderModel): ElementDefinition[] {
+  const nodes = model.nodes.map((node): ElementDefinition => {
+    const data: Record<string, unknown> = {
+      id: node.id,
+      ...(node.anchorId ? { anchorId: node.anchorId } : {}),
+      ...(node.parentId ? { parent: node.parentId } : {}),
+      label: node.label,
+      displayLabel: node.displayLabel,
+      model: node.model,
+      ...(node.group !== undefined ? { group: node.group } : {}),
+      color: node.color,
+      shape: node.shape,
+      roleBorderColor: node.border.color,
+      roleBorderOpacity: node.border.opacity,
+      roleBorderWidth: node.border.width,
+      nodeWidth: node.width,
+      nodeHeight: node.height,
+      props: node.props
+    };
+    if (node.kind === "schema-model") {
+      data.width = node.width;
+      data.height = node.height;
+      data.textWidth = node.textWidth;
     }
-    return elements;
-  }
-
-  const elements: ElementDefinition[] = [];
-  const regions = new Map(containerMap?.regions.map((region) => [region.id, region]));
-  const nodeById = new Map(snapshot.nodes.map((node) => [node.id, node]));
-  for (const region of regions.values()) {
-    const anchor = nodeById.get(region.anchorId)!;
-    elements.push({
-      data: {
-        id: region.id,
-        anchorId: anchor.id,
-        label: projectedNodeLabel(anchor, visualProjection),
-        displayLabel: `${compactGraphLabel(projectedNodeLabel(anchor, visualProjection))}\n${region.memberIds.length} ${region.memberIds.length === 1 ? "item" : "items"}`,
-        model: anchor.model,
-        color: colorForToken(region.styleToken ?? schemaNodeProjection(visualProjection, anchor.model)?.colorToken, anchor.model),
-        shape: "round-rectangle",
-        nodeWidth: 210, nodeHeight: 64,
-        roleBorderColor: "#d5f8ff", roleBorderOpacity: 0.65, roleBorderWidth: 1.5,
-        props: anchor.props
-      },
-      classes: `visual-container render-${region.renderAs}${region.collapsed ? " collapsed" : ""}`
-    });
-  }
-  for (const node of snapshot.nodes) {
-    const owner = containerMap?.ownerByNode.get(node.id);
-    if (owner && regions.get(owner)?.collapsed) {
-      continue;
-    }
-    elements.push({
-      data: {
-        id: node.id,
-        ...(owner ? { parent: owner } : {}),
-        label: projectedNodeLabel(node, visualProjection),
-        displayLabel: compactGraphLabel(projectedNodeLabel(node, visualProjection)),
-        model: node.model,
-        group: schemaNodeProjection(visualProjection, node.model)?.group ?? node.model,
-        color: colorForToken(schemaNodeProjection(visualProjection, node.model)?.colorToken, node.model),
-        shape: visualNodeShape(schemaNodeProjection(visualProjection, node.model)?.shape, false),
-        roleBorderColor: visualRoleBorder(schemaNodeProjection(visualProjection, node.model)?.visualRole),
-        roleBorderOpacity: visualRoleOpacity(schemaNodeProjection(visualProjection, node.model)?.visualRole),
-        roleBorderWidth: visualRoleWidth(schemaNodeProjection(visualProjection, node.model)?.visualRole),
-        nodeWidth: visualNodeWidth(schemaNodeProjection(visualProjection, node.model)?.shape, schemaNodeProjection(visualProjection, node.model)?.detailDensity),
-        nodeHeight: visualNodeHeight(schemaNodeProjection(visualProjection, node.model)?.shape, schemaNodeProjection(visualProjection, node.model)?.detailDensity),
-        props: node.props
-      }
-    });
-  }
-
-  for (const edge of snapshot.edges) {
-    if (!nodeById.has(edge.from) || !nodeById.has(edge.to)) {
-      continue;
-    }
-    const fromOwner = containerMap?.ownerByNode.get(edge.from);
-    const toOwner = containerMap?.ownerByNode.get(edge.to);
-    const source = fromOwner && regions.get(fromOwner)?.collapsed ? fromOwner : edge.from;
-    const target = toOwner && regions.get(toOwner)?.collapsed ? toOwner : edge.to;
-    if (source === target && (source !== edge.from || target !== edge.to)) {
-      continue;
-    }
-    const isSelfLoop = edge.from === edge.to;
-    elements.push({
-      data: {
-        id: `e${edge.id}`,
-        sourceId: edge.id,
-        source,
-        target,
-        label: schemaEdgeProjection(visualProjection, edge.model)?.label ?? edge.model,
-        displayLabel: visualEdgeLabel(edge.model, isSelfLoop, visualProjection),
-        model: edge.model,
-        group: schemaEdgeProjection(visualProjection, edge.model)?.group ?? edge.model,
-        edgeWidth: visualEdgeWidth(schemaEdgeProjection(visualProjection, edge.model)?.lineWeight, schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-        edgeLineStyle: visualEdgeLineStyle(schemaEdgeProjection(visualProjection, edge.model)?.lineStyle, schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-        edgeColor: visualEdgeColor(schemaEdgeProjection(visualProjection, edge.model)?.styleToken),
-        edgeOpacity: visualEdgeOpacity(schemaEdgeProjection(visualProjection, edge.model)?.directionEmphasis),
-        arrowScale: visualArrowScale(schemaEdgeProjection(visualProjection, edge.model)?.directionEmphasis),
-        props: {
-          ...edge.props,
-          selfLoop: isSelfLoop
-        }
-      },
-      classes: isSelfLoop ? "self-loop" : ""
-    });
-  }
-  return elements;
+    const classes = node.kind === "schema-model"
+      ? "schema-model"
+      : node.container
+        ? `visual-container render-${node.container.renderAs}${node.container.collapsed ? " collapsed" : ""}`
+        : undefined;
+    return classes ? { data, classes } : { data };
+  });
+  const edges = model.edges.map((edge): ElementDefinition => ({
+    data: {
+      id: edge.id,
+      ...(edge.sourceEntityId !== undefined ? { sourceId: edge.sourceEntityId } : {}),
+      source: edge.source,
+      target: edge.target,
+      label: edge.label,
+      displayLabel: edge.displayLabel,
+      model: edge.model,
+      group: edge.group,
+      edgeWidth: edge.width,
+      edgeLineStyle: edge.lineStyle,
+      edgeColor: edge.color,
+      edgeOpacity: edge.opacity,
+      arrowScale: edge.arrowScale,
+      props: edge.props
+    },
+    classes: edge.selfLoop ? "self-loop" : ""
+  }));
+  return [...nodes, ...edges];
 }
 
 function containerLayoutOptions(graph: Core, map: VisualContainerMap): cytoscape.LayoutOptions {
@@ -657,297 +565,6 @@ function containerLayoutOptions(graph: Core, map: VisualContainerMap): cytoscape
     place([node.id()]);
   }
   return { name: "preset", positions, fit: true, padding: 72, animate: false };
-}
-
-function schemaNodes(snapshot: FlightDeckSnapshot) {
-  if (snapshot.schemaNodeModels && snapshot.schemaNodeModels.length > 0) {
-    return snapshot.schemaNodeModels;
-  }
-
-  return snapshot.nodeModels.map((name) => {
-    const fields = inferNodeModelFields(snapshot, name);
-    return {
-      name,
-      idField: "id",
-      fields
-    };
-  });
-}
-
-function schemaEdges(snapshot: FlightDeckSnapshot) {
-  if (snapshot.schemaEdges && snapshot.schemaEdges.length > 0) {
-    return snapshot.schemaEdges;
-  }
-
-  const nodesById = new Map(snapshot.nodes.map((node) => [node.id, node]));
-  const inferredEdges = new Map<string, { model: string; fromModel: string; toModel: string }>();
-
-  for (const edge of snapshot.edges) {
-    const from = nodesById.get(edge.from);
-    const to = nodesById.get(edge.to);
-    if (!from || !to) {
-      continue;
-    }
-
-    const key = `${edge.model}:${from.model}:${to.model}`;
-    inferredEdges.set(key, {
-      model: edge.model,
-      fromModel: from.model,
-      toModel: to.model
-    });
-  }
-
-  return [...inferredEdges.values()];
-}
-
-
-function schemaNodeProjection(projection: FlightDeckVisualProjection | null, model: string) {
-  return projection?.nodeModels.find((hint) => hint.model === model) ?? null;
-}
-
-function schemaEdgeProjection(projection: FlightDeckVisualProjection | null, model: string) {
-  return projection?.edgeModels.find((hint) => hint.model === model) ?? null;
-}
-
-function projectedNodeLabel(
-  node: FlightDeckSnapshot["nodes"][number],
-  projection: FlightDeckVisualProjection | null
-): string {
-  const hint = schemaNodeProjection(projection, node.model);
-  const semanticField = hint?.detailFields.find((field) => field !== hint.idField && node.props[field] !== undefined);
-  if (semanticField) {
-    return `${hint?.label ?? node.model}: ${String(node.props[semanticField])}`;
-  }
-  return node.label;
-}
-
-function orderSchemaFields(
-  fields: ReturnType<typeof schemaNodes>[number]["fields"],
-  detailFields: string[]
-) {
-  const byName = new Map(fields.map((field) => [field.name, field]));
-  const ordered = detailFields.flatMap((name) => byName.get(name) ? [byName.get(name)!] : []);
-  const used = new Set(ordered.map((field) => field.name));
-  return [
-    ...ordered,
-    ...fields.filter((field) => !used.has(field.name))
-  ];
-}
-
-function orderedGroups(
-  snapshot: FlightDeckSnapshot,
-  projection: FlightDeckVisualProjection | null,
-  graphView: GraphView
-): string[] {
-  if (!projection) {
-    return [...snapshot.nodeModels].sort();
-  }
-  const groups = graphView === "schema"
-    ? projection.nodeModels.map((hint) => hint.group)
-    : snapshot.nodeModels.map((model) => schemaNodeProjection(projection, model)?.group ?? model);
-  return [...new Set(groups)].sort();
-}
-
-function visualNodeShape(shape: string | undefined, schemaModel: boolean): string {
-  if (schemaModel) {
-    return "round-rectangle";
-  }
-  switch (shape) {
-    case "card":
-    case "lane":
-      return "round-rectangle";
-    case "hex":
-      return "hexagon";
-    case "diamond":
-      return "diamond";
-    default:
-      return "ellipse";
-  }
-}
-
-function visualNodeWidth(shape: string | undefined, detailDensity: string | undefined): number {
-  if (shape === "card") {
-    return detailDensity === "rich" ? 46 : 36;
-  }
-  if (shape === "lane") {
-    return 58;
-  }
-  return detailDensity === "rich" ? 24 : 16;
-}
-
-function visualNodeHeight(shape: string | undefined, detailDensity: string | undefined): number {
-  if (shape === "card") {
-    return detailDensity === "rich" ? 28 : 22;
-  }
-  if (shape === "lane") {
-    return 20;
-  }
-  return detailDensity === "rich" ? 24 : 16;
-}
-
-function visualRoleBorder(role: string | undefined): string {
-  switch (role) {
-    case "anchor":
-      return "#ffd166";
-    case "risk":
-      return "#ff6a3d";
-    case "decision":
-      return "#d5f8ff";
-    case "evidence":
-      return "#89d59b";
-    case "actor":
-      return "#c6a8ff";
-    default:
-      return "#d5f8ff";
-  }
-}
-
-function visualRoleOpacity(role: string | undefined): number {
-  return role && role !== "generated" ? 0.88 : 0.32;
-}
-
-function visualRoleWidth(role: string | undefined): number {
-  return role && role !== "generated" ? 2.2 : 1;
-}
-
-function visualEdgeLabel(model: string, isSelfLoop: boolean, projection: FlightDeckVisualProjection | null): string {
-  const hint = schemaEdgeProjection(projection, model);
-  const label = hint?.label ?? model;
-  switch (hint?.labelVisibility) {
-    case "always":
-      return label;
-    case "hidden":
-      return "";
-    case "self-loops":
-      return isSelfLoop ? label : "";
-    default:
-      return isSelfLoop ? label : "";
-  }
-}
-
-function visualEdgeWidth(weight: string | undefined, styleToken: string | undefined): number {
-  if (weight === "strong" || styleToken === "warning") {
-    return 2.4;
-  }
-  if (weight === "fine") {
-    return 0.8;
-  }
-  return styleToken === "dependency" || styleToken === "evidence" ? 1.7 : 1;
-}
-
-function visualEdgeLineStyle(lineStyle: string | undefined, styleToken: string | undefined): string {
-  if (lineStyle === "dashed" || styleToken === "dependency") {
-    return "dashed";
-  }
-  if (lineStyle === "dotted" || styleToken === "evidence") {
-    return "dotted";
-  }
-  return "solid";
-}
-
-function visualEdgeColor(styleToken: string | undefined): string {
-  switch (styleToken) {
-    case "warning":
-      return "#ff6a3d";
-    case "evidence":
-      return "#89d59b";
-    case "dependency":
-      return "#ffd166";
-    default:
-      return "#536675";
-  }
-}
-
-function visualEdgeOpacity(directionEmphasis: string | undefined): number {
-  if (directionEmphasis === "strong") {
-    return 0.9;
-  }
-  if (directionEmphasis === "muted") {
-    return 0.32;
-  }
-  return 0.56;
-}
-
-function visualArrowScale(directionEmphasis: string | undefined): number {
-  if (directionEmphasis === "strong") {
-    return 0.9;
-  }
-  if (directionEmphasis === "muted") {
-    return 0.45;
-  }
-  return 0.62;
-}
-
-function compactGraphLabel(label: string): string {
-  const withoutModelPrefix = label.replace(/^[A-Za-z][A-Za-z0-9_]*:\s*/, "");
-  if (withoutModelPrefix.length <= 34) {
-    return withoutModelPrefix;
-  }
-  return `${withoutModelPrefix.slice(0, 31)}...`;
-}
-
-function schemaModelLabel(model: ReturnType<typeof schemaNodes>[number], visualProjection: FlightDeckVisualProjection | null): string {
-  const hint = schemaNodeProjection(visualProjection, model.name);
-  const orderedFields = orderSchemaFields(model.fields, hint?.detailFields ?? []);
-  const fieldLines = orderedFields.length > 0
-    ? orderedFields.slice(0, 7).map((field) => {
-        const optional = field.required ? "" : "?";
-        return `${field.name}${optional}: ${field.valueType}`;
-      })
-    : [`${model.idField}: id`];
-  const omitted = orderedFields.length > fieldLines.length
-    ? [`+${orderedFields.length - fieldLines.length} more`]
-    : [];
-
-  return [hint?.label ?? model.name, "----------", ...fieldLines, ...omitted].join("\n");
-}
-
-function schemaModelWidth(model: ReturnType<typeof schemaNodes>[number]): number {
-  const longestLine = schemaModelLabel(model, null)
-    .split("\n")
-    .reduce((longest, line) => Math.max(longest, line.length), 0);
-  return clamp(longestLine * 6.8 + 24, 140, 260);
-}
-
-function schemaModelHeight(model: ReturnType<typeof schemaNodes>[number]): number {
-  const lineCount = schemaModelLabel(model, null).split("\n").length;
-  return clamp(lineCount * 14.4 + 18, 64, 180);
-}
-
-function inferNodeModelFields(snapshot: FlightDeckSnapshot, modelName: string) {
-  const fields = new Map<string, { name: string; valueType: string; required: boolean }>();
-  for (const node of snapshot.nodes) {
-    if (node.model !== modelName) {
-      continue;
-    }
-    for (const [name, value] of Object.entries(node.props)) {
-      if (!fields.has(name)) {
-        fields.set(name, {
-          name,
-          valueType: jsonValueType(value),
-          required: false
-        });
-      }
-    }
-  }
-  return [...fields.values()].sort((left, right) => left.name.localeCompare(right.name));
-}
-
-function jsonValueType(value: JsonValue): string {
-  if (value === null) {
-    return "unknown";
-  }
-  if (Array.isArray(value)) {
-    return "array";
-  }
-  if (typeof value === "object") {
-    return "object";
-  }
-  return typeof value;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
 }
 
 function layoutOptions(layoutMode: LayoutMode, snapshot: FlightDeckSnapshot, visualProjection: FlightDeckVisualProjection | null, graphView: GraphView, graph: Core): cytoscape.LayoutOptions {
