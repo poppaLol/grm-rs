@@ -93,9 +93,10 @@ export function toGraph3DData(model: RenderModel): Graph3DData {
       membership: false,
       color: edge.color,
       opacity: edge.opacity,
-      width: round(edge.width * 0.35),
+      // Ordinary links are 1px lines; only emphasised links pay for tube geometry and arrowheads.
+      width: emphasisedEdge(edge) ? round(edge.width * 0.35) : 0,
       particles: edge.lineStyle === "dashed" ? 2 : edge.lineStyle === "dotted" ? 4 : 0,
-      arrowLength: round(3.5 * edge.arrowScale),
+      arrowLength: emphasisedEdge(edge) || edge.arrowScale >= 0.9 ? round(3.5 * edge.arrowScale) : 0,
       curvature: edge.selfLoop ? 0.8 : round(ordinal * 0.18)
     });
   }
@@ -137,6 +138,11 @@ function toGraph3DNode(node: RenderNode): Graph3DNode {
     halo: emphasised ? { color: node.border.color, opacity: round(node.border.opacity * 0.45) } : null,
     label: null
   };
+}
+
+// Tubes, arrows, and particles are per-link draw calls; reserve them for links the projection emphasises.
+function emphasisedEdge(edge: RenderEdge): boolean {
+  return edge.width >= 1.7;
 }
 
 function clamp(value: number, min: number, max: number): number {

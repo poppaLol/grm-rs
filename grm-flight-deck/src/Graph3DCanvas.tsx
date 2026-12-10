@@ -71,7 +71,8 @@ export default function Graph3DCanvas({
     const extraMaterials = extraMaterialsRef.current;
     const graph = new ForceGraph3D(element, {
       controlType: "orbit",
-      rendererConfig: { antialias: true, preserveDrawingBuffer: true }
+      // Pixel readback is only needed by browser tests; it costs a buffer copy every frame.
+      rendererConfig: { antialias: true, preserveDrawingBuffer: navigator.webdriver }
     }) as unknown as Graph;
     graphRef.current = graph;
 
@@ -87,7 +88,8 @@ export default function Graph3DCanvas({
       .linkColor((link) => link.color)
       .linkWidth((link) => link.width)
       .linkCurvature((link) => link.curvature)
-      .linkMaterial((link) => sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity })))
+      .linkOpacity(0.5)
+      .linkMaterial((link) => link.width === 0 ? null : sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity })))
       .linkDirectionalArrowLength((link) => link.arrowLength)
       .linkDirectionalArrowRelPos(1)
       .linkDirectionalArrowColor((link) => link.color)
@@ -138,6 +140,29 @@ export default function Graph3DCanvas({
         material.emissiveIntensity = nodeId === id ? 0.55 : 0;
       }
     };
+
+    // Retina screens render 4x the pixels at full ratio; 1.5x keeps edges crisp for much less fill.
+    graph.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+
+    // Hover detection raycasts every object on each pointer move. Pause it while the camera is
+    // actually moving (a drag), and resume on release, so clicks still select.
+    const controls = graph.controls() as { addEventListener?: (type: string, listener: () => void) => void };
+    let orbiting = false;
+    let dragging = false;
+    controls.addEventListener?.("change", () => {
+      if (!orbiting && dragging) {
+        orbiting = true;
+        graph.enablePointerInteraction(false);
+      }
+    });
+    controls.addEventListener?.("start", () => { dragging = true; });
+    controls.addEventListener?.("end", () => {
+      dragging = false;
+      if (orbiting) {
+        orbiting = false;
+        graph.enablePointerInteraction(true);
+      }
+    });
 
     const resizeObserver = new ResizeObserver(() => {
       graph.width(element.clientWidth).height(element.clientHeight);
