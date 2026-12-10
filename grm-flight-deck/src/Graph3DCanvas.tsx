@@ -31,7 +31,12 @@ type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
 
 const BACKGROUND = "#0a0d0e";
 const SELECTED_EMISSIVE = new THREE.Color("#ffb000");
+// Same amber the 2D canvas uses for a selected edge.
+const SELECTED_EDGE_COLOR = "#ffd166";
+const SELECTED_EDGE_WIDTH = 1.1;
 const FIT_PADDING = 60;
+// Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
+const LINK_PICK_RATIO = 0.0045;
 
 export default function Graph3DCanvas({
   snapshot,
@@ -50,6 +55,7 @@ export default function Graph3DCanvas({
   // Halo, outline, and shared link materials: disposed with the scene or on reload.
   const extraMaterialsRef = useRef(new Map<string, THREE.Material>());
   const selectedRef = useRef<string | null>(null);
+  const selectedLinkRef = useRef<string | null>(null);
   const callbacksRef = useRef({ onSelect, onHover });
   callbacksRef.current = { onSelect, onHover };
   const [rendering, setRendering] = useState(false);
@@ -85,14 +91,9 @@ export default function Graph3DCanvas({
       .nodeLabel((node) => tooltip(`${node.render.model}`, node.render.label))
       .nodeThreeObject((node) => nodeObject(node, geometries, materials, extraMaterials, selectedRef.current))
       .linkLabel((link) => link.render ? tooltip(link.render.model, link.render.label) : "")
-      .linkColor((link) => link.color)
-      .linkWidth((link) => link.width)
       .linkCurvature((link) => link.curvature)
       .linkOpacity(0.5)
-      .linkMaterial((link) => link.width === 0 ? null : sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity })))
-      .linkDirectionalArrowLength((link) => link.arrowLength)
       .linkDirectionalArrowRelPos(1)
-      .linkDirectionalArrowColor((link) => link.color)
       .linkDirectionalParticles((link) => link.particles)
       .linkDirectionalParticleWidth(1.2)
       .linkDirectionalParticleColor((link) => link.color)
@@ -104,9 +105,11 @@ export default function Graph3DCanvas({
         callbacksRef.current.onHover(node ? `${node.render.model}: ${node.render.label}` : null);
       })
       .onLinkHover((link) => {
+        element.style.cursor = link?.render ? "pointer" : "";
         callbacksRef.current.onHover(link?.render ? `${link.render.model}: ${link.render.label}` : null);
       })
       .onNodeClick((node) => {
+        setSelectedLink(null);
         setSelected(node.id);
         callbacksRef.current.onSelect({
           kind: "node",
@@ -120,6 +123,7 @@ export default function Graph3DCanvas({
       .onLinkClick((link) => {
         if (!link.render) return;
         setSelected(null);
+        setSelectedLink(link.id);
         callbacksRef.current.onSelect({
           kind: "edge",
           id: link.render.sourceEntityId ?? link.render.id,
@@ -130,6 +134,7 @@ export default function Graph3DCanvas({
       })
       .onBackgroundClick(() => {
         setSelected(null);
+        setSelectedLink(null);
         callbacksRef.current.onSelect(null);
       });
 
@@ -141,6 +146,30 @@ export default function Graph3DCanvas({
       }
     };
 
+    // Link styling reads the selected link, so re-applying the accessors restyles it like 2D:
+    // amber, opaque, drawn as a tube with an arrowhead even when it is normally a thin line.
+    const isSelectedLink = (link: ForceLink) => link.id === selectedLinkRef.current;
+    const styleLinks = () => {
+      graph
+        .linkColor((link) => isSelectedLink(link) ? SELECTED_EDGE_COLOR : link.color)
+        .linkWidth((link) => isSelectedLink(link) ? Math.max(SELECTED_EDGE_WIDTH, link.width) : link.width)
+        .linkMaterial((link) => {
+          if (isSelectedLink(link)) {
+            return sharedMaterial(extraMaterials, "link:selected", () => new THREE.MeshLambertMaterial({ color: SELECTED_EDGE_COLOR, emissive: SELECTED_EDGE_COLOR, emissiveIntensity: 0.35, transparent: true, opacity: 0.96 }));
+          }
+          return link.width === 0 ? null : sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity }));
+        })
+        .linkDirectionalArrowLength((link) => isSelectedLink(link) ? Math.max(link.arrowLength, 4) : link.arrowLength)
+        .linkDirectionalArrowColor((link) => isSelectedLink(link) ? SELECTED_EDGE_COLOR : link.color);
+    };
+    const setSelectedLink = (id: string | null) => {
+      if (selectedLinkRef.current === id) return;
+      selectedLinkRef.current = id;
+      element.dataset.selectedLink = id ?? "";
+      styleLinks();
+    };
+    styleLinks();
+
     // Retina screens render 4x the pixels at full ratio; 1.5x keeps edges crisp for much less fill.
     graph.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 
@@ -149,6 +178,15 @@ export default function Graph3DCanvas({
     const controls = graph.controls() as { addEventListener?: (type: string, listener: () => void) => void };
     let orbiting = false;
     let dragging = false;
+    // Thin lines are hard to hit; widen the pick radius in proportion to zoom. Picking runs on
+    // pointer moves, so refresh the radius there (camera tweens do not fire control events).
+    const updateLinkPicking = () => {
+      const camera = graph.camera();
+      const target = (graph.controls() as { target?: THREE.Vector3 }).target;
+      const distance = target ? camera.position.distanceTo(target) : camera.position.length();
+      graph.linkHoverPrecision(Math.max(0.5, distance * LINK_PICK_RATIO));
+    };
+    element.addEventListener("pointermove", updateLinkPicking, { passive: true });
     controls.addEventListener?.("change", () => {
       if (!orbiting && dragging) {
         orbiting = true;
@@ -172,6 +210,7 @@ export default function Graph3DCanvas({
 
     return () => {
       resizeObserver.disconnect();
+      element.removeEventListener("pointermove", updateLinkPicking);
       delete (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d;
       graph._destructor();
       disposeMaterials([...materials.values(), ...extraMaterials.values()]);
@@ -192,6 +231,9 @@ export default function Graph3DCanvas({
     materialsRef.current.clear();
     extraMaterialsRef.current.clear();
     selectedRef.current = null;
+    // New link objects are built from the accessors, so resetting the ref is enough.
+    selectedLinkRef.current = null;
+    element.dataset.selectedLink = "";
     if (!data) {
       graph.graphData({ nodes: [], links: [] });
       element.dataset.nodeCount = "0";
