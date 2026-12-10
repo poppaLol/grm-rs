@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
 
 import { executeQueryCommand, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection } from "./api";
@@ -8,6 +8,7 @@ import {
   useFlightDeckGraphStore
 } from "./graphStore";
 import { GraphCanvas } from "./GraphCanvas";
+import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
 import {
   applyVisualProjectionOverlay,
@@ -34,6 +35,8 @@ import type {
 } from "./types";
 
 const graphStore = createFlightDeckGraphStore(window.localStorage);
+// three.js is only fetched when someone switches the graph to 3D.
+const Graph3DCanvas = lazy(() => import("./Graph3DCanvas"));
 
 const PROJECTION_COLOR_OPTIONS = [
   "flight-deck-blue",
@@ -982,6 +985,11 @@ export function App() {
   const queryControllerRef = useRef<AbortController | null>(null);
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
   const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
+  const [renderDimension, setRenderDimension] = useState<RenderDimension>(() => readRenderDimension(window.localStorage));
+  const changeRenderDimension = useCallback((dimension: RenderDimension) => {
+    setRenderDimension(dimension);
+    writeRenderDimension(window.localStorage, dimension);
+  }, []);
   const [projectionOverlay, setProjectionOverlay] = useState(() =>
     readVisualProjectionOverlay(window.localStorage, graphStore.getState().selectedProfileId, graphStore.getState().settings.workspace)
   );
@@ -1592,6 +1600,21 @@ export function App() {
                 </section>
               )}
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
+                {renderDimension === "3d" ? (
+                  <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
+                    <Graph3DCanvas
+                      snapshot={graphSnapshot}
+                      graphView={graphView}
+                      onSelect={handleSelect}
+                      onHover={setHovered}
+                      visualProjection={effectiveVisualProjection}
+                      visualLayoutMode={projectionOverlay.layout.mode}
+                      visualContainers={projectionOverlay.containers}
+                      onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+                      onDimensionChange={changeRenderDimension}
+                    />
+                  </Suspense>
+                ) : (
                 <GraphCanvas
                   snapshot={graphSnapshot}
                   graphView={graphView}
@@ -1603,7 +1626,9 @@ export function App() {
                   onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
+                  onDimensionChange={changeRenderDimension}
                 />
+                )}
                 <QueryInsightPanels
                   explainVisible={graphView === "data" && explainVisible}
                   profileVisible={graphView === "data" && profileVisible}

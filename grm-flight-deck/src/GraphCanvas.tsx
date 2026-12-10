@@ -3,6 +3,7 @@ import cytoscape, { Core, ElementDefinition } from "cytoscape";
 import { Maximize, PanelRightOpen, RotateCcw } from "lucide-react";
 
 import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
+import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
@@ -18,6 +19,8 @@ interface GraphCanvasProps {
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
   onLayoutStyleChange?: (style: string) => void;
   onOpenDetails?: () => void;
+  /** When set, the toolbar offers a 2D/3D switch. */
+  onDimensionChange?: (dimension: RenderDimension) => void;
 }
 
 type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
@@ -34,7 +37,8 @@ export function GraphCanvas({
   visualLayoutStyle,
   visualContainers,
   onLayoutStyleChange,
-  onOpenDetails
+  onOpenDetails,
+  onDimensionChange
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const reticuleRef = useRef<HTMLDivElement | null>(null);
@@ -356,6 +360,7 @@ export function GraphCanvas({
   return (
     <section className="graph-shell" aria-label="Graph visualisation">
       <div className="graph-toolbar">
+        {onDimensionChange && <DimensionToggle value="2d" onChange={onDimensionChange} />}
         <label className="layout-control">
           Layout
           <span className="layout-select-row">

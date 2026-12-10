@@ -967,6 +967,57 @@ test.describe("flight-deck Visual Design Space", () => {
     });
     await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "0");
   });
+
+  test("3D view draws the same graph, selects by click, and remembers the choice", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(canvas3d.locator("canvas").first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 15_000 });
+    const nodeIds = new Set(fixtureSnapshot.nodes.map((node) => node.id));
+    const loadedEdges = fixtureSnapshot.edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
+    await expect(canvas3d).toHaveAttribute("data-node-count", String(fixtureSnapshot.nodes.length));
+    await expect(canvas3d).toHaveAttribute("data-link-count", String(loadedEdges.length));
+    await expect(page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" })).toHaveAttribute("aria-pressed", "true");
+    // Let the camera finish its fit transition before reading pixels or clicking.
+    await page.waitForTimeout(900);
+
+    const painted = await canvas3d.evaluate((element) => {
+      const webgl = element.querySelector("canvas") as HTMLCanvasElement;
+      const copy = document.createElement("canvas");
+      copy.width = webgl.width;
+      copy.height = webgl.height;
+      const context = copy.getContext("2d")!;
+      context.drawImage(webgl, 0, 0);
+      const pixels = context.getImageData(0, 0, copy.width, copy.height).data;
+      let count = 0;
+      for (let offset = 0; offset < pixels.length; offset += 4) {
+        if (Math.abs(pixels[offset] - 10) + Math.abs(pixels[offset + 1] - 13) + Math.abs(pixels[offset + 2] - 14) > 24) count += 1;
+      }
+      return count;
+    });
+    expect(painted).toBeGreaterThan(500);
+
+    const point = await canvas3d.evaluate((element) => {
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      // Pick the node nearest the centre of the view, away from the toolbar.
+      const projected = graph.graphData().nodes.map((node) => ({ node, screen: graph.graph2ScreenCoords(node.x, node.y, node.z) }));
+      projected.sort((a, b) => Math.hypot(a.screen.x - rect.width / 2, a.screen.y - rect.height / 2) - Math.hypot(b.screen.x - rect.width / 2, b.screen.y - rect.height / 2));
+      return { x: rect.left + projected[0].screen.x, y: rect.top + projected[0].screen.y };
+    });
+    // The 3D view resolves the object under the pointer on its next frame, so hover first.
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByTestId("graph-3d").locator("canvas").first()).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
+    await expect(page.getByTestId("graph-3d")).toHaveCount(0);
+    expect((await renderedGraph(page)).nodes).toHaveLength(fixtureSnapshot.nodes.length);
+  });
 });
 
 async function selectForGlow(page: Page, id: string) {
