@@ -12,6 +12,7 @@ import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry 
 import { buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
 import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
+import { coreOfCloud, declutterLabels, fitCamera, type LabelCandidate, type Point3 } from "./view3d";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
 
@@ -36,7 +37,15 @@ const SELECTED_EMISSIVE = new THREE.Color("#ffb000");
 // Same amber the 2D canvas uses for a selected edge.
 const SELECTED_EDGE_COLOR = "#ffd166";
 const SELECTED_EDGE_WIDTH = 1.1;
-const FIT_PADDING = 60;
+// Box labels and the floor legend keep a fixed size on screen, in CSS pixels.
+const BOX_LABEL_PX = 22;
+const FLOOR_LEGEND_PX = 20;
+// Room kept at the left of a fit for the floor legend.
+const FLOOR_LEGEND_ROOM_PX = 120;
+// The box plan is seen from above and in front, a little to the right.
+const PLAN_VIEW_DIRECTION: Point3 = { x: 0.18, y: 0.62, z: 1 };
+// Free layout: weak pull towards the middle so records without links stay near the rest.
+const FREE_GRAVITY = 0.02;
 // Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
 const LINK_PICK_RATIO = 0.0045;
 // Schema nodes start from the data floor plan, shrunk to schema link lengths.
@@ -116,6 +125,7 @@ export default function Graph3DCanvas({
     writeBoxLens(next);
   };
   const boxGroupRef = useRef<THREE.Group | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const boxGeometriesRef = useRef<{ fill: THREE.BufferGeometry; edges: THREE.BufferGeometry } | null>(null);
   const defaultForcesRef = useRef<DefaultForces | null>(null);
 
@@ -328,7 +338,7 @@ export default function Graph3DCanvas({
       graph.scene().remove(boxGroupRef.current);
       boxGroupRef.current = null;
     }
-    applyBoxForces(graph, boxPlan, defaultForcesRef.current);
+    applyLayoutForces(graph, boxPlan, defaultForcesRef.current, graphView === "data");
     element.dataset.boxCount = String(boxPlan?.boxes.length ?? 0);
     (element as HTMLElement & { __flightDeck3dBoxes?: ModelBoxPlan | null }).__flightDeck3dBoxes = boxPlan;
     if (!data) {
@@ -337,16 +347,19 @@ export default function Graph3DCanvas({
       element.dataset.linkCount = "0";
       return;
     }
+    let stopLabels = () => {};
     if (boxPlan && boxGeometriesRef.current) {
-      boxGroupRef.current = boxObjects(boxPlan, boxGeometriesRef.current, extraMaterialsRef.current);
-      graph.scene().add(boxGroupRef.current);
+      const boxes = boxObjects(boxPlan, boxGeometriesRef.current, extraMaterialsRef.current);
+      boxGroupRef.current = boxes.group;
+      graph.scene().add(boxes.group);
+      stopLabels = declutterLoop(graph, element, boxes.labels);
     }
     setRendering(true);
     let fitted = false;
     graph.onEngineStop(() => {
       if (fitted) return;
       fitted = true;
-      fitView(graph, boxPlan, 600);
+      fitView(graph, boxPlan, 600, element, toolbarRef.current);
       setRendering(false);
     });
     (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
@@ -357,11 +370,12 @@ export default function Graph3DCanvas({
     });
     element.dataset.nodeCount = String(data.nodes.length);
     element.dataset.linkCount = String(data.links.filter((link) => !link.membership).length);
-  }, [data, boxPlan, schemaSeeds]);
+    return stopLabels;
+  }, [data, boxPlan, schemaSeeds, graphView]);
 
   return (
     <section className="graph-shell graph-shell-3d" aria-label="Graph visualisation">
-      <div className="graph-toolbar">
+      <div className="graph-toolbar" ref={toolbarRef}>
         <DimensionToggle value="3d" onChange={onDimensionChange} />
         {graphView === "data" && (
           <div className="dimension-toggle" role="group" aria-label="3D layout">
@@ -389,7 +403,7 @@ export default function Graph3DCanvas({
           </>
         )}
         <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => {
-          if (graphRef.current) fitView(graphRef.current, boxPlan, 600);
+          if (graphRef.current && containerRef.current) fitView(graphRef.current, boxPlan, 600, containerRef.current, toolbarRef.current);
         }} disabled={!snapshot}>
           <Maximize size={18} aria-hidden="true" />
         </button>
@@ -469,8 +483,9 @@ function nodeObject(
   return group;
 }
 
-// Text drawn to a canvas texture: no HTML parsing, and it stays readable at any angle.
-function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, key: string, height = 4.2): THREE.Sprite {
+// Text drawn to a canvas texture: no HTML parsing, and it stays readable at any angle. A label
+// drawn on top ignores depth, so records in front of it never hide it.
+function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, key: string, height = 4.2, onTop = false): THREE.Sprite {
   const fontSize = 40;
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d")!;
@@ -487,10 +502,13 @@ function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, 
   context.fillText(shown, 12, canvas.height / 2);
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  const material = new THREE.SpriteMaterial({ map: texture, depthWrite: false, transparent: true });
+  const material = new THREE.SpriteMaterial({ map: texture, depthWrite: false, depthTest: !onTop, transparent: true });
   extraMaterials.set(`label:${key}`, material);
   const sprite = new THREE.Sprite(material);
+  // After links, which three-forcegraph draws at render order 10.
+  if (onTop) sprite.renderOrder = 20;
   sprite.scale.set((canvas.width / canvas.height) * height, height, 1);
+  sprite.userData.aspect = canvas.width / canvas.height;
   return sprite;
 }
 
@@ -543,7 +561,7 @@ interface DefaultForces {
   linkStrength: unknown;
 }
 
-function applyBoxForces(graph: Graph, plan: ModelBoxPlan | null, defaults: DefaultForces | null) {
+function applyLayoutForces(graph: Graph, plan: ModelBoxPlan | null, defaults: DefaultForces | null, gravity: boolean) {
   const d3Force = graph.d3Force.bind(graph) as unknown as ForceSetter;
   const charge = d3Force("charge") as { distanceMax?: (distance: number) => unknown } | undefined;
   const link = d3Force("link") as { strength?: (strength: unknown) => unknown } | undefined;
@@ -552,6 +570,7 @@ function applyBoxForces(graph: Graph, plan: ModelBoxPlan | null, defaults: Defau
     // Boxes hold their place; recentring the cloud would drag records against the walls,
     // and long-range repulsion from other boxes would pin them to the far side.
     d3Force("center", null);
+    d3Force("gravity", null);
     charge?.distanceMax?.(70);
     // Links between models would otherwise press records flat against the facing wall.
     if (defaultStrength) {
@@ -566,45 +585,142 @@ function applyBoxForces(graph: Graph, plan: ModelBoxPlan | null, defaults: Defau
     charge?.distanceMax?.(Infinity);
     if (defaultStrength) link?.strength?.(defaultStrength);
     if (defaults?.center) d3Force("center", defaults.center);
+    // Unbounded repulsion pushes records with no links ever further out; a weak pull keeps
+    // them at the edge of the cloud.
+    d3Force("gravity", gravity ? gravityForce(FREE_GRAVITY) : null);
   }
 }
 
-// Pulls the camera up and back so the plan and its storeys are both visible; without a box
-// plan, the library's straight-on fit.
-function fitView(graph: Graph, plan: ModelBoxPlan | null, ms: number) {
-  if (!plan || plan.boxes.length === 0) {
-    graph.zoomToFit(ms, FIT_PADDING);
-    return;
-  }
-  const min = { x: Infinity, y: 0, z: Infinity };
-  const max = { x: -Infinity, y: -Infinity, z: -Infinity };
-  for (const box of plan.boxes) {
-    for (const axis of ["x", "y", "z"] as const) {
-      min[axis] = Math.min(min[axis], box.center[axis] - box.size[axis] / 2);
-      max[axis] = Math.max(max[axis], box.center[axis] + box.size[axis] / 2);
+function gravityForce(strength: number) {
+  let nodes: ForceNode[] = [];
+  const force = (alpha: number) => {
+    for (const node of nodes) {
+      node.vx = (node.vx ?? 0) - (node.x ?? 0) * strength * alpha;
+      node.vy = (node.vy ?? 0) - (node.y ?? 0) * strength * alpha;
+      node.vz = (node.vz ?? 0) - (node.z ?? 0) * strength * alpha;
     }
-  }
-  const center = { x: (min.x + max.x) / 2, y: (min.y + max.y) / 2, z: (min.z + max.z) / 2 };
-  const radius = Math.hypot(max.x - min.x, max.y - min.y, max.z - min.z) / 2;
+  };
+  force.initialize = (initial: ForceNode[]) => { nodes = initial; };
+  return force;
+}
+
+// Frames what matters as tightly as the view allows, clear of the toolbar. The box plan is
+// seen from above and in front, with room for its labels and floor legend. The free layout
+// keeps the current viewing angle and frames the body of the cloud, so a few far-off records
+// do not shrink everything else to a speck.
+function fitView(graph: Graph, plan: ModelBoxPlan | null, ms: number, element: HTMLElement, toolbar: HTMLElement | null) {
+  const width = element.clientWidth || 1;
+  const height = element.clientHeight || 1;
   const camera = graph.camera() as THREE.PerspectiveCamera;
-  const vertical = THREE.MathUtils.degToRad(camera.fov);
-  const narrowest = Math.min(vertical, 2 * Math.atan(Math.tan(vertical / 2) * camera.aspect));
-  const distance = radius / Math.sin(narrowest / 2) * 0.82;
-  const direction = new THREE.Vector3(0.18, 0.62, 1).normalize();
-  graph.cameraPosition(
-    { x: center.x + direction.x * distance, y: center.y + direction.y * distance, z: center.z + direction.z * distance },
-    center,
-    ms
-  );
+  const toolbarBottom = toolbar ? toolbar.offsetTop + toolbar.offsetHeight : 0;
+  const margins = {
+    top: Math.min(0.35, (toolbarBottom + 8 + (plan ? BOX_LABEL_PX + 4 : 0)) / height),
+    right: Math.min(0.2, 16 / width),
+    bottom: Math.min(0.2, 16 / height),
+    left: Math.min(0.3, (plan?.floors ? FLOOR_LEGEND_ROOM_PX : 16) / width)
+  };
+  let points: Point3[];
+  let direction: Point3;
+  if (plan && plan.boxes.length > 0) {
+    points = plan.boxes.flatMap((box) => cubeCorners(box.center, box.size));
+    direction = PLAN_VIEW_DIRECTION;
+  } else {
+    const positions = graph.graphData().nodes
+      .filter((node) => Number.isFinite(node.x) && Number.isFinite(node.y) && Number.isFinite(node.z))
+      .map((node) => ({ x: node.x!, y: node.y!, z: node.z! }));
+    if (positions.length === 0) return;
+    points = coreOfCloud(positions);
+    // Never closer than a small cube around the middle, so one or two records are not filled to the edges.
+    const middle = points.reduce((sum, p) => ({ x: sum.x + p.x / points.length, y: sum.y + p.y / points.length, z: sum.z + p.z / points.length }), { x: 0, y: 0, z: 0 });
+    points.push(...cubeCorners(middle, { x: 60, y: 60, z: 60 }));
+    const target = (graph.controls() as { target?: THREE.Vector3 }).target ?? new THREE.Vector3();
+    direction = camera.position.clone().sub(target);
+  }
+  const fit = fitCamera(points, direction, camera.fov, width / height, margins);
+  if (fit) graph.cameraPosition(fit.position, fit.target, ms);
+}
+
+function cubeCorners(center: Point3, size: Point3): Point3[] {
+  const corners: Point3[] = [];
+  for (const dx of [-0.5, 0.5]) for (const dy of [-0.5, 0.5]) for (const dz of [-0.5, 0.5]) {
+    corners.push({ x: center.x + dx * size.x, y: center.y + dy * size.y, z: center.z + dz * size.z });
+  }
+  return corners;
+}
+
+interface BoxLabel {
+  key: string;
+  sprite: THREE.Sprite;
+  // Bigger boxes win when labels would overlap; the floor legend always wins.
+  priority: number;
+  // Sprite height on screen, in CSS pixels.
+  px: number;
+}
+
+// Each frame the camera has moved: size labels to a fixed screen height, then show only those
+// that do not overlap a bigger box's label. Returns a function that stops the loop.
+function declutterLoop(graph: Graph, element: HTMLElement, labels: BoxLabel[]): () => void {
+  const host = element as HTMLElement & { __flightDeck3dLabelRects?: LabelCandidate[] };
+  const last = new Float64Array(18);
+  const projected = new THREE.Vector3();
+  let frame = 0;
+  const tick = () => {
+    frame = requestAnimationFrame(tick);
+    const camera = graph.camera() as THREE.PerspectiveCamera;
+    const width = element.clientWidth;
+    const height = element.clientHeight;
+    if (width === 0 || height === 0) return;
+    camera.updateMatrixWorld();
+    const current = [...camera.matrixWorld.elements, width, height];
+    if (current.every((value, i) => value === last[i])) return;
+    last.set(current);
+
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    const candidates: LabelCandidate[] = [];
+    for (const label of labels) {
+      projected.copy(label.sprite.position).applyMatrix4(camera.matrixWorldInverse);
+      const depth = -projected.z;
+      if (depth <= 0) continue;
+      const worldPerPx = (2 * depth * tanHalf) / height;
+      const aspect = (label.sprite.userData.aspect as number | undefined) ?? 4;
+      label.sprite.scale.set(label.px * aspect * worldPerPx, label.px * worldPerPx, 1);
+      projected.copy(label.sprite.position).project(camera);
+      const x = ((projected.x + 1) / 2) * width;
+      const y = ((1 - projected.y) / 2) * height;
+      // The sprite's centre is the point of it that sits on its anchor, measured from its
+      // bottom-left corner; screen y runs downwards.
+      const w = label.px * aspect;
+      candidates.push({
+        key: label.key,
+        priority: label.priority,
+        left: x - label.sprite.center.x * w,
+        top: y - (1 - label.sprite.center.y) * label.px,
+        width: w,
+        height: label.px
+      });
+    }
+    const shown = declutterLabels(candidates, { width, height });
+    for (const label of labels) label.sprite.visible = shown.has(label.key);
+    element.dataset.boxLabels = `${shown.size}/${labels.length}`;
+    host.__flightDeck3dLabelRects = candidates.filter((candidate) => shown.has(candidate.key));
+  };
+  frame = requestAnimationFrame(tick);
+  return () => {
+    cancelAnimationFrame(frame);
+    delete element.dataset.boxLabels;
+    delete host.__flightDeck3dLabelRects;
+  };
 }
 
 // Translucent box, outline, and label per group: the same boxing the schema cards use. With
 // floors, each storey is its own tinted box, and a legend names the storeys at the left.
+// Labels are returned separately: the declutter loop sizes and shows them.
 function boxObjects(
   plan: ModelBoxPlan,
   geometries: { fill: THREE.BufferGeometry; edges: THREE.BufferGeometry },
   extraMaterials: Map<string, THREE.Material>
-): THREE.Group {
+): { group: THREE.Group; labels: BoxLabel[] } {
+  const labels: BoxLabel[] = [];
   const group = new THREE.Group();
   group.name = "model-boxes";
   const floorColors = new Map((plan.floors?.keys ?? []).map((key, i) => [key, plan.floors!.colors[i]]));
@@ -630,22 +746,28 @@ function boxObjects(
     } else {
       addCell(box, box.color, box.color, 0.55);
     }
-    const labelHeight = Math.min(28, Math.max(15, box.size.x / 6));
-    const label = labelSprite(`${box.label} · ${box.count}`, extraMaterials, `box:${box.key}`, labelHeight);
-    label.position.set(box.center.x, box.center.y + box.size.y / 2 + labelHeight * 0.75, box.center.z + box.size.z / 2);
+    // Sits on the top front edge of its box.
+    const label = labelSprite(`${box.label} · ${box.count}`, extraMaterials, `box:${box.key}`, undefined, true);
+    label.center.set(0.5, -0.15);
+    label.position.set(box.center.x, box.center.y + box.size.y / 2, box.center.z + box.size.z / 2);
     group.add(label);
+    labels.push({ key: `box:${box.key}`, sprite: label, priority: box.count, px: BOX_LABEL_PX });
   }
   if (plan.floors && plan.boxes.length > 0) {
-    const left = Math.min(...plan.boxes.map((box) => box.center.x - box.size.x / 2));
-    const front = Math.max(...plan.boxes.map((box) => box.center.z + box.size.z / 2));
+    // The legend hangs off the front-left edge of the leftmost box, level with each storey.
+    const leftmost = plan.boxes.reduce((best, box) => box.center.x - box.size.x / 2 < best.center.x - best.size.x / 2 ? box : best);
+    const left = leftmost.center.x - leftmost.size.x / 2;
+    const front = leftmost.center.z + leftmost.size.z / 2;
     plan.floors.labels.forEach((text, i) => {
-      const legendHeight = 20;
-      const legend = labelSprite(text, extraMaterials, `floor:${plan.floors!.keys[i]}`, legendHeight);
-      legend.position.set(left - legend.scale.x / 2 - 16, (i + 0.5) * plan.floorHeight, front);
+      const key = `floor:${plan.floors!.keys[i]}`;
+      const legend = labelSprite(text, extraMaterials, key, undefined, true);
+      legend.center.set(1.08, 0.5);
+      legend.position.set(left, (i + 0.5) * plan.floorHeight, front);
       group.add(legend);
+      labels.push({ key, sprite: legend, priority: Number.MAX_SAFE_INTEGER - i, px: FLOOR_LEGEND_PX });
     });
   }
-  return group;
+  return { group, labels };
 }
 
 function flyTo(graph: Graph, node: ForceNode) {
