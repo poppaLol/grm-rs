@@ -12,7 +12,7 @@ import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry 
 import { buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
 import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
-import { coreOfCloud, declutterLabels, fitCamera, type LabelCandidate, type Point3 } from "./view3d";
+import { coreOfCloud, declutterLabels, distanceToFrame, fitCamera, type LabelCandidate, type Point3 } from "./view3d";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
 
@@ -44,6 +44,9 @@ const FLOOR_LEGEND_PX = 20;
 const FLOOR_LEGEND_ROOM_PX = 120;
 // The box plan is seen from above and in front, a little to the right.
 const PLAN_VIEW_DIRECTION: Point3 = { x: 0.18, y: 0.62, z: 1 };
+// Clicking a record brings the camera no closer than where that record is this many CSS pixels
+// in radius on screen, so records in front stay small enough to leave the context in view.
+const FLY_TO_NODE_PX = 16;
 // Free layout: weak pull towards the middle so records without links stay near the rest.
 const FREE_GRAVITY = 0.02;
 // Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
@@ -215,7 +218,7 @@ export default function Graph3DCanvas({
           model: node.render.model,
           props: node.render.props
         });
-        flyTo(graph, node);
+        flyTo(graph, node, element);
       })
       .onLinkClick((link) => {
         if (!link.render) return;
@@ -770,12 +773,40 @@ function boxObjects(
   return { group, labels };
 }
 
-function flyTo(graph: Graph, node: ForceNode) {
-  const { x = 0, y = 0, z = 0 } = node;
-  const distance = 70 + node.radius * 4;
-  const length = Math.hypot(x, y, z) || 1;
-  const ratio = 1 + distance / length;
-  graph.cameraPosition({ x: x * ratio, y: y * ratio, z: z * ratio }, { x, y, z }, 900);
+// Centres the clicked record and frames it with its direct neighbours, keeping the current
+// viewing angle so the scene does not swing round. Never closer than where the record is
+// FLY_TO_NODE_PX in radius, and never further back than the camera already is: a click
+// focuses, it does not zoom out. Already closer than that, it only re-centres.
+function flyTo(graph: Graph, node: ForceNode, element: HTMLElement) {
+  const target = { x: node.x ?? 0, y: node.y ?? 0, z: node.z ?? 0 };
+  const camera = graph.camera() as THREE.PerspectiveCamera;
+  const pivot = (graph.controls() as { target?: THREE.Vector3 }).target ?? new THREE.Vector3();
+  const offset = camera.position.clone().sub(pivot);
+  const direction = offset.lengthSq() > 1e-6 ? offset : new THREE.Vector3(0, 0.4, 1);
+  const endpointId = (end: unknown) => typeof end === "object" && end !== null ? (end as ForceNode).id : end as string;
+  const { nodes, links } = graph.graphData();
+  const neighbourIds = new Set<string>();
+  for (const link of links) {
+    const source = endpointId(link.source);
+    const linkTarget = endpointId(link.target);
+    if (source === node.id) neighbourIds.add(linkTarget);
+    else if (linkTarget === node.id) neighbourIds.add(source);
+  }
+  const points: Point3[] = [target];
+  for (const other of nodes) {
+    if (neighbourIds.has(other.id) && Number.isFinite(other.x)) points.push({ x: other.x!, y: other.y!, z: other.z! });
+  }
+  const aspect = (element.clientWidth || 1) / (element.clientHeight || 1);
+  const needed = distanceToFrame(points, target, direction, camera.fov, aspect, 0.75);
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const minimum = (node.radius * (element.clientHeight || 1)) / 2 / (tanHalf * FLY_TO_NODE_PX);
+  const distance = Math.min(Math.max(needed, minimum), offset.length());
+  const back = direction.clone().normalize();
+  graph.cameraPosition(
+    { x: target.x + back.x * distance, y: target.y + back.y * distance, z: target.z + back.z * distance },
+    target,
+    900
+  );
 }
 
 // Tooltip content is built from text nodes: graph values are never parsed as HTML.

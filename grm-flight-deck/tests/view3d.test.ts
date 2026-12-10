@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { coreOfCloud, declutterLabels, fitCamera, type FitMargins, type Point3 } from "../src/view3d";
+import { coreOfCloud, declutterLabels, distanceToFrame, fitCamera, type FitMargins, type Point3 } from "../src/view3d";
 
 // Deterministic points spread through a ball of the given radius.
 function ball(count: number, radius: number): Point3[] {
@@ -75,6 +75,26 @@ test("fitting keeps the requested viewing direction", () => {
   const back = normalise({ x: fit.position.x - fit.target.x, y: fit.position.y - fit.target.y, z: fit.position.z - fit.target.z });
   assert.ok(back.x > 0.999);
   assert.equal(fitCamera([], { x: 0, y: 0, z: 1 }, 50, 1), null);
+});
+
+test("framing a node and its neighbours keeps them all within the chosen span, just", () => {
+  const target = { x: 10, y: 5, z: -20 };
+  const neighbours = [{ x: 90, y: 5, z: -20 }, { x: 10, y: -40, z: 30 }, { x: -30, y: 60, z: -80 }];
+  const direction = { x: 0.3, y: 0.5, z: 1 };
+  const fov = 50;
+  const aspect = 1.8;
+  const span = 0.7;
+  const distance = distanceToFrame([target, ...neighbours], target, direction, fov, aspect, span);
+  const back = normalise(direction);
+  const position = { x: target.x + back.x * distance, y: target.y + back.y * distance, z: target.z + back.z * distance };
+  const screen = neighbours.map((p) => project(p, position, target, fov, aspect));
+  const eps = 1e-6;
+  for (const p of screen) {
+    assert.ok(p.depth > 0);
+    assert.ok(Math.abs(p.x) <= span + eps && Math.abs(p.y) <= span + eps, `(${p.x}, ${p.y}) within ${span}`);
+  }
+  assert.ok(screen.some((p) => Math.abs(p.x) > span - 0.01 || Math.abs(p.y) > span - 0.01), "one neighbour sits on the edge");
+  assert.equal(distanceToFrame([target], target, direction, fov, aspect), 0);
 });
 
 test("declutter keeps higher-priority labels and drops the ones that would overlap them", () => {
