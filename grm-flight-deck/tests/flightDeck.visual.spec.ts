@@ -1226,6 +1226,16 @@ test.describe("flight-deck connection bar", () => {
     expect(pageErrors.get(page) ?? []).toEqual([]);
   });
 
+  test("the snapshot status shares the tab row instead of taking its own", async ({ page }) => {
+    const row = page.locator(".workspace-nav-row");
+    await expect(row.locator(".status-line")).toContainText(/fixture snapshot:/i);
+    const rowBox = (await row.boundingBox())!;
+    const statusBox = (await row.locator(".status-line").boundingBox())!;
+    expect(statusBox.y).toBeGreaterThanOrEqual(rowBox.y);
+    expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(rowBox.y + rowBox.height);
+    await expect(page.locator("main > .status-line")).toHaveCount(0);
+  });
+
   test("hiding the connection bar gives the graph its height and is remembered", async ({ page }) => {
     const shell = page.locator(".graph-shell").first();
     const before = (await shell.boundingBox())!.height;
