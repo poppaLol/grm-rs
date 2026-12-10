@@ -1448,15 +1448,6 @@ export function App() {
         </div>
       )}
 
-      <section className="status-line">
-        <span className="status-item">
-          <span>{status}</span>
-          {statusDetail && <span>{statusDetail}</span>}
-        </span>
-        {hovered && <span className="hover-preview">{hovered}</span>}
-        {lastError && <span className="error">{lastError}</span>}
-      </section>
-
       <div className="workspace-nav-row">
       <section className="workspace-nav" role="tablist" aria-label="Workspace mode">
         {(["data", "schema", "audit", "design"] as const).map((mode, index, modes) => (
@@ -1484,6 +1475,15 @@ export function App() {
           </button>
         ))}
       </section>
+      {/* Snapshot status, hover preview, and the last error, on one line; full text on hover. */}
+      <div className="status-line">
+        <span className="status-item" title={statusDetail ? `${status} ${statusDetail}` : status}>
+          <span>{status}</span>
+          {statusDetail && <span>{statusDetail}</span>}
+        </span>
+        {hovered && <span className="hover-preview" title={hovered}>{hovered}</span>}
+        {lastError && <span className="error" title={lastError}>{lastError}</span>}
+      </div>
       <div className="nav-actions">
       {/* The schema panel's expand button normally lives in the query bar. */}
       {queryBarHidden && activeWorkspacePanel === "query" && graphView === "schema" && !schemaPanelOpen && (
