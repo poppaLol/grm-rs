@@ -1022,12 +1022,22 @@ test.describe("flight-deck Visual Design Space", () => {
       const rect = element.getBoundingClientRect();
       const { nodes, links } = graph.graphData();
       const nodeScreens = nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
-      for (const link of links) {
+      const segments = links.map((link) => ({
+        link,
+        a: graph.graph2ScreenCoords(link.source.x, link.source.y, link.source.z),
+        b: graph.graph2ScreenCoords(link.target.x, link.target.y, link.target.z)
+      }));
+      const distanceToSegment = (p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+        const length = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+        const t = length === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / length));
+        return Math.hypot(p.x - (a.x + t * (b.x - a.x)), p.y - (a.y + t * (b.y - a.y)));
+      };
+      for (const { link, a, b } of segments) {
         if (link.membership || !link.render || link.curvature !== 0) continue;
-        const a = graph.graph2ScreenCoords(link.source.x, link.source.y, link.source.z);
-        const b = graph.graph2ScreenCoords(link.target.x, link.target.y, link.target.z);
         const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        const clear = nodeScreens.every((screen) => Math.hypot(screen.x - mid.x, screen.y - mid.y) > 28);
+        // No node, and no other line, close enough to take the click instead.
+        const clear = nodeScreens.every((screen) => Math.hypot(screen.x - mid.x, screen.y - mid.y) > 28)
+          && segments.every((other) => other.link === link || distanceToSegment(mid, other.a, other.b) > 14);
         const inside = mid.x > 40 && mid.y > 80 && mid.x < rect.width - 40 && mid.y < rect.height - 40;
         // The Selection panel may now cover part of the canvas.
         const visible = element.contains(document.elementFromPoint(rect.left + mid.x, rect.top + mid.y));
@@ -1052,6 +1062,57 @@ test.describe("flight-deck Visual Design Space", () => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
     await expect(page.getByTestId("graph-3d")).toHaveCount(0);
     expect((await renderedGraph(page)).nodes).toHaveLength(fixtureSnapshot.nodes.length);
+  });
+});
+
+test.describe("flight-deck 3D model boxes", () => {
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  test("each model gets a box that holds its records, and Free removes the boxes", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    const layout = page.getByRole("group", { name: "3D layout" });
+    await expect(layout.getByRole("button", { name: "Boxes" })).toHaveAttribute("aria-pressed", "true");
+    const models = new Set(fixtureSnapshot.nodes.map((node) => node.model));
+    await expect(canvas3d).toHaveAttribute("data-box-count", String(models.size));
+
+    const escaped = await canvas3d.evaluate((element) => {
+      type Box = { key: string; center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] } };
+        __flightDeck3dBoxes: { boxes: Box[]; boxOf: Map<string, string> };
+      };
+      const boxes = new Map(host.__flightDeck3dBoxes.boxes.map((box) => [box.key, box]));
+      return host.__flightDeck3d.graphData().nodes.filter((node) => {
+        const box = boxes.get(host.__flightDeck3dBoxes.boxOf.get(node.id)!)!;
+        return (["x", "y", "z"] as const).some((axis) => Math.abs(node[axis] - box.center[axis]) > box.size[axis] / 2 + 0.5);
+      }).map((node) => node.id);
+    });
+    expect(escaped).toEqual([]);
+
+    await layout.getByRole("button", { name: "Free" }).click();
+    await expect(canvas3d).toHaveAttribute("data-box-count", "0");
+    await page.reload();
+    await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("Schema 3D has no layout switch and no boxes", async ({ page }) => {
+    await openSchemaMode(page);
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.getByRole("group", { name: "3D layout" })).toHaveCount(0);
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
   });
 });
 

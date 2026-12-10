@@ -9,6 +9,7 @@ import { Maximize, PanelRightOpen } from "lucide-react";
 import { buildVisualContainerMap } from "./containerMap";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry } from "./graph3dModel";
+import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
@@ -25,7 +26,7 @@ interface Graph3DCanvasProps {
   onDimensionChange: (dimension: RenderDimension) => void;
 }
 
-type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number };
+type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number };
 type ForceLink = Graph3DLink;
 type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
 
@@ -37,6 +38,27 @@ const SELECTED_EDGE_WIDTH = 1.1;
 const FIT_PADDING = 60;
 // Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
 const LINK_PICK_RATIO = 0.0045;
+// Schema nodes start from the data floor plan, shrunk to schema link lengths.
+const SCHEMA_SEED_SCALE = 0.35;
+
+export type Layout3D = "model-boxes" | "free";
+export const LAYOUT_3D_STORAGE_KEY = "grm-flight-deck.layout-3d.v1";
+
+function readLayout3D(): Layout3D {
+  try {
+    return window.localStorage.getItem(LAYOUT_3D_STORAGE_KEY) === "free" ? "free" : "model-boxes";
+  } catch {
+    return "model-boxes";
+  }
+}
+
+function writeLayout3D(layout: Layout3D) {
+  try {
+    window.localStorage.setItem(LAYOUT_3D_STORAGE_KEY, layout);
+  } catch {
+    // Storage can be unavailable (private mode); the choice then lasts for this page only.
+  }
+}
 
 export default function Graph3DCanvas({
   snapshot,
@@ -59,6 +81,10 @@ export default function Graph3DCanvas({
   const callbacksRef = useRef({ onSelect, onHover });
   callbacksRef.current = { onSelect, onHover };
   const [rendering, setRendering] = useState(false);
+  const [layout3d, setLayout3d] = useState<Layout3D>(readLayout3D);
+  const boxGroupRef = useRef<THREE.Group | null>(null);
+  const boxGeometriesRef = useRef<{ fill: THREE.BufferGeometry; edges: THREE.BufferGeometry } | null>(null);
+  const defaultForcesRef = useRef<DefaultForces | null>(null);
 
   const data = useMemo(() => {
     if (!snapshot) return null;
@@ -67,6 +93,28 @@ export default function Graph3DCanvas({
       : null;
     return toGraph3DData(buildRenderModel(snapshot, graphView, visualProjection, containerMap));
   }, [snapshot, graphView, visualProjection, visualLayoutMode, visualContainers]);
+
+  // Data view: one box per model. Schema view: the same plan, from the snapshot, seeds the cards.
+  const boxPlan = useMemo((): ModelBoxPlan | null => {
+    if (!data || graphView !== "data" || layout3d !== "model-boxes") return null;
+    return planModelBoxes(
+      data.nodes.map((node) => ({ id: node.id, model: node.render.model, color: node.render.color })),
+      data.links.filter((link) => !link.membership).map((link) => ({ source: link.source, target: link.target }))
+    );
+  }, [data, graphView, layout3d]);
+  const schemaSeeds = useMemo(() => {
+    if (!snapshot || graphView !== "schema") return null;
+    const plan = planModelBoxes(
+      snapshot.nodes.map((node) => ({ id: node.id, model: node.model, color: "" })),
+      snapshot.edges.map((edge) => ({ source: edge.from, target: edge.to }))
+    );
+    return new Map(plan.boxes.map((box, i) => [`schema-node:${box.key}`, {
+      x: box.center.x * SCHEMA_SEED_SCALE,
+      y: box.center.y * SCHEMA_SEED_SCALE,
+      // A little depth so the live simulation can still use all three dimensions.
+      z: ((i * 37) % 7 - 3) * 8
+    }]));
+  }, [snapshot, graphView]);
 
   // Create the WebGL scene once per mount.
   useEffect(() => {
@@ -81,6 +129,12 @@ export default function Graph3DCanvas({
       rendererConfig: { antialias: true, preserveDrawingBuffer: navigator.webdriver }
     }) as unknown as Graph;
     graphRef.current = graph;
+    defaultForcesRef.current = {
+      center: graph.d3Force("center"),
+      linkStrength: (graph.d3Force("link") as unknown as { strength?: () => unknown } | undefined)?.strength?.()
+    };
+    const boxGeometries = { fill: new THREE.BoxGeometry(1, 1, 1), edges: new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)) };
+    boxGeometriesRef.current = boxGeometries;
 
     graph
       .backgroundColor(BACKGROUND)
@@ -217,6 +271,9 @@ export default function Graph3DCanvas({
       materials.clear();
       extraMaterials.clear();
       for (const geometry of Object.values(geometries)) geometry.dispose();
+      boxGeometries.fill.dispose();
+      boxGeometries.edges.dispose();
+      boxGroupRef.current = null;
       element.replaceChildren();
       graphRef.current = null;
     };
@@ -234,11 +291,22 @@ export default function Graph3DCanvas({
     // New link objects are built from the accessors, so resetting the ref is enough.
     selectedLinkRef.current = null;
     element.dataset.selectedLink = "";
+    if (boxGroupRef.current) {
+      graph.scene().remove(boxGroupRef.current);
+      boxGroupRef.current = null;
+    }
+    applyBoxForces(graph, boxPlan, defaultForcesRef.current);
+    element.dataset.boxCount = String(boxPlan?.boxes.length ?? 0);
+    (element as HTMLElement & { __flightDeck3dBoxes?: ModelBoxPlan | null }).__flightDeck3dBoxes = boxPlan;
     if (!data) {
       graph.graphData({ nodes: [], links: [] });
       element.dataset.nodeCount = "0";
       element.dataset.linkCount = "0";
       return;
+    }
+    if (boxPlan && boxGeometriesRef.current) {
+      boxGroupRef.current = boxObjects(boxPlan, boxGeometriesRef.current, extraMaterialsRef.current);
+      graph.scene().add(boxGroupRef.current);
     }
     setRendering(true);
     let fitted = false;
@@ -249,18 +317,29 @@ export default function Graph3DCanvas({
       setRendering(false);
     });
     (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
+    const seeds = boxPlan?.seeds ?? schemaSeeds;
     graph.graphData({
-      nodes: data.nodes.map((node) => ({ ...node })),
+      nodes: data.nodes.map((node) => ({ ...node, ...seeds?.get(node.id) })),
       links: data.links.map((link) => ({ ...link }))
     });
     element.dataset.nodeCount = String(data.nodes.length);
     element.dataset.linkCount = String(data.links.filter((link) => !link.membership).length);
-  }, [data]);
+  }, [data, boxPlan, schemaSeeds]);
 
   return (
     <section className="graph-shell graph-shell-3d" aria-label="Graph visualisation">
       <div className="graph-toolbar">
         <DimensionToggle value="3d" onChange={onDimensionChange} />
+        {graphView === "data" && (
+          <div className="dimension-toggle" role="group" aria-label="3D layout">
+            {([["model-boxes", "Boxes", "One box per model, laid out like the schema"], ["free", "Free", "Free-floating force layout"]] as const).map(([value, label, title]) => (
+              <button key={value} type="button" title={title} className={layout3d === value ? "active" : ""} aria-pressed={layout3d === value} onClick={() => {
+                setLayout3d(value);
+                writeLayout3D(value);
+              }}>{label}</button>
+            ))}
+          </div>
+        )}
         <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => graphRef.current?.zoomToFit(600, FIT_PADDING)} disabled={!snapshot}>
           <Maximize size={18} aria-hidden="true" />
         </button>
@@ -341,7 +420,7 @@ function nodeObject(
 }
 
 // Text drawn to a canvas texture: no HTML parsing, and it stays readable at any angle.
-function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, key: string): THREE.Sprite {
+function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, key: string, height = 4.2): THREE.Sprite {
   const fontSize = 40;
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d")!;
@@ -361,7 +440,6 @@ function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, 
   const material = new THREE.SpriteMaterial({ map: texture, depthWrite: false, transparent: true });
   extraMaterials.set(`label:${key}`, material);
   const sprite = new THREE.Sprite(material);
-  const height = 4.2;
   sprite.scale.set((canvas.width / canvas.height) * height, height, 1);
   return sprite;
 }
@@ -380,6 +458,95 @@ function sharedMaterial(cache: Map<string, THREE.Material>, key: string, create:
     cache.set(key, material);
   }
   return material;
+}
+
+// Keeps each record inside its model's box: a gentle pull to the centre, then any step that
+// would cross a wall is shortened to stop at it. Registered after the built-in forces, so
+// it has the last word on velocity each tick.
+function modelBoxForce(plan: ModelBoxPlan) {
+  const boxes = new Map(plan.boxes.map((box) => [box.key, box]));
+  let nodes: ForceNode[] = [];
+  const force = (alpha: number) => {
+    for (const node of nodes) {
+      const box = boxes.get(plan.boxOf.get(node.id) ?? "");
+      if (!box) continue;
+      for (const axis of ["x", "y", "z"] as const) {
+        const velocity = `v${axis}` as const;
+        const position = node[axis] ?? box.center[axis];
+        let step = (node[velocity] ?? 0) + (box.center[axis] - position) * 0.03 * alpha;
+        const half = Math.max(0, box.size[axis] / 2 - node.radius - 2);
+        const next = position + step;
+        if (next < box.center[axis] - half) step = box.center[axis] - half - position;
+        else if (next > box.center[axis] + half) step = box.center[axis] + half - position;
+        node[velocity] = step;
+      }
+    }
+  };
+  force.initialize = (initial: ForceNode[]) => { nodes = initial; };
+  return force;
+}
+
+type ForceSetter = (name: string, force?: unknown) => unknown;
+type LinkStrength = (link: { source: { id: string }; target: { id: string } }, index: number, links: unknown[]) => number;
+interface DefaultForces {
+  center: unknown;
+  linkStrength: unknown;
+}
+
+function applyBoxForces(graph: Graph, plan: ModelBoxPlan | null, defaults: DefaultForces | null) {
+  const d3Force = graph.d3Force.bind(graph) as unknown as ForceSetter;
+  const charge = d3Force("charge") as { distanceMax?: (distance: number) => unknown } | undefined;
+  const link = d3Force("link") as { strength?: (strength: unknown) => unknown } | undefined;
+  const defaultStrength = typeof defaults?.linkStrength === "function" ? defaults.linkStrength as LinkStrength : null;
+  if (plan) {
+    // Boxes hold their place; recentring the cloud would drag records against the walls,
+    // and long-range repulsion from other boxes would pin them to the far side.
+    d3Force("center", null);
+    charge?.distanceMax?.(70);
+    // Links between models would otherwise press records flat against the facing wall.
+    if (defaultStrength) {
+      link?.strength?.((edge: Parameters<LinkStrength>[0], index: number, links: unknown[]) => {
+        const base = defaultStrength(edge, index, links);
+        return plan.boxOf.get(edge.source.id) === plan.boxOf.get(edge.target.id) ? base : base * 0.06;
+      });
+    }
+    d3Force("modelBox", modelBoxForce(plan));
+  } else {
+    d3Force("modelBox", null);
+    charge?.distanceMax?.(Infinity);
+    if (defaultStrength) link?.strength?.(defaultStrength);
+    if (defaults?.center) d3Force("center", defaults.center);
+  }
+}
+
+// Translucent box, outline, and label per model: the same boxing the schema cards use.
+function boxObjects(
+  plan: ModelBoxPlan,
+  geometries: { fill: THREE.BufferGeometry; edges: THREE.BufferGeometry },
+  extraMaterials: Map<string, THREE.Material>
+): THREE.Group {
+  const group = new THREE.Group();
+  group.name = "model-boxes";
+  for (const box of plan.boxes) {
+    const fill = new THREE.Mesh(
+      geometries.fill,
+      sharedMaterial(extraMaterials, `box-fill:${box.color}`, () => new THREE.MeshBasicMaterial({ color: box.color, transparent: true, opacity: 0.045, depthWrite: false }))
+    );
+    const outline = new THREE.LineSegments(
+      geometries.edges,
+      sharedMaterial(extraMaterials, `box-edge:${box.color}`, () => new THREE.LineBasicMaterial({ color: box.color, transparent: true, opacity: 0.55 }))
+    );
+    for (const object of [fill, outline]) {
+      object.position.set(box.center.x, box.center.y, box.center.z);
+      object.scale.set(box.size.x, box.size.y, box.size.z);
+      group.add(object);
+    }
+    const labelHeight = Math.min(26, Math.max(10, box.size.x / 7));
+    const label = labelSprite(`${box.label} · ${box.count}`, extraMaterials, `box:${box.key}`, labelHeight);
+    label.position.set(box.center.x, box.center.y + box.size.y / 2 + labelHeight * 0.75, box.center.z + box.size.z / 2);
+    group.add(label);
+  }
+  return group;
 }
 
 function flyTo(graph: Graph, node: ForceNode) {
