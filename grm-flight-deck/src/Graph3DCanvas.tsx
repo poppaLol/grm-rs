@@ -14,7 +14,7 @@ import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
 import { coreOfCloud, declutterLabels, distanceToFrame, fitCamera, type LabelCandidate, type Point3 } from "./view3d";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
-import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
+import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphSelection, GraphView, SelectedGraphItem } from "./types";
 
 interface Graph3DCanvasProps {
   snapshot: FlightDeckSnapshot | null;
@@ -26,6 +26,8 @@ interface Graph3DCanvasProps {
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
   onOpenDetails?: () => void;
   onDimensionChange: (dimension: RenderDimension) => void;
+  /** The app's current selection, so it survives a rebuild and a switch from 2D. */
+  selection?: GraphSelection | null;
 }
 
 type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number };
@@ -115,7 +117,8 @@ export default function Graph3DCanvas({
   visualLayoutMode,
   visualContainers,
   onOpenDetails,
-  onDimensionChange
+  onDimensionChange,
+  selection = null
 }: Graph3DCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Graph | null>(null);
@@ -128,6 +131,10 @@ export default function Graph3DCanvas({
   const selectedLinkRef = useRef<string | null>(null);
   const callbacksRef = useRef({ onSelect, onHover });
   callbacksRef.current = { onSelect, onHover };
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  // Set by the scene effect: marks a record or link as selected without reporting it back.
+  const selectionApiRef = useRef<{ selectNode: (node: ForceNode | null) => void; selectLink: (id: string | null) => void } | null>(null);
   const [rendering, setRendering] = useState(false);
   const [layout3d, setLayout3d] = useState<Layout3D>(readLayout3D);
   const [boxLens, setBoxLens] = useState<BoxLens>(readBoxLens);
@@ -222,7 +229,7 @@ export default function Graph3DCanvas({
         setSelected(node);
         callbacksRef.current.onSelect({
           kind: "node",
-          id: node.render.anchorId ?? node.render.id,
+          id: entityIdOfNode(node),
           label: node.render.label,
           model: node.render.model,
           props: node.render.props
@@ -235,7 +242,7 @@ export default function Graph3DCanvas({
         setSelectedLink(link.id);
         callbacksRef.current.onSelect({
           kind: "edge",
-          id: link.render.sourceEntityId ?? link.render.id,
+          id: entityIdOfLink(link)!,
           label: link.render.label,
           model: link.render.model,
           props: link.render.props
@@ -281,6 +288,7 @@ export default function Graph3DCanvas({
       styleLinks();
     };
     styleLinks();
+    selectionApiRef.current = { selectNode: setSelected, selectLink: setSelectedLink };
 
     // Retina screens render 4x the pixels at full ratio; 1.5x keeps edges crisp for much less fill.
     graph.renderer().setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -347,6 +355,7 @@ export default function Graph3DCanvas({
     });
 
     return () => {
+      selectionApiRef.current = null;
       cancelAnimationFrame(ringFrame);
       graph.scene().remove(ring);
       (ring.material.map as THREE.Texture | null)?.dispose();
@@ -376,12 +385,17 @@ export default function Graph3DCanvas({
     disposeMaterials([...materialsRef.current.values(), ...extraMaterialsRef.current.values()]);
     materialsRef.current.clear();
     extraMaterialsRef.current.clear();
-    selectedRef.current = null;
-    selectedNodeRef.current = null;
-    element.dataset.selectedNode = "";
-    // New link objects are built from the accessors, so resetting the ref is enough.
-    selectedLinkRef.current = null;
-    element.dataset.selectedLink = "";
+    // Carry the app's selection into the rebuilt scene. Node materials and link styles are built
+    // from these refs, so setting them before the new data arrives is enough.
+    const seeds = boxPlan?.seeds ?? schemaSeeds;
+    const nodes: ForceNode[] = data ? data.nodes.map((node) => ({ ...node, ...seeds?.get(node.id) })) : [];
+    const links: ForceLink[] = data ? data.links.map((link) => ({ ...link })) : [];
+    const { node: selectedNode, linkId: selectedLinkId } = findSelection(selectionRef.current, nodes, links);
+    selectedRef.current = selectedNode?.id ?? null;
+    selectedNodeRef.current = selectedNode;
+    element.dataset.selectedNode = selectedNode?.id ?? "";
+    selectedLinkRef.current = selectedLinkId;
+    element.dataset.selectedLink = selectedLinkId ?? "";
     if (boxGroupRef.current) {
       graph.scene().remove(boxGroupRef.current);
       boxGroupRef.current = null;
@@ -411,15 +425,30 @@ export default function Graph3DCanvas({
       setRendering(false);
     });
     (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
-    const seeds = boxPlan?.seeds ?? schemaSeeds;
-    graph.graphData({
-      nodes: data.nodes.map((node) => ({ ...node, ...seeds?.get(node.id) })),
-      links: data.links.map((link) => ({ ...link }))
-    });
+    graph.graphData({ nodes, links });
     element.dataset.nodeCount = String(data.nodes.length);
     element.dataset.linkCount = String(data.links.filter((link) => !link.membership).length);
     return stopLabels;
   }, [data, boxPlan, schemaSeeds, graphView]);
+
+  // Follow selection changes made outside the scene, such as clearing it from the panel.
+  const selectionKey = selection ? `${selection.kind}:${selection.id}` : "";
+  useEffect(() => {
+    const graph = graphRef.current;
+    const api = selectionApiRef.current;
+    if (!graph || !api) return;
+    const { nodes, links } = graph.graphData();
+    const wanted = selectionRef.current;
+    // A click selects in the scene first; keep that record when it stands for the same entity
+    // (an open container region and its anchor share one).
+    const current = selectedNodeRef.current;
+    if (wanted?.kind === "node" && current && entityIdOfNode(current) === wanted.id) return;
+    const currentLink = links.find((link) => link.id === selectedLinkRef.current);
+    if (wanted?.kind === "edge" && currentLink && entityIdOfLink(currentLink) === wanted.id) return;
+    const { node, linkId } = findSelection(wanted, nodes, links);
+    if ((node?.id ?? null) !== selectedRef.current) api.selectNode(node);
+    if (linkId !== selectedLinkRef.current) api.selectLink(linkId);
+  }, [selectionKey]);
 
   return (
     <section className="graph-shell graph-shell-3d" aria-label="Graph visualisation">
@@ -480,6 +509,27 @@ function unitGeometries(): Record<Node3DGeometry, THREE.BufferGeometry> {
     "hex-prism": new THREE.CylinderGeometry(1, 1, 1, 6).rotateX(Math.PI / 2),
     octahedron: new THREE.OctahedronGeometry(1.2)
   };
+}
+
+/** The workspace entity a drawn record stands for: a container region reports its anchor. */
+function entityIdOfNode(node: Graph3DNode): string {
+  return node.render.anchorId ?? node.render.id;
+}
+
+function entityIdOfLink(link: Graph3DLink): string | null {
+  return link.render ? link.render.sourceEntityId ?? link.render.id : null;
+}
+
+/** Finds the drawn record or link for an app selection, if it is in this scene. */
+function findSelection(selection: GraphSelection | null, nodes: ForceNode[], links: ForceLink[]): { node: ForceNode | null; linkId: string | null } {
+  if (selection?.kind === "node") {
+    const node = nodes.find((entry) => entry.id === selection.id) ?? nodes.find((entry) => entityIdOfNode(entry) === selection.id) ?? null;
+    return { node, linkId: null };
+  }
+  if (selection?.kind === "edge") {
+    return { node: null, linkId: links.find((entry) => entityIdOfLink(entry) === selection.id)?.id ?? null };
+  }
+  return { node: null, linkId: null };
 }
 
 function nodeObject(

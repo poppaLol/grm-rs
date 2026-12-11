@@ -8,6 +8,7 @@ import {
   useFlightDeckGraphStore
 } from "./graphStore";
 import { GraphCanvas } from "./GraphCanvas";
+import { GraphErrorBoundary } from "./GraphErrorBoundary";
 import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
 import {
@@ -1021,6 +1022,13 @@ export function App() {
     setRenderDimension(dimension);
     writeRenderDimension(window.localStorage, dimension);
   }, []);
+  // A 3D view that cannot start (no WebGL, or its chunk fails to load) falls back to 2D and
+  // saves that, so a remembered 3D choice cannot leave the app blank on every load.
+  const handle3dFailure = useCallback((error: unknown) => {
+    console.error("3D view failed; showing 2D", error);
+    changeRenderDimension("2d");
+    setToast({ message: "The 3D view could not start in this browser, so the graph is shown in 2D.", error: true });
+  }, [changeRenderDimension]);
   const [projectionOverlay, setProjectionOverlay] = useState(() =>
     readVisualProjectionOverlay(window.localStorage, graphStore.getState().selectedProfileId, graphStore.getState().settings.workspace)
   );
@@ -1268,10 +1276,12 @@ export function App() {
   };
 
   const profileName = profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection";
-  // A hidden query bar can still be narrowing the graph; the button that brings it back says so.
-  const filterActive = graphView === "data"
+  // A hidden query bar can still be narrowing the graph, by a filter or by an executed query
+  // whose result replaced the snapshot; the button that brings it back says so.
+  const queryNarrowed = lastExecutedQuery !== null && lastExecutedQuery.queryKind !== "local_summary";
+  const filterActive = queryNarrowed || (graphView === "data"
     ? Object.entries(DEFAULT_GRAPH_FILTER).some(([key, value]) => filter[key as keyof typeof filter] !== value)
-    : schemaFilter.trim() !== "";
+    : schemaFilter.trim() !== "");
   const connectButton = (
     <button type="button" className={`action-button ${connectionStatus === "connected" ? "connected-button" : ""}`} onClick={() => connectionStatus === "connected" ? disconnect() : void load(undefined, true)} aria-pressed={connectionStatus === "connected"} disabled={loading || Boolean(profileAction) || !selectedProfileId || (connectionStatus !== "connected" && settings.workspace.trim() === "")}>
       {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : connectionStatus === "connected" ? <Unplug size={16} aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
@@ -1711,6 +1721,7 @@ export function App() {
               )}
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
                 {renderDimension === "3d" ? (
+                  <GraphErrorBoundary onError={handle3dFailure}>
                   <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
                     <Graph3DCanvas
                       snapshot={graphSnapshot}
@@ -1722,8 +1733,10 @@ export function App() {
                       visualContainers={projectionOverlay.containers}
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
+                      selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
                     />
                   </Suspense>
+                  </GraphErrorBoundary>
                 ) : (
                 <GraphCanvas
                   snapshot={graphSnapshot}

@@ -148,9 +148,12 @@ export function buildBoxPlan(data: Graph3DData, grouping: BoxGrouping, floors: B
   const workstreams = grouping === "workstream" && hasWorkstreams(data) ? assignWorkstreams(records, links) : null;
   const severities = floors === "severity" ? derivedSeverity(records, links) : null;
 
+  const drawn = new Set(data.nodes.map((node) => node.id));
   const inputs: BoxPlanNode[] = data.nodes.map((node) => {
-    // Container regions sit with the record they stand for.
-    const groupId = node.render.kind === "container" && node.render.anchorId ? node.render.anchorId : node.id;
+    // An open container region sits with the record it stands for. A collapsed region hides
+    // that record and takes over its links, so it is grouped by its own id.
+    const anchorId = node.render.kind === "container" ? node.render.anchorId : undefined;
+    const groupId = anchorId && drawn.has(anchorId) ? anchorId : node.id;
     const floor = floors === "status" ? statusStage(node.render.props.status)
       : severities ? severities.get(node.id) ?? "none"
       : undefined;

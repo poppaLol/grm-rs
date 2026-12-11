@@ -4,6 +4,7 @@ import test from "node:test";
 import { assignWorkstreams, buildBoxPlan, derivedSeverity, OUTSIDE_BOX_KEY, SHARED_BOX_KEY, STATUS_FLOORS, statusStage } from "../src/areaLens";
 import { fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
 import { toGraph3DData } from "../src/graph3dModel";
+import { buildVisualContainerMap } from "../src/containerMap";
 import { BOX_GAP, boxesSeparated, FLOOR_HEIGHT } from "../src/modelBoxes";
 import { buildRenderModel } from "../src/renderModel";
 
@@ -83,6 +84,21 @@ test("workstream boxes hold every record and never overlap", () => {
     const box = plan.boxes.find((entry) => entry.key === `workstream:${item.id}`)!;
     assert.equal(box.label, String(item.render.props.title ?? item.render.label), "named by the roadmap item's title");
   }
+});
+
+test("collapsed roadmap regions anchor their own workstream boxes", () => {
+  // A collapsed region hides its roadmap item and takes over its links.
+  const rule = { parentModel: "RoadmapItem", childModel: "WorkSlice", viaEdgeModel: "HAS_WORK_SLICE", collapse: "collapsed" };
+  const map = buildVisualContainerMap(fixtureSnapshot, { work: rule });
+  assert.ok(map.regions.length > 0);
+  const data = toGraph3DData(buildRenderModel(fixtureSnapshot, "data", fixtureVisualProjection, map));
+  const plan = buildBoxPlan(data, "workstream", "none");
+  const regions = data.nodes.filter((entry) => entry.render.kind === "container");
+  assert.equal(regions.length, map.regions.length);
+  for (const region of regions) {
+    assert.equal(plan.boxOf.get(region.id), `workstream:${region.id}`);
+  }
+  assert.ok(plan.boxes.every((box) => !box.key.startsWith("model:")), "no per-model boxes under workstream grouping");
 });
 
 test("status floors stack planned, in progress and done, and seeds start on their own storey", () => {
