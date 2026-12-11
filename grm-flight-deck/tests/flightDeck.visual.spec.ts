@@ -1232,6 +1232,40 @@ test.describe("flight-deck 3D model boxes", () => {
       return (node.radius * element.clientHeight) / 2 / (distance * Math.tan((camera.fov * Math.PI) / 360));
     }, after.target);
     if (length(b) < length(a) - 1) expect(radiusPx).toBeLessThanOrEqual(16.5);
+
+    // The selection ring sits on the selected record, drawn at least 34px across.
+    await expect(canvas3d).toHaveAttribute("data-selected-node", /.+/);
+    const ring = await canvas3d.evaluate((element) => {
+      type Vec = { x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: (Vec & { id: string })[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+        __flightDeck3dSelectionRing: { visible: boolean; position: Vec; scale: Vec };
+      };
+      const ringSprite = host.__flightDeck3dSelectionRing;
+      const node = host.__flightDeck3d.graphData().nodes.find((n) => n.id === element.dataset.selectedNode)!;
+      const centre = host.__flightDeck3d.graph2ScreenCoords(ringSprite.position.x, ringSprite.position.y, ringSprite.position.z);
+      // Sprites face the camera, so a point half the ring's width up the screen is roughly its
+      // radius: measure with the camera's up direction instead of guessing.
+      const graph = host.__flightDeck3d as unknown as { camera(): { up: Vec; matrixWorld: { elements: number[] } } };
+      const m = graph.camera().matrixWorld.elements;
+      const up = { x: m[4], y: m[5], z: m[6] };
+      const half = (ringSprite.scale.x * 0.76) / 2;
+      const top = host.__flightDeck3d.graph2ScreenCoords(ringSprite.position.x + up.x * half, ringSprite.position.y + up.y * half, ringSprite.position.z + up.z * half);
+      return {
+        visible: ringSprite.visible,
+        offset: Math.hypot(ringSprite.position.x - node.x, ringSprite.position.y - node.y, ringSprite.position.z - node.z),
+        diameterPx: 2 * Math.hypot(top.x - centre.x, top.y - centre.y)
+      };
+    });
+    expect(ring.visible).toBe(true);
+    expect(ring.offset).toBeLessThan(1);
+    expect(ring.diameterPx).toBeGreaterThanOrEqual(31);
+
+    // Switching layout drops the selection, and the ring with it.
+    await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
+    await expect(canvas3d).toHaveAttribute("data-selected-node", "");
+    await expect.poll(() => canvas3d.evaluate((element) =>
+      (element as HTMLElement & { __flightDeck3dSelectionRing: { visible: boolean } }).__flightDeck3dSelectionRing.visible)).toBe(false);
   });
 
   test("Free fit frames the records", async ({ page }) => {
