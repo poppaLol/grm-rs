@@ -34,6 +34,13 @@ type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
 
 const BACKGROUND = "#0a0d0e";
 const SELECTED_EMISSIVE = new THREE.Color("#ffb000");
+// A light tint only: the ring marks the selection, and the record keeps its own colour.
+const SELECTED_EMISSIVE_INTENSITY = 0.3;
+// The selection ring is at least this many CSS pixels across, and pulses gently.
+const SELECTION_RING_MIN_PX = 34;
+const SELECTION_RING_PULSE_MS = 1400;
+// The ring's diameter as a fraction of its sprite: the rest is room for its glow.
+const SELECTION_RING_FRACTION = 0.76;
 // Same amber the 2D canvas uses for a selected edge.
 const SELECTED_EDGE_COLOR = "#ffd166";
 const SELECTED_EDGE_WIDTH = 1.1;
@@ -116,6 +123,8 @@ export default function Graph3DCanvas({
   // Halo, outline, and shared link materials: disposed with the scene or on reload.
   const extraMaterialsRef = useRef(new Map<string, THREE.Material>());
   const selectedRef = useRef<string | null>(null);
+  // The selected record itself, so the selection ring can follow it as the layout moves.
+  const selectedNodeRef = useRef<ForceNode | null>(null);
   const selectedLinkRef = useRef<string | null>(null);
   const callbacksRef = useRef({ onSelect, onHover });
   callbacksRef.current = { onSelect, onHover };
@@ -210,7 +219,7 @@ export default function Graph3DCanvas({
       })
       .onNodeClick((node) => {
         setSelectedLink(null);
-        setSelected(node.id);
+        setSelected(node);
         callbacksRef.current.onSelect({
           kind: "node",
           id: node.render.anchorId ?? node.render.id,
@@ -238,11 +247,14 @@ export default function Graph3DCanvas({
         callbacksRef.current.onSelect(null);
       });
 
-    const setSelected = (id: string | null) => {
+    const setSelected = (node: ForceNode | null) => {
+      const id = node?.id ?? null;
       selectedRef.current = id;
+      selectedNodeRef.current = node;
+      element.dataset.selectedNode = id ?? "";
       for (const [nodeId, material] of materials) {
         material.emissive.copy(nodeId === id ? SELECTED_EMISSIVE : BLACK);
-        material.emissiveIntensity = nodeId === id ? 0.55 : 0;
+        material.emissiveIntensity = nodeId === id ? SELECTED_EMISSIVE_INTENSITY : 0;
       }
     };
 
@@ -308,7 +320,38 @@ export default function Graph3DCanvas({
     resizeObserver.observe(element);
     (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d = graph;
 
+    // Selection ring: an amber ring around the selected record, drawn over everything so it
+    // stays findable in a dense scene, never smaller than SELECTION_RING_MIN_PX on screen.
+    const ring = selectionRing();
+    graph.scene().add(ring);
+    (element as HTMLElement & { __flightDeck3dSelectionRing?: THREE.Sprite }).__flightDeck3dSelectionRing = ring;
+    const depthOf = new THREE.Vector3();
+    let ringFrame = requestAnimationFrame(function followSelection(time: number) {
+      ringFrame = requestAnimationFrame(followSelection);
+      const node = selectedNodeRef.current;
+      const height = element.clientHeight;
+      if (!node || !Number.isFinite(node.x) || height === 0) {
+        ring.visible = false;
+        return;
+      }
+      const camera = graph.camera() as THREE.PerspectiveCamera;
+      ring.position.set(node.x!, node.y!, node.z!);
+      depthOf.copy(ring.position).applyMatrix4(camera.matrixWorldInverse);
+      const depth = Math.max(-depthOf.z, 1e-3);
+      const worldPerPx = (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / height;
+      const pulse = 1 + 0.08 * Math.sin((time / SELECTION_RING_PULSE_MS) * Math.PI * 2);
+      // Just outside the record, or the minimum on-screen size, whichever is bigger.
+      const ringDiameter = Math.max(node.radius * 2.2, SELECTION_RING_MIN_PX * worldPerPx);
+      ring.scale.setScalar((ringDiameter / SELECTION_RING_FRACTION) * pulse);
+      ring.visible = true;
+    });
+
     return () => {
+      cancelAnimationFrame(ringFrame);
+      graph.scene().remove(ring);
+      (ring.material.map as THREE.Texture | null)?.dispose();
+      ring.material.dispose();
+      delete (element as HTMLElement & { __flightDeck3dSelectionRing?: THREE.Sprite }).__flightDeck3dSelectionRing;
       resizeObserver.disconnect();
       element.removeEventListener("pointermove", updateLinkPicking);
       delete (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d;
@@ -334,6 +377,8 @@ export default function Graph3DCanvas({
     materialsRef.current.clear();
     extraMaterialsRef.current.clear();
     selectedRef.current = null;
+    selectedNodeRef.current = null;
+    element.dataset.selectedNode = "";
     // New link objects are built from the accessors, so resetting the ref is enough.
     selectedLinkRef.current = null;
     element.dataset.selectedLink = "";
@@ -452,7 +497,7 @@ function nodeObject(
   });
   if (node.id === selectedId) {
     material.emissive.copy(SELECTED_EMISSIVE);
-    material.emissiveIntensity = 0.55;
+    material.emissiveIntensity = SELECTED_EMISSIVE_INTENSITY;
   }
   materials.set(node.id, material);
   const mesh = new THREE.Mesh(geometries[node.geometry], material);
@@ -512,6 +557,36 @@ function labelSprite(text: string, extraMaterials: Map<string, THREE.Material>, 
   if (onTop) sprite.renderOrder = 20;
   sprite.scale.set((canvas.width / canvas.height) * height, height, 1);
   sprite.userData.aspect = canvas.width / canvas.height;
+  return sprite;
+}
+
+// An amber ring with a soft glow, on a transparent canvas texture.
+function selectionRing(): THREE.Sprite {
+  const size = 256;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext("2d")!;
+  const radius = (size * SELECTION_RING_FRACTION) / 2;
+  context.fillStyle = "rgba(255, 176, 0, 0.1)";
+  context.beginPath();
+  context.arc(size / 2, size / 2, radius, 0, Math.PI * 2);
+  context.fill();
+  context.shadowColor = "rgba(255, 176, 0, 0.9)";
+  context.shadowBlur = 22;
+  context.strokeStyle = "#ffb000";
+  context.lineWidth = size * 0.05;
+  context.stroke();
+  context.shadowBlur = 0;
+  context.strokeStyle = "rgba(255, 240, 200, 0.85)";
+  context.lineWidth = size * 0.012;
+  context.stroke();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, depthWrite: false, transparent: true }));
+  // Over the box labels (20) and links (10).
+  sprite.renderOrder = 30;
+  sprite.visible = false;
   return sprite;
 }
 
