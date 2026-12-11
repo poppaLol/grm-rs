@@ -30,9 +30,13 @@ main {
   height: 100vh;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
   background: #0a0d0e;
+}
+
+main.connection-bar-hidden {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 h1,
@@ -115,12 +119,22 @@ h3 {
 
 .query-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.65rem;
   align-items: end;
   padding: 0.75rem 1.15rem;
   border-bottom: 1px solid #263139;
   background: #0d1315;
+}
+
+.query-bar > * {
+  grid-column: 1;
+}
+
+/* The hide button sits at the right of the first row, beside the command input. */
+.query-bar > .query-bar-hide {
+  grid-column: 2;
+  grid-row: 1;
 }
 
 .query-controls-row,
@@ -393,26 +407,107 @@ button:disabled {
   min-height: auto;
 }
 
+/* Sits in the tab row, between the tabs and the bar buttons. */
 .status-line {
+  flex: 1 1 auto;
   display: flex;
   gap: 0.75rem;
   align-items: center;
-  min-height: 3rem;
+  min-width: 0;
   overflow: hidden;
-  padding: 0.45rem 1.15rem;
-  border-bottom: 1px solid #263139;
   color: #a9b8b7;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   line-height: 1.25rem;
+  white-space: nowrap;
+}
+
+.workspace-nav-row {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  border-bottom: 1px solid #263139;
+  background: #0b1012;
 }
 
 .workspace-nav {
+  flex: 0 0 auto;
+  min-width: 0;
   display: flex;
   gap: 0;
   align-items: center;
   padding: 0 1.15rem;
-  border-bottom: 1px solid #263139;
-  background: #0b1012;
+}
+
+.nav-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  padding-right: 1.15rem;
+}
+
+.nav-actions:empty {
+  display: none;
+}
+
+.nav-query-button {
+  display: inline-flex;
+  gap: 0.4rem;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0.25rem 0.7rem;
+}
+
+.filter-badge {
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: #3a2f12;
+  color: #ffd166;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.nav-connection {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 0.55rem;
+  align-items: center;
+  padding: 0.3rem 0;
+}
+
+.nav-connection .connection-summary-text {
+  min-width: 0;
+  max-width: min(32vw, 28rem);
+}
+
+.nav-connection .action-button {
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0.25rem 0.7rem;
+}
+
+.connection-dot {
+  flex: 0 0 auto;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: #5d6b70;
+}
+
+.connection-dot.connected {
+  background: #4fd08a;
+}
+
+.connection-dot.loading {
+  background: #f2c14e;
+}
+
+.connection-dot.failed {
+  background: #ff7a66;
 }
 
 .workspace-nav button {
@@ -440,28 +535,36 @@ button:disabled {
   min-width: 0;
 }
 
-.hover-preview,
-.error {
-  display: -webkit-box;
+.status-line > span {
   overflow: hidden;
   text-overflow: ellipsis;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
 }
 
-.status-item,
 .security-status {
   flex: 0 0 auto;
   white-space: nowrap;
 }
 
+/* The snapshot summary gives way first, so a hovered record's name stays readable. */
 .status-item {
-  display: grid;
-  grid-template-rows: 1.25rem 1.25rem;
+  flex: 0 3 auto;
+  display: flex;
+  gap: 0.4rem;
+}
+
+.status-item > span:first-child {
+  flex: 0 0 auto;
+  color: #c3d0d0;
+}
+
+.status-item > span + span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hover-preview {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   color: #7fbfd9;
 }
 
@@ -500,7 +603,7 @@ button:disabled {
 }
 
 .error {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   color: #ffb2a3;
 }
 
@@ -845,6 +948,11 @@ button:disabled {
   min-height: 0;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+/* Keeps the graph in the growing row when the query bar and its message are hidden. */
+.graph-column > .query-workbench {
+  grid-row: 3;
 }
 
 .connected-button {
@@ -1333,8 +1441,35 @@ pre {
   main {
     height: auto;
     min-height: 100vh;
-    grid-template-rows: auto auto auto auto;
+    grid-template-rows: auto auto auto;
     overflow: visible;
+  }
+
+  main.connection-bar-hidden {
+    grid-template-rows: auto auto;
+  }
+
+  .workspace-nav-row {
+    flex-wrap: wrap;
+    gap: 0;
+  }
+
+  .workspace-nav {
+    flex: 1 1 100%;
+  }
+
+  .workspace-nav-row .status-line {
+    order: 3;
+    flex: 1 1 100%;
+    padding: 0.2rem 0.5rem 0.4rem;
+  }
+
+  .nav-actions {
+    padding: 0.3rem 0.5rem;
+  }
+
+  .nav-connection .connection-summary-text {
+    display: none;
   }
 
   .topbar {
@@ -1425,4 +1560,79 @@ pre {
   .schema-inspection-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* 2D/3D switch shared by both graph canvases. */
+.dimension-toggle {
+  display: inline-flex;
+  align-self: center;
+  border: 1px solid #263139;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.dimension-toggle button {
+  min-width: 2.4rem;
+  padding: 0.3rem 0.55rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #98aaa9;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.dimension-toggle button.active {
+  background: #1b2a30;
+  color: #ffd166;
+}
+
+.graph-canvas-3d {
+  cursor: grab;
+}
+
+.graph-canvas-3d:active {
+  cursor: grabbing;
+}
+
+.graph-3d-hint {
+  position: absolute;
+  z-index: 2;
+  left: 0.8rem;
+  bottom: 0.7rem;
+  color: #6f8385;
+  font-size: 0.72rem;
+  pointer-events: none;
+}
+
+.graph-3d-tooltip {
+  display: grid;
+  gap: 0.1rem;
+  max-width: 22rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #263139;
+  border-radius: 5px;
+  background: rgb(10 13 14 / 0.92);
+  color: #dce8ea;
+  font: 600 0.75rem/1.3 system-ui, sans-serif;
+}
+
+.graph-3d-tooltip strong {
+  color: #98aaa9;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.graph-3d-select {
+  align-self: center;
+  height: 1.9rem;
+  padding: 0 0.4rem;
+  border: 1px solid #263139;
+  border-radius: 5px;
+  background: #0f1518;
+  color: #c3d1d0;
+  font-size: 0.75rem;
 }

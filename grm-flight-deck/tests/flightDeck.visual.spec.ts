@@ -1,5 +1,6 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import type { Core } from "cytoscape";
+import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
 import { fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
 
 const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
@@ -966,6 +967,514 @@ test.describe("flight-deck Visual Design Space", () => {
       (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy.nodes().unselect();
     });
     await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "0");
+  });
+
+  test("3D view draws the same graph, selects by click, and remembers the choice", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(canvas3d.locator("canvas").first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 15_000 });
+    const nodeIds = new Set(fixtureSnapshot.nodes.map((node) => node.id));
+    const loadedEdges = fixtureSnapshot.edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
+    await expect(canvas3d).toHaveAttribute("data-node-count", String(fixtureSnapshot.nodes.length));
+    await expect(canvas3d).toHaveAttribute("data-link-count", String(loadedEdges.length));
+    await expect(page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" })).toHaveAttribute("aria-pressed", "true");
+    // Let the camera finish its fit transition before reading pixels or clicking.
+    await page.waitForTimeout(900);
+
+    const painted = await canvas3d.evaluate((element) => {
+      const webgl = element.querySelector("canvas") as HTMLCanvasElement;
+      const copy = document.createElement("canvas");
+      copy.width = webgl.width;
+      copy.height = webgl.height;
+      const context = copy.getContext("2d")!;
+      context.drawImage(webgl, 0, 0);
+      const pixels = context.getImageData(0, 0, copy.width, copy.height).data;
+      let count = 0;
+      for (let offset = 0; offset < pixels.length; offset += 4) {
+        if (Math.abs(pixels[offset] - 10) + Math.abs(pixels[offset + 1] - 13) + Math.abs(pixels[offset + 2] - 14) > 24) count += 1;
+      }
+      return count;
+    });
+    expect(painted).toBeGreaterThan(500);
+
+    const point = await canvas3d.evaluate((element) => {
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      // Pick the node nearest the centre of the view, away from the toolbar.
+      const projected = graph.graphData().nodes.map((node) => ({ node, screen: graph.graph2ScreenCoords(node.x, node.y, node.z) }));
+      projected.sort((a, b) => Math.hypot(a.screen.x - rect.width / 2, a.screen.y - rect.height / 2) - Math.hypot(b.screen.x - rect.width / 2, b.screen.y - rect.height / 2));
+      return { x: rect.left + projected[0].screen.x, y: rect.top + projected[0].screen.y };
+    });
+    // The 3D view resolves the object under the pointer on its next frame, so hover first.
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+
+    // Edges select too: click the middle of a straight link well away from any node,
+    // once the camera has finished flying to the selected node.
+    await page.waitForTimeout(1200);
+    const edgePoint = await canvas3d.evaluate((element) => {
+      type End = { id: string; x: number; y: number; z: number };
+      type Link3D = { id: string; source: End; target: End; membership: boolean; curvature: number; render: { model: string } | null };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: End[]; links: Link3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      const { nodes, links } = graph.graphData();
+      const nodeScreens = nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
+      const segments = links.map((link) => ({
+        link,
+        a: graph.graph2ScreenCoords(link.source.x, link.source.y, link.source.z),
+        b: graph.graph2ScreenCoords(link.target.x, link.target.y, link.target.z)
+      }));
+      const distanceToSegment = (p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+        const length = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+        const t = length === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / length));
+        return Math.hypot(p.x - (a.x + t * (b.x - a.x)), p.y - (a.y + t * (b.y - a.y)));
+      };
+      for (const { link, a, b } of segments) {
+        if (link.membership || !link.render || link.curvature !== 0) continue;
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        // No node, and no other line, close enough to take the click instead.
+        const clear = nodeScreens.every((screen) => Math.hypot(screen.x - mid.x, screen.y - mid.y) > 28)
+          && segments.every((other) => other.link === link || distanceToSegment(mid, other.a, other.b) > 14);
+        const inside = mid.x > 40 && mid.y > 80 && mid.x < rect.width - 40 && mid.y < rect.height - 40;
+        // The Selection panel may now cover part of the canvas.
+        const visible = element.contains(document.elementFromPoint(rect.left + mid.x, rect.top + mid.y));
+        if (clear && inside && visible && Math.hypot(a.x - b.x, a.y - b.y) > 60) {
+          return { id: link.id, model: link.render.model, x: rect.left + mid.x, y: rect.top + mid.y };
+        }
+      }
+      return null;
+    });
+    expect(edgePoint).not.toBeNull();
+    // Nudge off and back on so the hit radius is refreshed for the current zoom before clicking.
+    await page.mouse.move(edgePoint!.x + 2, edgePoint!.y + 2);
+    await page.mouse.move(edgePoint!.x, edgePoint!.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(edgePoint!.x, edgePoint!.y);
+    await expect(canvas3d).toHaveAttribute("data-selected-link", edgePoint!.id);
+    const selection = page.getByRole("complementary", { name: "Selection", exact: true });
+    await expect(selection.locator(".kind")).toContainText("edge");
+
+    await page.reload();
+    await expect(page.getByTestId("graph-3d").locator("canvas").first()).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
+    await expect(page.getByTestId("graph-3d")).toHaveCount(0);
+    expect((await renderedGraph(page)).nodes).toHaveLength(fixtureSnapshot.nodes.length);
+  });
+});
+
+test.describe("flight-deck 3D model boxes", () => {
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  test("each model gets a box that holds its records, and Free removes the boxes", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    const layout = page.getByRole("group", { name: "3D layout" });
+    await expect(layout.getByRole("button", { name: "Boxes" })).toHaveAttribute("aria-pressed", "true");
+    const models = new Set(fixtureSnapshot.nodes.map((node) => node.model));
+    await expect(canvas3d).toHaveAttribute("data-box-count", String(models.size));
+
+    const escaped = await canvas3d.evaluate((element) => {
+      type Box = { key: string; center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] } };
+        __flightDeck3dBoxes: { boxes: Box[]; boxOf: Map<string, string> };
+      };
+      const boxes = new Map(host.__flightDeck3dBoxes.boxes.map((box) => [box.key, box]));
+      return host.__flightDeck3d.graphData().nodes.filter((node) => {
+        const box = boxes.get(host.__flightDeck3dBoxes.boxOf.get(node.id)!)!;
+        return (["x", "y", "z"] as const).some((axis) => Math.abs(node[axis] - box.center[axis]) > box.size[axis] / 2 + 0.5);
+      }).map((node) => node.id);
+    });
+    expect(escaped).toEqual([]);
+
+    // Workstream boxes with status storeys: every record stays on its own storey.
+    await page.getByLabel("Group boxes by").selectOption("workstream");
+    await page.getByLabel("Floors").selectOption("status");
+    await expect.poll(() => canvas3d.evaluate((element) => {
+      const plan = (element as HTMLElement & { __flightDeck3dBoxes: { floors: { keys: string[] } | null; boxes: { key: string }[] } | null }).__flightDeck3dBoxes;
+      return Boolean(plan?.floors && plan.boxes.some((box) => box.key.startsWith("workstream:")));
+    })).toBe(true);
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    const offStorey = await canvas3d.evaluate((element) => {
+      type Cell = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      type Node3D = { id: string; x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] } };
+        __flightDeck3dBoxes: { cellOf: Map<string, Cell> };
+      };
+      return host.__flightDeck3d.graphData().nodes.filter((node) => {
+        const cell = host.__flightDeck3dBoxes.cellOf.get(node.id)!;
+        return (["x", "y", "z"] as const).some((axis) => Math.abs(node[axis] - cell.center[axis]) > cell.size[axis] / 2 + 0.5);
+      }).map((node) => node.id);
+    });
+    expect(offStorey).toEqual([]);
+    await page.reload();
+    await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
+    await expect(page.getByLabel("Floors")).toHaveValue("status");
+
+    await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
+    await expect(canvas3d).toHaveAttribute("data-box-count", "0");
+    await page.reload();
+    await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("fit fills the view with the box plan, below the toolbar, and box labels never overlap", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Group boxes by").selectOption("workstream");
+    await page.getByLabel("Floors").selectOption("status");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    // The fit is a 600ms camera move after the layout settles.
+    await page.waitForTimeout(1000);
+
+    const framing = await canvas3d.evaluate((element) => {
+      type Box = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+        __flightDeck3dBoxes: { boxes: Box[] };
+      };
+      const points = host.__flightDeck3dBoxes.boxes.flatMap((box) => [-0.5, 0.5].flatMap((dx) => [-0.5, 0.5].flatMap((dy) => [-0.5, 0.5].map((dz) =>
+        host.__flightDeck3d.graph2ScreenCoords(box.center.x + dx * box.size.x, box.center.y + dy * box.size.y, box.center.z + dz * box.size.z)))));
+      const toolbar = element.parentElement!.querySelector(".graph-toolbar")!.getBoundingClientRect();
+      const canvas = element.getBoundingClientRect();
+      return {
+        width: element.clientWidth,
+        height: element.clientHeight,
+        toolbarBottom: toolbar.bottom - canvas.top,
+        minX: Math.min(...points.map((p) => p.x)),
+        maxX: Math.max(...points.map((p) => p.x)),
+        minY: Math.min(...points.map((p) => p.y)),
+        maxY: Math.max(...points.map((p) => p.y))
+      };
+    });
+    expect(framing.minX).toBeGreaterThanOrEqual(-2);
+    expect(framing.maxX).toBeLessThanOrEqual(framing.width + 2);
+    expect(framing.minY).toBeGreaterThanOrEqual(framing.toolbarBottom - 2);
+    expect(framing.maxY).toBeLessThanOrEqual(framing.height + 2);
+    const filled = Math.max((framing.maxX - framing.minX) / framing.width, (framing.maxY - framing.minY) / (framing.height - framing.toolbarBottom));
+    expect(filled).toBeGreaterThan(0.8);
+
+    await expect(canvas3d).toHaveAttribute("data-box-labels", /^[1-9]\d*\/\d+$/);
+    const overlaps = await canvas3d.evaluate((element) => {
+      const rects = (element as HTMLElement & { __flightDeck3dLabelRects: { key: string; left: number; top: number; width: number; height: number }[] }).__flightDeck3dLabelRects;
+      const found: string[] = [];
+      rects.forEach((a, i) => rects.slice(i + 1).forEach((b) => {
+        if (a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height) found.push(`${a.key} / ${b.key}`);
+      }));
+      return found;
+    });
+    expect(overlaps).toEqual([]);
+  });
+
+  test("clicking a record centres it from the same angle, without diving in", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.waitForTimeout(1000);
+    type CameraState = { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number } };
+    const camera = () => canvas3d.evaluate((element): CameraState => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { camera(): { position: { x: number; y: number; z: number } }; controls(): { target: { x: number; y: number; z: number } } } }).__flightDeck3d;
+      const { x, y, z } = graph.camera().position;
+      const target = graph.controls().target;
+      return { position: { x, y, z }, target: { x: target.x, y: target.y, z: target.z } };
+    });
+    const before = await camera();
+    const point = await canvas3d.evaluate((element) => {
+      type Node3D = { x: number; y: number; z: number };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      const projected = graph.graphData().nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
+      projected.sort((a, b) => Math.hypot(a.x - rect.width / 2, a.y - rect.height / 2) - Math.hypot(b.x - rect.width / 2, b.y - rect.height / 2));
+      return { x: rect.left + projected[0].x, y: rect.top + projected[0].y };
+    });
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+    await page.waitForTimeout(1300);
+    const after = await camera();
+
+    // The camera now pivots on a record...
+    const pivotGap = await canvas3d.evaluate((element, target) => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: { x: number; y: number; z: number }[] } } }).__flightDeck3d;
+      return Math.min(...graph.graphData().nodes.map((node) => Math.hypot(node.x - target.x, node.y - target.y, node.z - target.z)));
+    }, after.target);
+    expect(pivotGap).toBeLessThan(1);
+    // ...seen from the same direction as before the click...
+    const offset = (state: CameraState) => ({ x: state.position.x - state.target.x, y: state.position.y - state.target.y, z: state.position.z - state.target.z });
+    const length = (v: { x: number; y: number; z: number }) => Math.hypot(v.x, v.y, v.z);
+    const [a, b] = [offset(before), offset(after)];
+    expect((a.x * b.x + a.y * b.y + a.z * b.z) / (length(a) * length(b))).toBeGreaterThan(0.999);
+    // ...no further back than it was, and not so close that the record fills the view: it is
+    // at most 16px in radius, unless the camera was already closer than that.
+    expect(length(b)).toBeLessThanOrEqual(length(a) + 1);
+    const radiusPx = await canvas3d.evaluate((element, target) => {
+      const graph = (element as HTMLElement & { __flightDeck3d: { camera(): { fov: number; position: { x: number; y: number; z: number } }; graphData(): { nodes: { x: number; y: number; z: number; radius: number }[] } } }).__flightDeck3d;
+      const node = graph.graphData().nodes.reduce((best, n) =>
+        Math.hypot(n.x - target.x, n.y - target.y, n.z - target.z) < Math.hypot(best.x - target.x, best.y - target.y, best.z - target.z) ? n : best);
+      const camera = graph.camera();
+      const distance = Math.hypot(camera.position.x - node.x, camera.position.y - node.y, camera.position.z - node.z);
+      return (node.radius * element.clientHeight) / 2 / (distance * Math.tan((camera.fov * Math.PI) / 360));
+    }, after.target);
+    if (length(b) < length(a) - 1) expect(radiusPx).toBeLessThanOrEqual(16.5);
+
+    // The selection ring sits on the selected record, drawn at least 34px across.
+    await expect(canvas3d).toHaveAttribute("data-selected-node", /.+/);
+    const ring = await canvas3d.evaluate((element) => {
+      type Vec = { x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: (Vec & { id: string })[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+        __flightDeck3dSelectionRing: { visible: boolean; position: Vec; scale: Vec };
+      };
+      const ringSprite = host.__flightDeck3dSelectionRing;
+      const node = host.__flightDeck3d.graphData().nodes.find((n) => n.id === element.dataset.selectedNode)!;
+      const centre = host.__flightDeck3d.graph2ScreenCoords(ringSprite.position.x, ringSprite.position.y, ringSprite.position.z);
+      // Sprites face the camera, so a point half the ring's width up the screen is roughly its
+      // radius: measure with the camera's up direction instead of guessing.
+      const graph = host.__flightDeck3d as unknown as { camera(): { up: Vec; matrixWorld: { elements: number[] } } };
+      const m = graph.camera().matrixWorld.elements;
+      const up = { x: m[4], y: m[5], z: m[6] };
+      const half = (ringSprite.scale.x * 0.76) / 2;
+      const top = host.__flightDeck3d.graph2ScreenCoords(ringSprite.position.x + up.x * half, ringSprite.position.y + up.y * half, ringSprite.position.z + up.z * half);
+      return {
+        visible: ringSprite.visible,
+        offset: Math.hypot(ringSprite.position.x - node.x, ringSprite.position.y - node.y, ringSprite.position.z - node.z),
+        diameterPx: 2 * Math.hypot(top.x - centre.x, top.y - centre.y)
+      };
+    });
+    expect(ring.visible).toBe(true);
+    expect(ring.offset).toBeLessThan(1);
+    expect(ring.diameterPx).toBeGreaterThanOrEqual(31);
+
+    // Clicking empty space clears the selection, and the ring with it.
+    const corner = (await canvas3d.boundingBox())!;
+    await page.mouse.click(corner.x + 12, corner.y + 12);
+    await expect(canvas3d).toHaveAttribute("data-selected-node", "");
+    await expect.poll(() => canvas3d.evaluate((element) =>
+      (element as HTMLElement & { __flightDeck3dSelectionRing: { visible: boolean } }).__flightDeck3dSelectionRing.visible)).toBe(false);
+  });
+
+  test("Free fit frames the records", async ({ page }) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(canvas3d).toHaveAttribute("data-box-count", "0");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.waitForTimeout(1000);
+    const framing = await canvas3d.evaluate((element) => {
+      type Node3D = { x: number; y: number; z: number };
+      const host = element as HTMLElement & {
+        __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+      };
+      const points = host.__flightDeck3d.graphData().nodes.map((node) => host.__flightDeck3d.graph2ScreenCoords(node.x, node.y, node.z));
+      const inside = points.filter((p) => p.x >= 0 && p.x <= element.clientWidth && p.y >= 0 && p.y <= element.clientHeight);
+      return {
+        inside: inside.length / points.length,
+        spanX: (Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x))) / element.clientWidth,
+        spanY: (Math.max(...points.map((p) => p.y)) - Math.min(...points.map((p) => p.y))) / element.clientHeight
+      };
+    });
+    expect(framing.inside).toBeGreaterThanOrEqual(0.9);
+    expect(Math.max(framing.spanX, framing.spanY)).toBeGreaterThan(0.6);
+  });
+
+  test("Schema 3D has no layout switch and no boxes", async ({ page }) => {
+    await openSchemaMode(page);
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.getByRole("group", { name: "3D layout" })).toHaveCount(0);
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
+  });
+
+  test("the selection survives a rebuild and a switch from 2D", async ({ page }) => {
+    const dimension = page.getByRole("group", { name: "View dimension" });
+    await dimension.getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await page.waitForTimeout(1000);
+    const point = await canvas3d.evaluate((element) => {
+      type Node3D = { x: number; y: number; z: number };
+      const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      const projected = graph.graphData().nodes.map((node) => graph.graph2ScreenCoords(node.x, node.y, node.z));
+      projected.sort((a, b) => Math.hypot(a.x - rect.width / 2, a.y - rect.height / 2) - Math.hypot(b.x - rect.width / 2, b.y - rect.height / 2));
+      return { x: rect.left + projected[0].x, y: rect.top + projected[0].y };
+    });
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(point.x, point.y);
+    await expect(canvas3d).toHaveAttribute("data-selected-node", /.+/);
+    const selected = (await canvas3d.getAttribute("data-selected-node"))!;
+    const ringOn = () => canvas3d.evaluate((element) => {
+      const host = element as HTMLElement & { __flightDeck3dSelectionRing?: { visible: boolean } };
+      return host.__flightDeck3dSelectionRing?.visible ?? false;
+    });
+
+    // Rebuilding the scene (new floors) keeps the record selected and ringed.
+    await page.getByLabel("Floors").selectOption("status");
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await expect(canvas3d).toHaveAttribute("data-selected-node", selected);
+    await expect.poll(ringOn).toBe(true);
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+
+    // So does a round trip through 2D, which remounts the 3D view.
+    await dimension.getByRole("button", { name: "2D" }).click();
+    await expect(page.getByTestId("graph-3d")).toHaveCount(0);
+    await dimension.getByRole("button", { name: "3D" }).click();
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-selected-node", selected);
+    await expect.poll(ringOn).toBe(true);
+  });
+});
+
+test.describe("flight-deck 3D fallback", () => {
+  test("a browser without WebGL falls back to 2D instead of a blank page", async ({ page }) => {
+    const uncaught: string[] = [];
+    page.on("pageerror", (error) => uncaught.push(error.message));
+    // 3D was the last choice, but this browser cannot create a WebGL context.
+    await page.addInitScript((key) => {
+      localStorage.setItem(key, "3d");
+      const original = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...rest: unknown[]) {
+        return /webgl/i.test(type) ? null : (original as (...args: unknown[]) => unknown).call(this, type, ...rest);
+      } as typeof original;
+    }, RENDER_DIMENSION_STORAGE_KEY);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("The 3D view could not start in this browser, so the graph is shown in 2D.")).toBeVisible();
+    await expect(page.getByTestId("graph-3d")).toHaveCount(0);
+    await expect(graphCanvas(page)).toBeVisible();
+    expect(await page.evaluate((key) => localStorage.getItem(key), RENDER_DIMENSION_STORAGE_KEY)).toBe("2d");
+    expect(uncaught).toEqual([]);
+  });
+});
+
+test.describe("flight-deck connection bar", () => {
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  test("the snapshot status shares the tab row instead of taking its own", async ({ page }) => {
+    const row = page.locator(".workspace-nav-row");
+    await expect(row.locator(".status-line")).toContainText(/fixture snapshot:/i);
+    const rowBox = (await row.boundingBox())!;
+    const statusBox = (await row.locator(".status-line").boundingBox())!;
+    expect(statusBox.y).toBeGreaterThanOrEqual(rowBox.y);
+    expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(rowBox.y + rowBox.height);
+    await expect(page.locator("main > .status-line")).toHaveCount(0);
+  });
+
+  test("hiding the connection bar gives the graph its height and is remembered", async ({ page }) => {
+    const shell = page.locator(".graph-shell").first();
+    const before = (await shell.boundingBox())!.height;
+    await page.getByRole("button", { name: "Hide connection bar" }).click();
+    await expect(page.locator("#connection-bar")).toHaveCount(0);
+    await expect.poll(async () => (await shell.boundingBox())!.height).toBeGreaterThan(before + 40);
+    // The tab row keeps the connection name and the connect switch.
+    const compact = page.getByRole("group", { name: "Connection", exact: true });
+    await expect(compact.getByRole("button", { name: /^(Connect|Disconnect)$/ })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Data" })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Show connection bar" })).toBeVisible();
+    await expect(page.locator("#connection-bar")).toHaveCount(0);
+    await page.getByRole("button", { name: "Show connection bar" }).click();
+    await expect(page.locator("#connection-bar")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Change connection" })).toBeVisible();
+    await page.reload();
+    await expect(page.locator("#connection-bar")).toBeVisible();
+  });
+
+  test("hiding the query bar gives the graph its height, flags an active filter, and is remembered", async ({ page }) => {
+    const shell = page.locator(".graph-shell").first();
+    const before = (await shell.boundingBox())!.height;
+    await page.getByRole("textbox", { name: "Search" }).fill("a");
+    await page.getByRole("button", { name: "Hide query bar" }).click();
+    await expect(page.locator("#query-bar")).toHaveCount(0);
+    await expect(page.locator(".query-message")).toHaveCount(0);
+    await expect.poll(async () => (await shell.boundingBox())!.height).toBeGreaterThan(before + 80);
+    // The search still narrows the graph, so the way back says so.
+    await expect(page.getByRole("button", { name: "Show query bar (filter active)" })).toBeVisible();
+
+    await page.reload();
+    const show = page.getByRole("button", { name: /^Show query bar/ });
+    await expect(show).toBeVisible();
+    await expect(page.locator("#query-bar")).toHaveCount(0);
+
+    // Schema keeps a way to reopen its panel while the bar is hidden.
+    await page.getByLabel("Workspace mode").getByRole("tab", { name: "Schema" }).click();
+    await expect(page.getByRole("button", { name: /^Show query bar/ })).toContainText("Filter");
+    if (await page.getByRole("button", { name: "Collapse schema panel" }).count()) {
+      await page.getByRole("button", { name: "Collapse schema panel" }).click();
+    }
+    await page.getByRole("button", { name: "Expand schema panel" }).click();
+    await expect(schemaPanel(page)).toBeVisible();
+
+    await page.getByLabel("Workspace mode").getByRole("tab", { name: "Data" }).click();
+    await page.getByRole("button", { name: /^Show query bar/ }).click();
+    await expect(page.locator("#query-bar")).toBeVisible();
+    await page.getByRole("button", { name: "Clear" }).click();
+    await page.reload();
+    await expect(page.locator("#query-bar")).toBeVisible();
+  });
+
+  test("a hidden query bar flags an executed query that narrowed the graph", async ({ page }) => {
+    const workspace = "flight-deck-demo";
+    await page.route("**/api/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/query")) {
+        await route.fulfill({ json: {
+          workspace,
+          command: "node.find WorkSlice limit=2",
+          kind: "query",
+          queryShape: "node.find",
+          evidence: { provenance: "service", label: "service-backed typed query", planKind: "node.find", steps: [], indexes: [] },
+          result: { ...fixtureSnapshot, workspace, nodes: fixtureSnapshot.nodes.slice(0, 2), edges: [] }
+        } });
+        return;
+      }
+      const payload = path.endsWith("/snapshot") ? { ...fixtureSnapshot, workspace }
+        : path.endsWith("/visual-projection") ? { ...fixtureVisualProjection, workspace }
+        : path.endsWith("/audit/status") ? fixtureSecurityAuditStatus : fixtureSecurityStatus;
+      await route.fulfill({ json: payload });
+    });
+    await page.getByRole("button", { name: "Change connection" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connection settings" });
+    await dialog.getByLabel("Fixture").uncheck();
+    await dialog.getByRole("textbox", { name: "Workspace" }).fill(workspace);
+    await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText(/service snapshot:/i)).toBeVisible();
+
+    await page.getByRole("textbox", { name: "GRM command" }).fill("node.find WorkSlice limit=2");
+    await page.getByRole("button", { name: "Execute", exact: true }).click();
+    await expect(page.locator(".query-message")).toContainText("service-backed typed query");
+    await page.getByRole("button", { name: "Hide query bar" }).click();
+    // No filter is set, but the graph now shows only the query result.
+    await expect(page.getByRole("button", { name: "Show query bar (filter active)" })).toBeVisible();
   });
 });
 

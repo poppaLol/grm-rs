@@ -1,5 +1,5 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronUp, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
 
 import { executeQueryCommand, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection } from "./api";
 import {
@@ -8,6 +8,8 @@ import {
   useFlightDeckGraphStore
 } from "./graphStore";
 import { GraphCanvas } from "./GraphCanvas";
+import { GraphErrorBoundary } from "./GraphErrorBoundary";
+import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
 import {
   applyVisualProjectionOverlay,
@@ -34,6 +36,29 @@ import type {
 } from "./types";
 
 const graphStore = createFlightDeckGraphStore(window.localStorage);
+
+// The connection and query bars can be hidden to give the graph more height; the choice is
+// remembered.
+export const CONNECTION_BAR_HIDDEN_STORAGE_KEY = "grm-flight-deck.connection-bar-hidden.v1";
+export const QUERY_BAR_HIDDEN_STORAGE_KEY = "grm-flight-deck.query-bar-hidden.v1";
+
+function readHidden(key: string): boolean {
+  try {
+    return window.localStorage.getItem(key) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeHidden(key: string, hidden: boolean) {
+  try {
+    window.localStorage.setItem(key, String(hidden));
+  } catch {
+    // Storage can be unavailable (private mode); the choice then lasts for this page only.
+  }
+}
+// three.js is only fetched when someone switches the graph to 3D.
+const Graph3DCanvas = lazy(() => import("./Graph3DCanvas"));
 
 const PROJECTION_COLOR_OPTIONS = [
   "flight-deck-blue",
@@ -982,6 +1007,28 @@ export function App() {
   const queryControllerRef = useRef<AbortController | null>(null);
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
   const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
+  const [connectionBarHidden, setConnectionBarHidden] = useState(() => readHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY));
+  const changeConnectionBarHidden = (hidden: boolean) => {
+    setConnectionBarHidden(hidden);
+    writeHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY, hidden);
+  };
+  const [queryBarHidden, setQueryBarHidden] = useState(() => readHidden(QUERY_BAR_HIDDEN_STORAGE_KEY));
+  const changeQueryBarHidden = (hidden: boolean) => {
+    setQueryBarHidden(hidden);
+    writeHidden(QUERY_BAR_HIDDEN_STORAGE_KEY, hidden);
+  };
+  const [renderDimension, setRenderDimension] = useState<RenderDimension>(() => readRenderDimension(window.localStorage));
+  const changeRenderDimension = useCallback((dimension: RenderDimension) => {
+    setRenderDimension(dimension);
+    writeRenderDimension(window.localStorage, dimension);
+  }, []);
+  // A 3D view that cannot start (no WebGL, or its chunk fails to load) falls back to 2D and
+  // saves that, so a remembered 3D choice cannot leave the app blank on every load.
+  const handle3dFailure = useCallback((error: unknown) => {
+    console.error("3D view failed; showing 2D", error);
+    changeRenderDimension("2d");
+    setToast({ message: "The 3D view could not start in this browser, so the graph is shown in 2D.", error: true });
+  }, [changeRenderDimension]);
   const [projectionOverlay, setProjectionOverlay] = useState(() =>
     readVisualProjectionOverlay(window.localStorage, graphStore.getState().selectedProfileId, graphStore.getState().settings.workspace)
   );
@@ -1228,16 +1275,31 @@ export function App() {
     }
   };
 
+  const profileName = profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection";
+  // A hidden query bar can still be narrowing the graph, by a filter or by an executed query
+  // whose result replaced the snapshot; the button that brings it back says so.
+  const queryNarrowed = lastExecutedQuery !== null && lastExecutedQuery.queryKind !== "local_summary";
+  const filterActive = queryNarrowed || (graphView === "data"
+    ? Object.entries(DEFAULT_GRAPH_FILTER).some(([key, value]) => filter[key as keyof typeof filter] !== value)
+    : schemaFilter.trim() !== "");
+  const connectButton = (
+    <button type="button" className={`action-button ${connectionStatus === "connected" ? "connected-button" : ""}`} onClick={() => connectionStatus === "connected" ? disconnect() : void load(undefined, true)} aria-pressed={connectionStatus === "connected"} disabled={loading || Boolean(profileAction) || !selectedProfileId || (connectionStatus !== "connected" && settings.workspace.trim() === "")}>
+      {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : connectionStatus === "connected" ? <Unplug size={16} aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
+      {loading ? "Connecting" : connectionStatus === "connected" ? "Disconnect" : "Connect"}
+    </button>
+  );
+
   return (
-    <main>
-      <header className="topbar">
+    <main className={connectionBarHidden ? "connection-bar-hidden" : ""}>
+      {!connectionBarHidden && (
+      <header className="topbar" id="connection-bar">
         <div>
           <p className="eyebrow">First service UI</p>
           <h1>GRM flight-deck</h1>
         </div>
         <div className="connection-summary">
           <span className="connection-summary-text">
-            <strong>{profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection"}</strong>
+            <strong>{profileName}</strong>
             {selectedProfileId && <>{connectionKindLabel(settings, securityStatus)} / {settings.workspace || "Not configured"}</>}
           </span>
           <SecurityStatusPanel status={securityStatus} />
@@ -1250,152 +1312,153 @@ export function App() {
           >
             {connectionDetailsOpen ? "Hide connection" : "Change connection"}
           </button>
-          <button type="button" className={`action-button ${connectionStatus === "connected" ? "connected-button" : ""}`} onClick={() => connectionStatus === "connected" ? disconnect() : void load(undefined, true)} aria-pressed={connectionStatus === "connected"} disabled={loading || Boolean(profileAction) || !selectedProfileId || (connectionStatus !== "connected" && settings.workspace.trim() === "")}>
-            {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : connectionStatus === "connected" ? <Unplug size={16} aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
-            {loading ? "Connecting" : connectionStatus === "connected" ? "Disconnect" : "Connect"}
+          {connectButton}
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => changeConnectionBarHidden(true)}
+            aria-label="Hide connection bar"
+            title="Hide connection bar"
+            aria-expanded={true}
+            aria-controls="connection-bar"
+          >
+            <ChevronUp size={18} aria-hidden="true" />
           </button>
         </div>
-        {connectionDetailsOpen && (
-          <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!loading && !profileAction) graphStore.setConnectionDetailsOpen(false); }}>
-            <section
-              className="connection-modal"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Connection settings"
-              onMouseDown={(event) => event.stopPropagation()}
-            >
-              <div className="modal-heading-row">
-                <div>
-                  <h2>Connection</h2>
-                  <p className="muted">Safe browser-facing profile settings for the local gateway.</p>
-                </div>
-                <button
-                  type="button"
-                  className="icon-button"
-                  onClick={() => graphStore.setConnectionDetailsOpen(false)}
-                  aria-label="Close connection settings"
-                  title="Close connection settings"
-                  disabled={loading || Boolean(profileAction)}
+      </header>
+      )}
+      {connectionDetailsOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!loading && !profileAction) graphStore.setConnectionDetailsOpen(false); }}>
+          <section
+            className="connection-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Connection settings"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="modal-heading-row">
+              <div>
+                <h2>Connection</h2>
+                <p className="muted">Safe browser-facing profile settings for the local gateway.</p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => graphStore.setConnectionDetailsOpen(false)}
+                aria-label="Close connection settings"
+                title="Close connection settings"
+                disabled={loading || Boolean(profileAction)}
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+            <form onSubmit={(event) => void load(event, true)}>
+            <fieldset className="connection-form modal-form" disabled={loading || Boolean(profileAction)}>
+              <label>
+                Profile
+                <select
+                  aria-label="Profile"
+                  value={selectedProfileId}
+                  onChange={(event) => { clearConnection(); graphStore.selectProfile(event.target.value); }}
                 >
-                  <X size={18} aria-hidden="true" />
+                  {!selectedProfileId && <option value="" disabled>{profiles.length ? "Select a profile" : "No profiles"}</option>}
+                  {profiles.map((profile) => (
+                    <option value={profile.id} key={profile.id}>{profile.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Profile name
+                <input
+                  value={draftProfileName}
+                  placeholder="Profile name"
+                  onChange={(event) => graphStore.updateDraftProfileName(event.target.value)}
+                />
+              </label>
+              <label>
+                Gateway URL
+                <input
+                  placeholder="blank uses /api proxy, or http://127.0.0.1:3001"
+                  value={settings.serviceBaseUrl}
+                  onChange={(event) =>
+                    graphStore.updateSettings({ serviceBaseUrl: event.target.value })
+                  }
+                  disabled={settings.useFixtureData}
+                />
+              </label>
+              <label>
+                Workspace
+                <input
+                  value={settings.workspace}
+                  placeholder="Workspace name"
+                  onChange={(event) =>
+                    graphStore.updateSettings({ workspace: event.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Connection kind
+                <select
+                  value={settings.mode}
+                  onChange={(event) =>
+                    graphStore.updateSettings({ mode: event.target.value as typeof settings.mode })
+                  }
+                  disabled={settings.useFixtureData}
+                >
+                  <option value="local-anonymous-dev">Local anonymous dev</option>
+                  <option value="anonymous_local">Anonymous local</option>
+                  <option value="docker_local_insecure">Docker local insecure</option>
+                  <option value="secured">Secured</option>
+                </select>
+              </label>
+              <label>
+                Limit
+                <input
+                  type="number"
+                  min="1"
+                  max="25000"
+                  value={settings.limit}
+                  onChange={(event) =>
+                    graphStore.updateSettings({ limit: Number(event.target.value) })
+                  }
+                />
+              </label>
+              <label className={`fixture-toggle ${settings.useFixtureData ? "checked" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={settings.useFixtureData}
+                  onChange={(event) =>
+                    graphStore.updateSettings({ useFixtureData: event.target.checked })
+                  }
+                />
+                <span>Fixture</span>
+              </label>
+              {lastError && <p className="connection-error" role="alert">{lastError}</p>}
+              <div className="modal-actions">
+                <button type="button" className="action-button secondary-button" onClick={() => void runProfileAction("save")} disabled={!selectedProfileId}>
+                  {profileAction === "save" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}
+                  {profileAction === "save" ? "Saving" : "Save profile"}
+                </button>
+                <button type="button" className="action-button secondary-button" onClick={() => void runProfileAction("create")}>
+                  {profileAction === "create" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
+                  {profileAction === "create" ? "Creating" : "New profile"}
+                </button>
+                <button type="button" className="action-button remove-profile-button" onClick={() => void runProfileAction("remove")} disabled={!selectedProfileId}>
+                  {profileAction === "remove" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Trash2 size={16} aria-hidden="true" />}
+                  {profileAction === "remove" ? "Removing" : "Remove profile"}
+                </button>
+                <button type="submit" className="action-button" disabled={!selectedProfileId || settings.workspace.trim() === ""}>
+                  {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
+                  {loading ? "Connecting" : "Connect"}
                 </button>
               </div>
-              <form onSubmit={(event) => void load(event, true)}>
-              <fieldset className="connection-form modal-form" disabled={loading || Boolean(profileAction)}>
-                <label>
-                  Profile
-                  <select
-                    aria-label="Profile"
-                    value={selectedProfileId}
-                    onChange={(event) => { clearConnection(); graphStore.selectProfile(event.target.value); }}
-                  >
-                    {!selectedProfileId && <option value="" disabled>{profiles.length ? "Select a profile" : "No profiles"}</option>}
-                    {profiles.map((profile) => (
-                      <option value={profile.id} key={profile.id}>{profile.name}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Profile name
-                  <input
-                    value={draftProfileName}
-                    placeholder="Profile name"
-                    onChange={(event) => graphStore.updateDraftProfileName(event.target.value)}
-                  />
-                </label>
-                <label>
-                  Gateway URL
-                  <input
-                    placeholder="blank uses /api proxy, or http://127.0.0.1:3001"
-                    value={settings.serviceBaseUrl}
-                    onChange={(event) =>
-                      graphStore.updateSettings({ serviceBaseUrl: event.target.value })
-                    }
-                    disabled={settings.useFixtureData}
-                  />
-                </label>
-                <label>
-                  Workspace
-                  <input
-                    value={settings.workspace}
-                    placeholder="Workspace name"
-                    onChange={(event) =>
-                      graphStore.updateSettings({ workspace: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Connection kind
-                  <select
-                    value={settings.mode}
-                    onChange={(event) =>
-                      graphStore.updateSettings({ mode: event.target.value as typeof settings.mode })
-                    }
-                    disabled={settings.useFixtureData}
-                  >
-                    <option value="local-anonymous-dev">Local anonymous dev</option>
-                    <option value="anonymous_local">Anonymous local</option>
-                    <option value="docker_local_insecure">Docker local insecure</option>
-                    <option value="secured">Secured</option>
-                  </select>
-                </label>
-                <label>
-                  Limit
-                  <input
-                    type="number"
-                    min="1"
-                    max="25000"
-                    value={settings.limit}
-                    onChange={(event) =>
-                      graphStore.updateSettings({ limit: Number(event.target.value) })
-                    }
-                  />
-                </label>
-                <label className={`fixture-toggle ${settings.useFixtureData ? "checked" : ""}`}>
-                  <input
-                    type="checkbox"
-                    checked={settings.useFixtureData}
-                    onChange={(event) =>
-                      graphStore.updateSettings({ useFixtureData: event.target.checked })
-                    }
-                  />
-                  <span>Fixture</span>
-                </label>
-                {lastError && <p className="connection-error" role="alert">{lastError}</p>}
-                <div className="modal-actions">
-                  <button type="button" className="action-button secondary-button" onClick={() => void runProfileAction("save")} disabled={!selectedProfileId}>
-                    {profileAction === "save" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}
-                    {profileAction === "save" ? "Saving" : "Save profile"}
-                  </button>
-                  <button type="button" className="action-button secondary-button" onClick={() => void runProfileAction("create")}>
-                    {profileAction === "create" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
-                    {profileAction === "create" ? "Creating" : "New profile"}
-                  </button>
-                  <button type="button" className="action-button remove-profile-button" onClick={() => void runProfileAction("remove")} disabled={!selectedProfileId}>
-                    {profileAction === "remove" ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Trash2 size={16} aria-hidden="true" />}
-                    {profileAction === "remove" ? "Removing" : "Remove profile"}
-                  </button>
-                  <button type="submit" className="action-button" disabled={!selectedProfileId || settings.workspace.trim() === ""}>
-                    {loading ? <LoaderCircle size={16} className="icon-spin" aria-hidden="true" /> : <Plug size={16} aria-hidden="true" />}
-                    {loading ? "Connecting" : "Connect"}
-                  </button>
-                </div>
-              </fieldset>
-              </form>
-            </section>
-          </div>
-        )}
-      </header>
+            </fieldset>
+            </form>
+          </section>
+        </div>
+      )}
 
-      <section className="status-line">
-        <span className="status-item">
-          <span>{status}</span>
-          {statusDetail && <span>{statusDetail}</span>}
-        </span>
-        {hovered && <span className="hover-preview">{hovered}</span>}
-        {lastError && <span className="error">{lastError}</span>}
-      </section>
-
+      <div className="workspace-nav-row">
       <section className="workspace-nav" role="tablist" aria-label="Workspace mode">
         {(["data", "schema", "audit", "design"] as const).map((mode, index, modes) => (
           <button
@@ -1422,6 +1485,58 @@ export function App() {
           </button>
         ))}
       </section>
+      {/* Snapshot status, hover preview, and the last error, on one line; full text on hover. */}
+      <div className="status-line">
+        <span className="status-item" title={statusDetail ? `${status} ${statusDetail}` : status}>
+          <span>{status}</span>
+          {statusDetail && <span>{statusDetail}</span>}
+        </span>
+        {hovered && <span className="hover-preview" title={hovered}>{hovered}</span>}
+        {lastError && <span className="error" title={lastError}>{lastError}</span>}
+      </div>
+      <div className="nav-actions">
+      {/* The schema panel's expand button normally lives in the query bar. */}
+      {queryBarHidden && activeWorkspacePanel === "query" && graphView === "schema" && !schemaPanelOpen && (
+        <button type="button" className="icon-button" onClick={() => setSchemaPanelOpen(true)} aria-label="Expand schema panel" title="Expand schema panel" aria-expanded={false}>
+          <PanelLeftOpen size={18} aria-hidden="true" />
+        </button>
+      )}
+      {queryBarHidden && activeWorkspacePanel === "query" && (
+        <button
+          type="button"
+          className="secondary-button nav-query-button"
+          onClick={() => changeQueryBarHidden(false)}
+          aria-label={filterActive ? "Show query bar (filter active)" : "Show query bar"}
+          title={filterActive ? "Show query bar: a filter is narrowing the graph" : "Show query bar"}
+          aria-expanded={false}
+        >
+          <ChevronDown size={16} aria-hidden="true" />
+          {graphView === "data" ? "Query" : "Filter"}
+          {filterActive && <span className="filter-badge">filtered</span>}
+        </button>
+      )}
+      {connectionBarHidden && (
+        <div className="nav-connection" role="group" aria-label="Connection">
+          <span className={`connection-dot ${connectionStatus}`} aria-hidden="true" />
+          <span className="connection-summary-text">
+            <strong>{profileName}</strong>
+            {selectedProfileId && settings.workspace}
+          </span>
+          {connectButton}
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => changeConnectionBarHidden(false)}
+            aria-label="Show connection bar"
+            title="Show connection bar"
+            aria-expanded={false}
+          >
+            <ChevronDown size={18} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      </div>
+      </div>
 
       {workspaceMode === "design" ? (
         <div className="design-workspace" role="tabpanel" id="workspace-panel-design" aria-labelledby="workspace-tab-design" tabIndex={0}>
@@ -1484,7 +1599,8 @@ export function App() {
 
           {activeWorkspacePanel === "query" ? (
             <>
-              <section className="query-bar" aria-label={graphView === "schema" ? "Schema filter" : "Data query and filter"}>
+              {!queryBarHidden && (
+              <section className="query-bar" id="query-bar" aria-label={graphView === "schema" ? "Schema filter" : "Data query and filter"}>
                 {graphView === "schema" && !schemaPanelOpen && (
                   <button type="button" className="icon-button" onClick={() => setSchemaPanelOpen(true)} aria-label="Expand schema panel" title="Expand schema panel" aria-expanded={false}>
                     <PanelLeftOpen size={18} aria-hidden="true" />
@@ -1585,13 +1701,43 @@ export function App() {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  className="icon-button query-bar-hide"
+                  onClick={() => changeQueryBarHidden(true)}
+                  aria-label="Hide query bar"
+                  title="Hide query bar"
+                  aria-expanded={true}
+                  aria-controls="query-bar"
+                >
+                  <ChevronUp size={18} aria-hidden="true" />
+                </button>
               </section>
-              {queryMessage && (
+              )}
+              {queryMessage && !queryBarHidden && (
                 <section className={`query-message ${queryStatus}`} aria-live="polite">
                   {queryMessage}
                 </section>
               )}
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
+                {renderDimension === "3d" ? (
+                  <GraphErrorBoundary onError={handle3dFailure}>
+                  <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
+                    <Graph3DCanvas
+                      snapshot={graphSnapshot}
+                      graphView={graphView}
+                      onSelect={handleSelect}
+                      onHover={setHovered}
+                      visualProjection={effectiveVisualProjection}
+                      visualLayoutMode={projectionOverlay.layout.mode}
+                      visualContainers={projectionOverlay.containers}
+                      onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+                      onDimensionChange={changeRenderDimension}
+                      selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+                    />
+                  </Suspense>
+                  </GraphErrorBoundary>
+                ) : (
                 <GraphCanvas
                   snapshot={graphSnapshot}
                   graphView={graphView}
@@ -1603,7 +1749,9 @@ export function App() {
                   onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
+                  onDimensionChange={changeRenderDimension}
                 />
+                )}
                 <QueryInsightPanels
                   explainVisible={graphView === "data" && explainVisible}
                   profileVisible={graphView === "data" && profileVisible}

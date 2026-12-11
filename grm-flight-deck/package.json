@@ -9,23 +9,31 @@
     "build": "tsc -b && vite build",
     "test": "npm run test:unit",
     "preview": "vite preview --host 127.0.0.1 --port 8081",
-    "test:unit": "esbuild tests/graphStore.test.ts --bundle --platform=node --format=esm --outfile=/tmp/grm-flight-deck-graphStore.test.mjs && node --test /tmp/grm-flight-deck-graphStore.test.mjs",
+    "test:unit": "esbuild tests/graphStore.test.ts tests/renderModel.test.ts tests/graph3dModel.test.ts tests/modelBoxes.test.ts tests/areaLens.test.ts tests/view3d.test.ts --bundle --platform=node --format=esm --outdir=/tmp/grm-flight-deck-unit --out-extension:.js=.mjs && node --test /tmp/grm-flight-deck-unit/graphStore.test.mjs /tmp/grm-flight-deck-unit/renderModel.test.mjs /tmp/grm-flight-deck-unit/graph3dModel.test.mjs /tmp/grm-flight-deck-unit/modelBoxes.test.mjs /tmp/grm-flight-deck-unit/areaLens.test.mjs /tmp/grm-flight-deck-unit/view3d.test.mjs",
     "test:e2e": "playwright test",
     "test:e2e:screenshots": "playwright test --project=chromium-system"
   },
   "dependencies": {
+    "3d-force-graph": "^1.80.3",
     "cytoscape": "^3.33.1",
     "lucide-react": "^1.52.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.55.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^5.0.0",
     "esbuild": "^0.28.1",
     "typescript": "^5.8.0",
     "vite": "^7.0.0"
+  },
+  "overrides": {
+    "three-render-objects": {
+      "@tweenjs/tween.js": "^25.0.0"
+    }
   }
 }
