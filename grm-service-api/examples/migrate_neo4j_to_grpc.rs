@@ -845,6 +845,7 @@ async fn execute_workspace(
             request: Some(proto::RuntimeRequest {
                 request: Some(request),
             }),
+            idempotency_key: String::new(),
         })
         .await?
         .into_inner();

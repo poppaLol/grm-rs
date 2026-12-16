@@ -1891,6 +1891,54 @@ async fn batch_tools_expose_structured_operation_objects() {
 }
 
 #[tokio::test]
+async fn grpc_batch_with_idempotency_key_is_applied_once() {
+    let temp = tempdir().unwrap();
+    let (endpoint, service) = grpc_service(temp.path().to_path_buf()).await;
+    let mcp = grpc_mcp_client(&endpoint, "keyed_batch", "create").await;
+    call(
+        &mcp,
+        "grm_schema_define_node",
+        json!({
+            "name": "Risk",
+            "id_field": "riskId",
+            "fields": [{ "name": "title", "type": "string", "required": true }]
+        }),
+    )
+    .await;
+    let batch = |title: &str, key: &str| {
+        json!({
+            "response": "detailed",
+            "idempotency_key": key,
+            "ops": [{ "op": "node_create", "args": { "model": "Risk", "props": { "title": title } } }]
+        })
+    };
+
+    let first = call(&mcp, "grm_batch_write", batch("Replay", "key-1")).await;
+    assert!(first.get("replayed").is_none());
+    let second = call(&mcp, "grm_batch_write", batch("Replay", "key-1")).await;
+    assert_eq!(second["replayed"], true);
+    assert_eq!(second["ids"], first["ids"]);
+    let found = call(&mcp, "grm_node_find", json!({ "model": "Risk" })).await;
+    assert_eq!(found["nodes"].as_array().unwrap().len(), 1);
+
+    let error = call_error(&mcp, "grm_batch_write", batch("Other", "key-1")).await;
+    assert!(
+        error.contains("already used for a different request"),
+        "{error}"
+    );
+    let error = call_error(&mcp, "grm_batch_write", batch("Other", "")).await;
+    assert!(error.contains("must not be empty"), "{error}");
+    mcp.cancel().await.unwrap();
+    service.abort();
+
+    // Other modes do not track keys, so they must not appear to honour one.
+    let local = client(&[]).await;
+    let error = call_error(&local, "grm_batch_write", batch("Local", "key-1")).await;
+    assert!(error.contains("only supported in gRPC mode"), "{error}");
+    local.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn autocommit_batch_uses_shared_wal_recovery_path() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("mcp-session.json");

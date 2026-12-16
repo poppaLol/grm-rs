@@ -100,6 +100,24 @@ This covers runtime workspaces and the gRPC service. The interactive CLI session
 and MCP local mode use their own autocommit path and do not reload after a failed
 save.
 
+## Resending A Write
+
+A write request can reach the service more than once, for example when a client or
+proxy resends it after a dropped connection. Each copy is applied unless the
+request carries an `idempotency_key`.
+
+With a key, the first copy to be saved is applied. Later copies get the original
+response with `replayed` set, and write nothing. Use a new key for each intended
+write; reusing one for a different request is an error. A write that failed is not
+remembered, so it can be sent again with the same key.
+
+The service remembers the last 128 keyed writes per workspace, in memory, while
+the workspace is loaded. A copy that arrives after a service restart, or after
+every handle has closed, is applied again. Services older than this feature ignore
+the key. Over MCP, the batch tools accept a key in gRPC mode only.
+
+## Concurrency
+
 The current implementation uses a single in-process mutex around the local gRPC
 workspace service. That serializes requests inside one service process, but it
 is not a cross-process lock, lease, transaction manager, or distributed

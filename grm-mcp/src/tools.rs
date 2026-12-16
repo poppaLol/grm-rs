@@ -123,8 +123,7 @@ impl GrmMcpServer {
         &self,
         Parameters(params): Parameters<BatchParams>,
     ) -> Result<Json<JsonObject>, McpError> {
-        self.run_batch(params.0, BatchSafetyMode::Compatibility)
-            .await
+        self.run_batch(params, BatchSafetyMode::Compatibility).await
     }
 
     #[tool(
@@ -135,7 +134,7 @@ impl GrmMcpServer {
         &self,
         Parameters(params): Parameters<BatchParams>,
     ) -> Result<Json<JsonObject>, McpError> {
-        self.run_batch(params.0, BatchSafetyMode::WriteOnly).await
+        self.run_batch(params, BatchSafetyMode::WriteOnly).await
     }
 
     #[tool(
@@ -146,7 +145,7 @@ impl GrmMcpServer {
         &self,
         Parameters(params): Parameters<BatchParams>,
     ) -> Result<Json<JsonObject>, McpError> {
-        self.run_batch(params.0, BatchSafetyMode::Destructive).await
+        self.run_batch(params, BatchSafetyMode::Destructive).await
     }
 
     #[tool(
@@ -762,16 +761,32 @@ impl GrmMcpServer {
 impl GrmMcpServer {
     async fn run_batch(
         &self,
-        params: SessionBatchParams,
+        params: BatchParams,
         safety: BatchSafetyMode,
     ) -> Result<Json<JsonObject>, McpError> {
+        let BatchParams {
+            batch: params,
+            idempotency_key,
+        } = params;
         validate_batch_safety(&params, safety).map_err(to_mcp_error)?;
+        if let Some(key) = &idempotency_key {
+            if !self.is_service() {
+                return Err(to_mcp_error(GrmError::Constraint(
+                    "idempotency_key is only supported in gRPC mode; omit it here".into(),
+                )));
+            }
+            if key.is_empty() {
+                return Err(to_mcp_error(GrmError::Constraint(
+                    "idempotency_key must not be empty; omit it or use a unique value".into(),
+                )));
+            }
+        }
 
         if self.is_service() {
             let value = self
                 .service_backend()
                 .map_err(to_mcp_error)?
-                .batch(params)
+                .batch(params, idempotency_key)
                 .await
                 .map_err(to_mcp_error)?;
             return Ok(Json(to_object(value)?));

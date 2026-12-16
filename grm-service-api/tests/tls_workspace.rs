@@ -532,6 +532,7 @@ async fn mapping_removal_reauthenticates_next_rpc_on_existing_tls_channel_and_ha
                     proto::SchemaListRequest {},
                 )),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -625,6 +626,7 @@ async fn schema_list(
                     proto::SchemaListRequest {},
                 )),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .map(|_| ())

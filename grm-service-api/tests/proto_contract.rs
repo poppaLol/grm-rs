@@ -475,6 +475,7 @@ async fn in_process_workspace_service_executes_generated_requests_against_handle
                         generated_schema,
                     )),
                 }),
+                idempotency_key: String::new(),
             }
             .try_into()
             .unwrap(),
@@ -527,6 +528,7 @@ async fn in_process_workspace_service_executes_generated_requests_against_handle
                 request: Some(proto::RuntimeRequest {
                     request: Some(proto::runtime_request::Request::ApplyBatch(generated_batch)),
                 }),
+                idempotency_key: String::new(),
             }
             .try_into()
             .unwrap(),
@@ -583,6 +585,7 @@ async fn in_process_workspace_service_reopens_closed_loop_snapshot_by_handle() {
                     required: false,
                 }],
             }),
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -590,6 +593,7 @@ async fn in_process_workspace_service_reopens_closed_loop_snapshot_by_handle() {
         .execute_runtime(svc::WorkspaceRuntimeRequest {
             handle: created.handle.clone(),
             request: create_user_request("Ada"),
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -639,6 +643,7 @@ async fn in_process_workspace_service_reopens_closed_loop_snapshot_by_handle() {
         .execute_runtime(svc::WorkspaceRuntimeRequest {
             handle: opened.handle.clone(),
             request: create_user_request("Grace"),
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -684,6 +689,7 @@ async fn in_process_workspace_service_returns_structured_errors() {
         .execute_runtime(svc::WorkspaceRuntimeRequest {
             handle: unknown.clone(),
             request: svc::ServiceRequest::SchemaList(svc::SchemaListRequest {}),
+            idempotency_key: None,
         })
         .await
         .unwrap_err();
@@ -752,6 +758,7 @@ async fn generated_grpc_client_executes_workspace_requests_over_local_transport(
                     },
                 )),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .unwrap()
@@ -786,6 +793,7 @@ async fn generated_grpc_client_executes_workspace_requests_over_local_transport(
                     },
                 )),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .unwrap()
@@ -806,6 +814,7 @@ async fn generated_grpc_client_executes_workspace_requests_over_local_transport(
                     proto::SchemaListRequest {},
                 )),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -1872,6 +1881,7 @@ async fn execute_workspace_proto(
             request: Some(proto::RuntimeRequest {
                 request: Some(request),
             }),
+            idempotency_key: String::new(),
         })
         .await
         .unwrap()
