@@ -11,13 +11,15 @@ pub(crate) fn write_file_atomically(path: impl AsRef<Path>, bytes: &[u8]) -> io:
         .write(true)
         .create_new(true)
         .open(&temp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    // Remove the temporary file on any failure: a full disk would otherwise
+    // collect one per attempt.
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-
-    fs::rename(&temp_path, path).inspect_err(|_| {
-        let _ = fs::remove_file(&temp_path);
-    })?;
+    written
+        .and_then(|()| fs::rename(&temp_path, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp_path);
+        })?;
     sync_parent_dir(path)
 }
 

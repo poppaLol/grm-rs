@@ -147,8 +147,8 @@ Durability outcome is narrower:
 - local-autocommit workspace create can report `Committed`;
 - failed runtime paths report `NotCommitted` when no durable mutation was
   established; and
-- `Unknown` remains available for paths where the service cannot truthfully
-  distinguish the durability result.
+- `Unknown` is used where the service cannot truthfully distinguish the
+  durability result, such as a workspace save that failed part-way.
 
 Delivery outcome is also limited. The service can record that it handed a
 response to the transport. It cannot claim that a client received, processed,

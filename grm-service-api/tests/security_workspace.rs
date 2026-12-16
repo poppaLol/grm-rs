@@ -1593,6 +1593,137 @@ async fn secured_connections_share_live_workspace_and_preserve_all_writes() {
 }
 
 #[tokio::test]
+async fn failed_save_is_never_visible_to_other_connections_and_recovers() {
+    for (format, extension) in [
+        (proto::DurabilityFormat::Json, "json"),
+        (proto::DurabilityFormat::Binary, "bin"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join(format!("shared.{extension}.log"));
+        let audit = BoundedSecurityAuditSink::default_local();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let service = GrpcWorkspaceService::with_local_workspace_root(
+            root.path(),
+            secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(Arc::new(audit.clone())),
+        )
+        .into_server();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(service)
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        let connect = || proto::grm_service_client::GrmServiceClient::connect(endpoint.clone());
+        let mut first = connect().await.unwrap();
+        let mut second = connect().await.unwrap();
+        let workspace = proto::WorkspaceRef {
+            id: "shared".into(),
+        };
+        let open = proto::WorkspaceOpenRequest {
+            workspace: Some(workspace.clone()),
+            snapshot: None,
+            format: format as i32,
+        };
+        let setup = first
+            .create_workspace(proto::WorkspaceCreateRequest {
+                mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+                workspace: Some(workspace),
+                format: format as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .handle
+            .unwrap();
+        for request in [
+            proto::runtime_request::Request::DefineNode(user_model()),
+            proto::runtime_request::Request::DefineEdge(knows_model()),
+        ] {
+            execute(&mut first, &setup, request).await.unwrap();
+        }
+        let alice = created_node_id(&mut first, &setup, "Alice").await;
+        // Reopening checkpoints, so no append log exists when the failures start.
+        first
+            .close_workspace(proto::WorkspaceCloseRequest {
+                handle: Some(setup),
+            })
+            .await
+            .unwrap();
+        let first_handle = opened_handle(&mut first, &open).await;
+        let second_handle = opened_handle(&mut second, &open).await;
+        let before = summary(&mut second, &second_handle).await.unwrap();
+        assert_eq!((before.node_count, before.edge_count), (1, 0));
+
+        for unsaved in [
+            proto::runtime_request::Request::CreateNode(user_create("Ghost")),
+            proto::runtime_request::Request::CreateEdge(knows_create(alice, alice)),
+            proto::runtime_request::Request::DefineNode(post_model()),
+        ] {
+            // A directory where the append log belongs makes the save fail.
+            std::fs::create_dir(&log).unwrap();
+            let failed = execute(&mut first, &first_handle, unsaved)
+                .await
+                .unwrap_err();
+            assert_eq!(failed.code(), Code::Internal);
+            assert!(failed.message().contains("may or may not have been kept"));
+            let events = audit.retained_events();
+            let runtime = events
+                .iter()
+                .rev()
+                .find(|event| event.stage == SecurityAuditStage::Runtime)
+                .unwrap();
+            assert_eq!(
+                runtime.durability_outcome,
+                SecurityAuditDurabilityOutcome::Unknown
+            );
+
+            // Refused, not served from memory, for as long as the reload fails.
+            let refused = summary(&mut second, &second_handle).await.unwrap_err();
+            assert_eq!(refused.code(), Code::Unavailable);
+            for status in [&failed, &refused] {
+                assert!(
+                    !status.message().contains(root.path().to_str().unwrap()),
+                    "server paths must not reach clients: {status}"
+                );
+            }
+
+            std::fs::remove_dir(&log).unwrap();
+            assert_eq!(
+                summary(&mut second, &second_handle).await.unwrap(),
+                before,
+                "the unsaved change must not be visible after recovery"
+            );
+        }
+
+        // Both existing handles keep working, and what they write replays.
+        let bob = created_node_id(&mut first, &first_handle, "Bob").await;
+        execute(
+            &mut second,
+            &second_handle,
+            proto::runtime_request::Request::CreateEdge(knows_create(alice, bob)),
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::metadata(&log).unwrap().len() > 0);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+
+        let (mut restarted, shutdown, server) =
+            start_local_service(root.path(), secured_with_policy(Arc::new(AllowPolicy))).await;
+        let recovered = opened_handle(&mut restarted, &open).await;
+        let after = summary(&mut restarted, &recovered).await.unwrap();
+        assert_eq!((after.node_count, after.edge_count), (2, 1));
+        assert_eq!(after.node_model_count, before.node_model_count);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn secured_large_batch_audits_distinct_permissions_and_preserves_denials() {
     for deny_edges in [false, true] {
         let audit_root = tempfile::tempdir().unwrap();
@@ -3364,6 +3495,63 @@ fn workspace_request(
             request: Some(request),
         }),
     })
+}
+
+async fn opened_handle(
+    client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
+    open: &proto::WorkspaceOpenRequest,
+) -> proto::WorkspaceHandle {
+    client
+        .open_workspace(open.clone())
+        .await
+        .unwrap()
+        .into_inner()
+        .handle
+        .unwrap()
+}
+
+async fn summary(
+    client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
+    handle: &proto::WorkspaceHandle,
+) -> Result<proto::SummaryResponse, tonic::Status> {
+    let request = proto::runtime_request::Request::Summary(proto::SummaryRequest {});
+    let response = execute(client, handle, request).await?;
+    match response.response.unwrap().response.unwrap() {
+        proto::runtime_response::Response::Summary(response) => Ok(response),
+        other => panic!("expected Summary response, got {other:?}"),
+    }
+}
+
+async fn created_node_id(
+    client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
+    handle: &proto::WorkspaceHandle,
+    name: &str,
+) -> i64 {
+    let request = proto::runtime_request::Request::CreateNode(user_create(name));
+    let response = execute(client, handle, request).await.unwrap();
+    match response.response.unwrap().response.unwrap() {
+        proto::runtime_response::Response::CreateNode(response) => response.node.unwrap().id,
+        other => panic!("expected CreateNode response, got {other:?}"),
+    }
+}
+
+fn knows_model() -> proto::DefineEdgeRequest {
+    proto::DefineEdgeRequest {
+        name: "Knows".into(),
+        from_model: "User".into(),
+        to_model: "User".into(),
+        id_field: "knowsId".into(),
+        fields: vec![],
+    }
+}
+
+fn knows_create(from: i64, to: i64) -> proto::EdgeCreateRequest {
+    proto::EdgeCreateRequest {
+        model: "Knows".into(),
+        from,
+        to,
+        props: None,
+    }
 }
 
 async fn find_users(
