@@ -1724,6 +1724,80 @@ async fn failed_save_is_never_visible_to_other_connections_and_recovers() {
 }
 
 #[tokio::test]
+async fn failed_checkpoint_keeps_workspace_available_and_reports_saved_writes_as_committed() {
+    for (format, extension) in [
+        (proto::DurabilityFormat::Json, "json"),
+        (proto::DurabilityFormat::Binary, "bin"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join(format!("shared.{extension}.bak"));
+        let audit = BoundedSecurityAuditSink::default_local();
+        let (mut client, shutdown, server) = start_local_service(
+            root.path(),
+            secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(Arc::new(audit.clone())),
+        )
+        .await;
+        let workspace = proto::WorkspaceRef {
+            id: "shared".into(),
+        };
+        let open = proto::WorkspaceOpenRequest {
+            workspace: Some(workspace.clone()),
+            snapshot: None,
+            format: format as i32,
+        };
+        let writer = client
+            .create_workspace(proto::WorkspaceCreateRequest {
+                mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+                workspace: Some(workspace),
+                format: format as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .handle
+            .unwrap();
+        let reader = opened_handle(&mut client, &open).await;
+        execute(
+            &mut client,
+            &writer,
+            proto::runtime_request::Request::DefineNode(user_model()),
+        )
+        .await
+        .unwrap();
+
+        // As on a nearly full disk: log records are saved, checkpoints are not.
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        for index in 1..=10 {
+            created_node_id(&mut client, &writer, &format!("User {index}")).await;
+            let events = audit.retained_events();
+            let durability = events
+                .iter()
+                .rev()
+                .find(|event| event.stage == SecurityAuditStage::Durability)
+                .unwrap();
+            assert_eq!(
+                durability.durability_outcome,
+                SecurityAuditDurabilityOutcome::Committed
+            );
+            let read = summary(&mut client, &reader).await.unwrap();
+            assert_eq!(read.node_count, index);
+        }
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+
+        std::fs::remove_dir(&backup).unwrap();
+        let (mut restarted, shutdown, server) =
+            start_local_service(root.path(), secured_with_policy(Arc::new(AllowPolicy))).await;
+        let recovered = opened_handle(&mut restarted, &open).await;
+        let after = summary(&mut restarted, &recovered).await.unwrap();
+        assert_eq!(after.node_count, 10);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn secured_large_batch_audits_distinct_permissions_and_preserves_denials() {
     for deny_edges in [false, true] {
         let audit_root = tempfile::tempdir().unwrap();
