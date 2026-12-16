@@ -385,32 +385,82 @@ async fn workspace_discards_unsaved_change_after_failed_autocommit_append() {
 }
 
 #[tokio::test]
-async fn workspace_keeps_appended_change_after_failed_autocommit_checkpoint() {
+async fn workspace_keeps_working_while_autocommit_checkpoints_fail() {
+    for format in [DurabilityFormat::Json, DurabilityFormat::Binary] {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("failed-checkpoint");
+        let backup = temp.path().join("failed-checkpoint.bak");
+        let mut workspace = Workspace::new();
+        define_workspace_schema(&mut workspace).await;
+        workspace.enable_autocommit(format, &path).unwrap();
+
+        // Appends succeed but checkpoints cannot write their backup, as on a disk
+        // with room for log records and not for a whole checkpoint.
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        for index in 0..10 {
+            try_create_user(&mut workspace, &format!("User {index}"))
+                .await
+                .unwrap();
+        }
+        assert!(!workspace.has_failed_save());
+        assert!(workspace.checkpoint_error().is_some());
+        let reopened = Workspace::open(format, &path).unwrap();
+        assert_workspace_counts(&reopened, 10, 0, 0).await;
+
+        // The next mutation retries the checkpoint, which clears the log.
+        fs::remove_dir(&backup).unwrap();
+        try_create_user(&mut workspace, "User 10").await.unwrap();
+        assert_eq!(workspace.checkpoint_error(), None);
+        assert!(!log_path(&path).exists());
+        let reopened = Workspace::open(format, &path).unwrap();
+        assert_workspace_counts(&reopened, 11, 0, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_recovers_failed_save_without_writing_a_checkpoint() {
     let temp = tempdir().unwrap();
-    let path = temp.path().join("failed-checkpoint.json");
-    let backup = temp.path().join("failed-checkpoint.json.bak");
+    let path = temp.path().join("recover-in-place.json");
+    let backup = temp.path().join("recover-in-place.json.bak");
+    let log = log_path(&path);
+    let saved_log = temp.path().join("saved-log");
     let mut workspace = Workspace::new();
     define_workspace_schema(&mut workspace).await;
     workspace
         .enable_autocommit(DurabilityFormat::Json, &path)
         .unwrap();
-    for index in 0..7 {
-        try_create_user(&mut workspace, &format!("User {index}"))
-            .await
-            .unwrap();
-    }
-
-    // The eighth record is appended, then its checkpoint cannot write the backup.
+    try_create_user(&mut workspace, "Alice").await.unwrap();
     fs::remove_file(&backup).unwrap();
     fs::create_dir(&backup).unwrap();
-    try_create_user(&mut workspace, "Eighth").await.unwrap_err();
-    assert!(workspace.has_failed_save());
-    workspace.recover_failed_save().unwrap_err();
 
-    fs::remove_dir(&backup).unwrap();
-    workspace.recover_failed_save().unwrap();
-    assert_workspace_counts(&workspace, 8, 0, 0).await;
-    find_one_node_id(&workspace, "User", "name", "Eighth").await;
+    // Swap the log for a directory so the append fails, then put it back with
+    // part of the failed record on the end.
+    fs::rename(&log, &saved_log).unwrap();
+    fs::create_dir(&log).unwrap();
+    try_create_user(&mut workspace, "Ghost").await.unwrap_err();
+    fs::remove_dir(&log).unwrap();
+
+    // Losing saved records must not be mistaken for a clean recovery.
+    let err = workspace.recover_failed_save().unwrap_err();
+    assert!(err.to_string().contains("could not be reloaded"), "{err}");
+
+    fs::rename(&saved_log, &log).unwrap();
+    let saved_len = fs::metadata(&log).unwrap().len();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(br#"{"UpsertNode":"#)
+        .unwrap();
+    assert!(workspace.recover_failed_save().unwrap());
+    assert!(!workspace.recover_failed_save().unwrap());
+    assert_eq!(fs::metadata(&log).unwrap().len(), saved_len);
+    assert_workspace_counts(&workspace, 1, 0, 0).await;
+
+    try_create_user(&mut workspace, "Bob").await.unwrap();
+    let reopened = Workspace::open(DurabilityFormat::Json, &path).unwrap();
+    assert_workspace_counts(&reopened, 2, 0, 0).await;
 }
 
 #[tokio::test]

@@ -1076,11 +1076,15 @@ impl InProcessWorkspaceService {
         request: WorkspaceRuntimeRequest,
     ) -> WorkspaceServiceResult<WorkspaceRuntimeResponse> {
         let handle = request.handle;
+        let log_name = self.workspace_log_name(&handle);
         let workspace = self.workspace_mut(&handle)?;
         let runtime_request = request.request.into_runtime_request()?;
-        workspace
+        if workspace
             .recover_failed_save()
-            .map_err(WorkspaceServiceError::WorkspaceReloadFailed)?;
+            .map_err(WorkspaceServiceError::WorkspaceReloadFailed)?
+        {
+            eprintln!("workspace '{log_name}': reloaded from disk after a failed save");
+        }
         let outcome = match workspace.execute_runtime(runtime_request).await {
             Ok(outcome) => outcome,
             Err(error) if workspace.has_failed_save() => {
@@ -1088,6 +1092,14 @@ impl InProcessWorkspaceService {
             }
             Err(error) => return Err(error.into()),
         };
+        if !outcome.durable_ops.is_empty()
+            && let Some(error) = workspace.checkpoint_error()
+        {
+            eprintln!(
+                "workspace '{log_name}': checkpoint failed and will be retried on the next \
+                 write; changes are saved in the append log: {error}"
+            );
+        }
         Ok(WorkspaceRuntimeResponse {
             handle,
             response: outcome.response,

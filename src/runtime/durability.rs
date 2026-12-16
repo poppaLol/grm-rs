@@ -40,6 +40,35 @@ pub(crate) fn append_operation(path: &Path, entry: &DurableOperation) -> io::Res
     Ok(())
 }
 
+/// Length of the append log, or 0 when there is none.
+pub(crate) fn log_len(path: &Path) -> io::Result<u64> {
+    match fs::metadata(log_path(path)) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err),
+    }
+}
+
+/// Drop everything after `len`, which must be the end of a saved record.
+///
+/// Fails if the log is shorter than `len`: saved records are then missing, and
+/// carrying on would hide that.
+pub(crate) fn truncate_log(path: &Path, len: u64) -> io::Result<()> {
+    let file = match fs::OpenOptions::new().write(true).open(log_path(path)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && len == 0 => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if file.metadata()?.len() < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "append log is shorter than its last saved record",
+        ));
+    }
+    file.set_len(len)?;
+    file.sync_all()
+}
+
 pub(crate) fn clear_log(path: &Path) -> io::Result<()> {
     let log_path = log_path(path);
     match fs::remove_file(log_path) {

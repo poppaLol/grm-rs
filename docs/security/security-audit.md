@@ -148,7 +148,7 @@ Durability outcome is narrower:
 - failed runtime paths report `NotCommitted` when no durable mutation was
   established; and
 - `Unknown` is used where the service cannot truthfully distinguish the
-  durability result, such as a workspace save that failed part-way.
+  durability result, such as a failed append to the workspace log.
 
 Delivery outcome is also limited. The service can record that it handed a
 response to the transport. It cannot claim that a client received, processed,
