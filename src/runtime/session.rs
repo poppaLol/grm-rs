@@ -9,6 +9,7 @@ use bincode::Options;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
 use super::{DurabilityFormat, DurableOperation};
 use crate::backend::{
@@ -135,19 +136,10 @@ struct InterchangeEdge {
     props: BTreeMap<String, Value>,
 }
 
-const AUTOCOMMIT_CHECKPOINT_INTERVAL: usize = 8;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionFileFormat {
     Json,
     Binary,
-}
-
-#[derive(Debug, Clone)]
-struct AutocommitTarget {
-    format: SessionFileFormat,
-    path: PathBuf,
-    pending_entries: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +330,8 @@ struct ScriptTransaction {
     state_snapshot: SessionState,
     bindings_snapshot: BTreeMap<String, i64>,
     script_summary_snapshot: ScriptSummary,
+    /// Operations to save when the transaction commits.
+    durable_ops: Vec<DurableOperation>,
 }
 
 impl Default for SessionState {
@@ -713,11 +707,36 @@ impl SessionState {
         })
     }
 
+    /// Save this session over whatever `path` holds, where the append log belongs to
+    /// the content being replaced.
+    ///
+    /// The log is cleared as soon as the new file is in place. `save_workspace` writes
+    /// the backup before that, and if it fails the old log would be replayed over the
+    /// new content. For the same reason an old backup is not kept.
+    pub(crate) fn replace_workspace(&self, format: DurabilityFormat, path: &Path) -> Result<()> {
+        use crate::error::GrmError::SaveAborted;
+        let bytes = match format {
+            DurabilityFormat::Json => self.session_json()?.into_bytes(),
+            DurabilityFormat::Binary => self.session_binary()?,
+        };
+        write_file_atomically(path, &bytes)
+            .map_err(|_| SaveAborted("failed to write session file"))?;
+        durability::clear_log(path).map_err(|_| SaveAborted("failed to clear session log file"))?;
+        let backup = backup_path(path);
+        write_file_atomically(&backup, &bytes).map_err(|_| {
+            let _ = fs::remove_file(&backup);
+            SaveAborted("failed to write session backup file")
+        })
+    }
+
+    fn session_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(&self.persisted_session())
+            .map_err(|_| crate::error::GrmError::SaveAborted("failed to serialize session as JSON"))
+    }
+
     pub fn save_to_json(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let json = serde_json::to_string_pretty(&self.persisted_session()).map_err(|_| {
-            crate::error::GrmError::SaveAborted("failed to serialize session as JSON")
-        })?;
+        let json = self.session_json()?;
         write_file_atomically_with_backup(path, json.as_bytes()).map_err(|_| {
             crate::error::GrmError::SaveAborted("failed to write JSON session file")
         })?;
@@ -843,8 +862,7 @@ impl SessionState {
         Ok(())
     }
 
-    pub fn save_to_binary(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
+    fn session_binary(&self) -> Result<Vec<u8>> {
         let persisted = BinaryPersistedSession {
             graph: self
                 .client
@@ -853,9 +871,14 @@ impl SessionState {
                 .to_binary_persisted()?,
             catalog: self.catalog.clone(),
         };
-        let bytes = bincode::serialize(&persisted).map_err(|_| {
+        bincode::serialize(&persisted).map_err(|_| {
             crate::error::GrmError::SaveAborted("failed to serialize session as binary")
-        })?;
+        })
+    }
+
+    pub fn save_to_binary(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let bytes = self.session_binary()?;
         write_file_atomically_with_backup(path, &bytes).map_err(|_| {
             crate::error::GrmError::SaveAborted("failed to write binary session file")
         })?;
@@ -3174,7 +3197,7 @@ pub struct CliSession<R: BufRead, W: Write> {
     reader: R,
     writer: W,
     prompt_name: &'static str,
-    autocommit: Option<AutocommitTarget>,
+    autocommit: Option<Autocommit>,
     colors: SessionColors,
     output_mode: SessionOutputMode,
     script_summary: ScriptSummary,
@@ -3257,18 +3280,20 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 
     pub fn compact_autocommit(&mut self) -> Result<SessionCompactSummary> {
-        if self.autocommit.is_none() {
+        self.recover_failed_save()?;
+        let Some(autocommit) = &mut self.autocommit else {
             return Err(crate::GrmError::Constraint(
                 "session.compact requires autocommit to be enabled".into(),
             ));
-        }
+        };
 
-        self.checkpoint_autocommit()?;
-        let target = self.autocommit.as_ref().expect("checked above");
-        Ok(SessionCompactSummary {
-            format_flag: target.format.flag(),
-            path: target.path.clone(),
-        })
+        autocommit.checkpoint(&self.state)?;
+        let summary = SessionCompactSummary {
+            format_flag: format_flag(autocommit.format()),
+            path: autocommit.path().to_path_buf(),
+        };
+        self.clear_transaction_ops();
+        Ok(summary)
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -3379,7 +3404,13 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             return Ok(false);
         }
 
-        match parse_command_line(trimmed)? {
+        let command = parse_command_line(trimmed)?;
+        // Help and exit do not use the graph, so they work even if a reload fails.
+        if !matches!(command, SessionCommand::Help | SessionCommand::Exit) {
+            self.recover_failed_save()?;
+        }
+
+        match command {
             SessionCommand::Help => self.write_help()?,
             SessionCommand::Exit => return Ok(true),
             SessionCommand::SessionDescribe { verbose } => self.write_session_summary(verbose)?,
@@ -4325,7 +4356,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         match args[0] {
             "--json" => {
                 self.state.import_from_json(args[1])?;
-                self.checkpoint_autocommit()?;
+                self.save_all_autocommit()?;
                 writeln!(self.writer, "Imported graph from JSON file '{}'.", args[1])?;
             }
             _ => {
@@ -4355,9 +4386,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                     writeln!(
                         self.writer,
                         "Autocommit is enabled: {} {}",
-                        target.format.flag(),
-                        target.path.display()
+                        format_flag(target.format()),
+                        target.path().display()
                     )?;
+                    if let Some(error) = target.checkpoint_error() {
+                        writeln!(self.writer, "Last checkpoint failed: {error}")?;
+                    }
                 } else {
                     writeln!(self.writer, "Autocommit is disabled.")?;
                 }
@@ -4968,8 +5002,8 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             writeln!(
                 self.writer,
                 "Autocommit: {} {}",
-                target.format.flag(),
-                target.path.display()
+                format_flag(target.format()),
+                target.path().display()
             )?;
         } else {
             writeln!(self.writer, "Autocommit: off")?;
@@ -5194,31 +5228,50 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         })
     }
 
-    fn checkpoint_autocommit(&mut self) -> Result<()> {
-        let Some(target) = &mut self.autocommit else {
+    /// Reload the session if the last autocommit save failed, so that no command
+    /// reads or builds on a change that was not saved.
+    fn recover_failed_save(&mut self) -> Result<()> {
+        let Some(autocommit) = &mut self.autocommit else {
             return Ok(());
         };
-
-        let path = target.path.clone();
-        let format = target.format;
-        self.state
-            .checkpoint_durable(format.durability_format(), &target.path)
-            .map_err(|err| {
-                crate::GrmError::Backend(format!(
-                    "autocommit failed for '{}': {}",
-                    path.display(),
-                    err
-                ))
-            })?;
-        target.pending_entries = 0;
+        if !autocommit.recover(&mut self.state)? {
+            return Ok(());
+        }
+        let path = autocommit.path().display().to_string();
+        // The reload also drops the changes of a transaction that is still open.
+        if let Some(tx) = self.script_tx.take() {
+            self.bindings = tx.bindings_snapshot;
+            self.script_summary = tx.script_summary_snapshot;
+        }
+        writeln!(
+            self.writer,
+            "Reloaded '{path}' after a failed save. Any change that was not saved has been dropped."
+        )?;
         Ok(())
+    }
+
+    /// Save the whole session, after a change that has no durable operations.
+    fn save_all_autocommit(&mut self) -> Result<()> {
+        if let Some(autocommit) = &mut self.autocommit {
+            autocommit.save_all(&self.state)?;
+            self.clear_transaction_ops();
+        }
+        Ok(())
+    }
+
+    /// Forget the operations of an open transaction once the whole session,
+    /// including their effect, has been saved.
+    fn clear_transaction_ops(&mut self) {
+        if let Some(tx) = &mut self.script_tx {
+            tx.durable_ops.clear();
+        }
     }
 
     fn load_session_file(&mut self, format: SessionFileFormat, path: &Path) -> Result<()> {
         let source = self
             .state
             .load_workspace_with_source(format.durability_format(), path)?;
-        self.checkpoint_autocommit()?;
+        self.save_all_autocommit()?;
 
         match (format, source) {
             (SessionFileFormat::Json, LoadSource::Primary) => {
@@ -5257,36 +5310,32 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 
     fn enable_autocommit(&mut self, format: SessionFileFormat, path: PathBuf) -> Result<()> {
-        self.autocommit = Some(AutocommitTarget {
-            format,
-            path,
-            pending_entries: 0,
-        });
-        self.checkpoint_autocommit()
+        self.recover_failed_save()?;
+        self.autocommit = Some(
+            Autocommit::create(&self.state, format.durability_format(), path)?
+                .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+        );
+        self.clear_transaction_ops();
+        Ok(())
     }
 
     fn persist_autocommit_entry(&mut self, entry: DurableOperation) -> Result<()> {
-        if self.script_tx.is_some() {
+        if let Some(tx) = &mut self.script_tx {
+            tx.durable_ops.push(entry);
             return Ok(());
         }
 
-        let Some(target) = &mut self.autocommit else {
+        let Some(autocommit) = &mut self.autocommit else {
             return Ok(());
         };
 
-        self.state
-            .append_durable_operation(&target.path, &entry)
-            .map_err(|err| {
-                crate::GrmError::Backend(format!(
-                    "autocommit failed for '{}': {}",
-                    target.path.display(),
-                    err
-                ))
-            })?;
-        target.pending_entries += 1;
-
-        if target.pending_entries >= AUTOCOMMIT_CHECKPOINT_INTERVAL {
-            self.checkpoint_autocommit()?;
+        let checkpoint_was_failing = autocommit.checkpoint_error().is_some();
+        autocommit.append(&self.state, &[entry])?;
+        if !checkpoint_was_failing && let Some(error) = autocommit.checkpoint_error() {
+            writeln!(
+                self.writer,
+                "Warning: the change is saved, but the autocommit checkpoint failed and will be retried: {error}"
+            )?;
         }
 
         Ok(())
@@ -5379,6 +5428,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             state_snapshot: self.state.snapshot(),
             bindings_snapshot: self.bindings.clone(),
             script_summary_snapshot: self.script_summary.clone(),
+            durable_ops: Vec::new(),
         });
 
         if self.output_mode != SessionOutputMode::Script {
@@ -5388,13 +5438,23 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 
     fn handle_tx_commit(&mut self) -> Result<()> {
-        if self.script_tx.take().is_none() {
+        let Some(tx) = self.script_tx.take() else {
             return Err(crate::GrmError::Constraint(
                 "no open transaction to commit".into(),
             ));
-        }
+        };
 
-        self.checkpoint_autocommit()?;
+        if !tx.durable_ops.is_empty() {
+            // One record, so that a failed save cannot keep half the transaction.
+            let saved = self.persist_autocommit_entry(DurableOperation::Batch {
+                ops: tx.durable_ops,
+            });
+            if let Err(err) = saved {
+                self.bindings = tx.bindings_snapshot;
+                self.script_summary = tx.script_summary_snapshot;
+                return Err(err);
+            }
+        }
 
         if self.output_mode != SessionOutputMode::Script {
             writeln!(self.writer, "Transaction committed.")?;
@@ -7065,6 +7125,13 @@ fn format_optional_usize(value: Option<usize>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn format_flag(format: DurabilityFormat) -> &'static str {
+    match format {
+        DurabilityFormat::Json => "--json",
+        DurabilityFormat::Binary => "--bin",
+    }
+}
+
 impl SessionFileFormat {
     fn from_flag(flag: &str) -> Option<Self> {
         match flag {
@@ -7075,10 +7142,7 @@ impl SessionFileFormat {
     }
 
     fn flag(self) -> &'static str {
-        match self {
-            Self::Json => "--json",
-            Self::Binary => "--bin",
-        }
+        format_flag(self.durability_format())
     }
 
     fn durability_format(self) -> DurabilityFormat {

@@ -275,6 +275,11 @@ After that, successful schema changes and data mutations are written to the
 autocommit target. Use `session.autocommit status` to inspect it and
 `session.autocommit off` to disable it.
 
+If a save fails, for example because the disk is full, the command reports an
+error and its change is dropped. The next command first reloads the session from
+the last saved state. If it was a `tx.commit`, the whole transaction is dropped and
+can be run again.
+
 Enabling autocommit interactively immediately checkpoints the current in-memory
 session to the target path. If that path already contains a session, its current
 checkpoint and append log may be replaced. To resume an existing session, load

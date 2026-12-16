@@ -639,5 +639,57 @@ def main() -> None:
         assert reloaded.node_find("User") == []
 
 
+def check_failed_autocommit_save(autocommit_format: str) -> None:
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "session"
+        log = Path(f"{path}.log")
+
+        def open_session() -> Session:
+            return Session(
+                autocommit=True,
+                autocommit_path=str(path),
+                autocommit_format=autocommit_format,
+            )
+
+        def names(session: Session) -> list[str]:
+            return sorted(node["props"]["name"] for node in session.node_find("User"))
+
+        session = open_session()
+        session.model_create(
+            "User", "userId", [{"name": "name", "type": "string", "required": True}]
+        )
+        session.node_create("User", {"name": "Alice"})
+
+        # A directory where the append log belongs makes the save fail.
+        saved = log.read_bytes()
+        log.unlink()
+        log.mkdir()
+        try:
+            session.node_create("User", {"name": "Ghost"})
+        except GrmError as exc:
+            assert "autocommit failed" in str(exc)
+        else:
+            raise AssertionError("expected the save to fail")
+
+        # Refused, not served from memory, until the saved state can be reloaded.
+        for read in (session.model_list, session.export_dict, lambda: names(session)):
+            try:
+                read()
+            except GrmError as exc:
+                assert "could not be reloaded" in str(exc)
+            else:
+                raise AssertionError("expected the read to be refused")
+
+        # A full disk also leaves part of the failed record behind.
+        log.rmdir()
+        log.write_bytes(saved + b'{"UpsertNode":')
+        assert names(session) == ["Alice"]
+        session.node_create("User", {"name": "Bob"})
+        assert names(session) == ["Alice", "Bob"]
+        assert names(open_session()) == ["Alice", "Bob"]
+
+
 if __name__ == "__main__":
     main()
+    check_failed_autocommit_save("json")
+    check_failed_autocommit_save("binary")

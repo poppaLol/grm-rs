@@ -4053,6 +4053,252 @@ async fn session_autocommit_checkpoints_after_log_threshold() {
     let _ = fs::remove_file(backup_path);
 }
 
+type TestSession = CliSession<Cursor<Vec<u8>>, Vec<u8>>;
+
+async fn run_commands(session: &mut TestSession, commands: &[&str]) {
+    for command in commands {
+        session
+            .handle_command(command)
+            .await
+            .unwrap_or_else(|err| panic!("{command}: {err}"));
+    }
+}
+
+async fn command_error(session: &mut TestSession, command: &str) -> String {
+    match session.handle_command(command).await {
+        Ok(_) => panic!("{command}: expected an error"),
+        Err(err) => err.to_string(),
+    }
+}
+
+/// Make the next append to the log fail, until `restore_log` is called.
+fn break_log(log: &std::path::Path) {
+    if log.exists() {
+        fs::rename(log, log.with_extension("kept")).unwrap();
+    }
+    fs::create_dir(log).unwrap();
+}
+
+/// Put the log back with part of the failed record on the end, as a full disk
+/// leaves it.
+fn restore_log(log: &std::path::Path) {
+    let kept = log.with_extension("kept");
+    fs::remove_dir(log).unwrap();
+    if kept.exists() {
+        fs::rename(kept, log).unwrap();
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap()
+        .write_all(br#"{"UpsertNode":"#)
+        .unwrap();
+}
+
+async fn reopened_output(flag: &str, path: &std::path::Path, commands: &[&str]) -> String {
+    let mut session = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+    let load = format!("session.load {flag} {}", path.display());
+    run_commands(&mut session, &[load.as_str()]).await;
+    run_commands(&mut session, commands).await;
+    String::from_utf8(session.into_parts().2).unwrap()
+}
+
+#[tokio::test]
+async fn session_drops_unsaved_change_after_failed_autocommit_save() {
+    for flag in ["--json", "--bin"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session");
+        let log = temp.path().join("session.log");
+        let mut session = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+        let enable = format!("session.autocommit {flag} {}", path.display());
+        run_commands(
+            &mut session,
+            &[
+                enable.as_str(),
+                "model.define User userId name:string:required",
+                "node.create User name=Alice",
+            ],
+        )
+        .await;
+
+        break_log(&log);
+        let err = command_error(&mut session, "let ghost = node.create User name=Ghost").await;
+        assert!(err.contains("autocommit failed"), "{err}");
+
+        // Nothing may read or save the unsaved change while it cannot be reloaded.
+        let copy = temp.path().join("copy");
+        let save = format!("session.save {flag} {}", copy.display());
+        for command in ["node.find User", "session.autocommit off", save.as_str()] {
+            let err = command_error(&mut session, command).await;
+            assert!(err.contains("could not be reloaded"), "{command}: {err}");
+        }
+        assert!(!copy.exists());
+        assert!(session.handle_command("session.exit").await.unwrap());
+
+        restore_log(&log);
+        run_commands(
+            &mut session,
+            &["node.create User name=Bob", "node.find User format=jsonl"],
+        )
+        .await;
+        let output = String::from_utf8(session.into_parts().2).unwrap();
+        assert!(output.contains("after a failed save"), "{output}");
+        let reopened = reopened_output(flag, &path, &["node.find User format=jsonl"]).await;
+        for output in [output, reopened] {
+            assert!(!output.contains("Ghost"), "{output}");
+            for name in ["Alice", "Bob"] {
+                assert!(output.contains(name), "{name}: {output}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_failed_transaction_commit_keeps_none_of_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("session.json");
+    let log = temp.path().join("session.json.log");
+    let mut session = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+    let enable = format!("session.autocommit --json {}", path.display());
+    let transaction = [
+        "tx.begin",
+        "let bob = node.create User name=Bob",
+        "node.update User 1 name=Alicia",
+        "edge.create Knows from=bob to=1",
+    ];
+    run_commands(
+        &mut session,
+        &[
+            enable.as_str(),
+            "model.define User userId name:string:required",
+            "link.define Knows User User knowsId",
+            "node.create User name=Alice",
+        ],
+    )
+    .await;
+
+    run_commands(&mut session, &transaction).await;
+    break_log(&log);
+    let err = command_error(&mut session, "tx.commit").await;
+    assert!(err.contains("autocommit failed"), "{err}");
+    restore_log(&log);
+
+    run_commands(&mut session, &["session.describe"]).await;
+    let users = session
+        .state()
+        .find_nodes("User", &BTreeMap::new())
+        .unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].props["name"], json!("Alice"));
+
+    // The binding was dropped too, so the same transaction can be repeated. It is
+    // saved even when there is no room for a checkpoint.
+    let backup = temp.path().join("session.json.bak");
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    run_commands(&mut session, &transaction).await;
+    run_commands(&mut session, &["tx.commit"]).await;
+    let reopened = reopened_output(
+        "--json",
+        &path,
+        &[
+            "node.find User format=jsonl",
+            "edge.find Knows format=jsonl",
+        ],
+    )
+    .await;
+    for expected in ["Alicia", "Bob", "\"from\":2"] {
+        assert!(reopened.contains(expected), "{expected}: {reopened}");
+    }
+}
+
+#[tokio::test]
+async fn session_keeps_saved_changes_when_only_the_checkpoint_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("session.json");
+    let backup = temp.path().join("session.json.bak");
+    let mut session = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+    session.enable_autocommit_json(&path).unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+
+    run_commands(
+        &mut session,
+        &["model.define User userId name:string:required"],
+    )
+    .await;
+    for index in 0..10 {
+        run_commands(
+            &mut session,
+            &[format!("node.create User name=User{index}").as_str()],
+        )
+        .await;
+    }
+    let err = command_error(&mut session, "session.compact").await;
+    assert!(err.contains("still in the append log"), "{err}");
+    run_commands(&mut session, &["node.create User name=Last"]).await;
+
+    let output = String::from_utf8(session.into_parts().2).unwrap();
+    assert_eq!(output.matches("Warning: the change is saved").count(), 1);
+    let reopened = reopened_output("--json", &path, &["node.find User format=jsonl"]).await;
+    for name in ["User0", "User9", "Last"] {
+        assert!(reopened.contains(name), "{name}: {reopened}");
+    }
+}
+
+#[tokio::test]
+async fn session_drops_loaded_graph_when_autocommit_cannot_save_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target.json");
+    let source = temp.path().join("source.json");
+    let seed = format!("session.save --json {}", source.display());
+    let mut other = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+    run_commands(
+        &mut other,
+        &["model.define Post postId title:string:required", &seed],
+    )
+    .await;
+
+    let mut session = CliSession::new(Cursor::new(Vec::new()), Vec::new());
+    session.enable_autocommit_json(&target).unwrap();
+    run_commands(
+        &mut session,
+        &["model.define User userId name:string:required"],
+    )
+    .await;
+    // The target cannot be replaced while a directory has its name.
+    let kept = temp.path().join("kept.json");
+    fs::rename(&target, &kept).unwrap();
+    fs::create_dir(&target).unwrap();
+    let load = format!("session.load --json {}", source.display());
+    let err = command_error(&mut session, &load).await;
+    assert!(err.contains("autocommit failed"), "{err}");
+    fs::remove_dir(&target).unwrap();
+    fs::rename(&kept, &target).unwrap();
+
+    run_commands(&mut session, &["model.list"]).await;
+    assert!(session.state().model("User").is_some());
+    assert!(session.state().model("Post").is_none());
+
+    // With room for the new file but not its backup, the new graph is kept whole:
+    // the old log must not be replayed over it.
+    let backup = temp.path().join("target.json.bak");
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    let err = command_error(&mut session, &load).await;
+    assert!(err.contains("autocommit failed"), "{err}");
+    run_commands(&mut session, &["model.list"]).await;
+    let reopened = reopened_output("--json", &target, &["model.list"]).await;
+    let output = reopened.as_str();
+    assert!(
+        output.contains("Post") && !output.contains("User"),
+        "{output}"
+    );
+    assert!(session.state().model("User").is_none());
+    assert!(session.state().model("Post").is_some());
+}
+
 #[tokio::test]
 async fn session_load_recovers_from_json_backup_when_primary_is_damaged() {
     let json_path = "/tmp/grm-session-recovery-test.json";

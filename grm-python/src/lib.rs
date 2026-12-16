@@ -10,14 +10,14 @@ use grm_rs::backend::{BackendIdType, BackendIdentity, GraphBackend};
 use grm_rs::{
     apply_neo4j_batch, apply_session_batch, neo4j_edge_create, neo4j_edge_delete, neo4j_edge_find,
     neo4j_edge_update, neo4j_node_create, neo4j_node_delete, neo4j_node_find, neo4j_node_update,
-    DefineEdgeRequest, DefineNodeRequest, DurabilityFormat, DurableOperation, EdgeCreateRequest,
-    EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest, ExplainRequest, FieldSpec,
-    FieldValueType, GraphClient, Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest,
-    NodeFindRequest, NodeResponse, NodeUpdateRequest, OrderDirection, OrderSpec, PredicateOp,
-    ProfileRequest, PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel,
-    RuntimeRelModel, RuntimeRequest, RuntimeResponse, RuntimeValueType, SessionBatchParams,
-    SessionFindResult, SessionState, StoredNode, StoredRel, TraversalDirection, TraversalReturn,
-    TraversalStepRequest,
+    Autocommit, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat, DurableOperation,
+    EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
+    ExplainRequest, FieldSpec, FieldValueType, GraphClient, Neo4jBackend, Neo4jConfig,
+    NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse, NodeUpdateRequest,
+    OrderDirection, OrderSpec, PredicateOp, ProfileRequest, PropertyPredicate, QueryRequest,
+    QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
+    RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState, StoredNode, StoredRel,
+    TraversalDirection, TraversalReturn, TraversalStepRequest,
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
@@ -34,7 +34,7 @@ const FIELD_TYPE_EXPECTED: &str =
 #[pyclass(name = "Session")]
 struct PySession {
     state: SessionState,
-    autocommit: Option<PyAutocommitTarget>,
+    autocommit: Option<Autocommit>,
 }
 
 #[pyclass(name = "Neo4jSession")]
@@ -47,18 +47,6 @@ struct PyNeo4jSession {
 struct PyServiceSession {
     runtime: tokio::runtime::Runtime,
     client: GrpcWorkspaceClient,
-}
-
-#[derive(Clone)]
-struct PyAutocommitTarget {
-    format: PySessionFileFormat,
-    path: PathBuf,
-}
-
-#[derive(Clone, Copy)]
-enum PySessionFileFormat {
-    Json,
-    Binary,
 }
 
 #[derive(Clone, Copy)]
@@ -76,19 +64,17 @@ impl PySession {
         autocommit_path: Option<String>,
         autocommit_format: &str,
     ) -> PyResult<Self> {
-        let autocommit = configure_autocommit(autocommit, autocommit_path, autocommit_format)?;
+        let target = configure_autocommit(autocommit, autocommit_path, autocommit_format)?;
         let mut state = SessionState::new();
-        if let Some(target) = &autocommit {
-            if target.path.exists() {
-                state
-                    .recover_durable(target.format.durability_format(), &target.path)
-                    .map_err(grm_err)?;
-            } else {
-                state
-                    .checkpoint_durable(target.format.durability_format(), &target.path)
-                    .map_err(grm_err)?;
+        let autocommit = match target {
+            Some((format, path)) if path.exists() => {
+                Some(Autocommit::resume(&mut state, format, path).map_err(grm_err)?)
             }
-        }
+            Some((format, path)) => {
+                Some(Autocommit::create(&state, format, path).map_err(grm_err)?)
+            }
+            None => None,
+        };
         Ok(Self { state, autocommit })
     }
 
@@ -101,14 +87,17 @@ impl PySession {
     fn autocommit_path(&self) -> Option<String> {
         self.autocommit
             .as_ref()
-            .map(|target| target.path.display().to_string())
+            .map(|target| target.path().display().to_string())
     }
 
     #[getter]
     fn autocommit_format(&self) -> Option<&'static str> {
         self.autocommit
             .as_ref()
-            .map(|target| target.format.keyword())
+            .map(|target| match target.format() {
+                DurabilityFormat::Json => "json",
+                DurabilityFormat::Binary => "binary",
+            })
     }
 
     fn node_id_type(&self) -> &'static str {
@@ -138,6 +127,7 @@ impl PySession {
         id_field: &str,
         fields: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        self.recover_failed_save()?;
         let outcome = self
             .state
             .apply_define_node(DefineNodeRequest {
@@ -146,7 +136,8 @@ impl PySession {
                 fields: parse_field_specs(fields)?,
             })
             .map_err(grm_err)?;
-        self.append_autocommit(outcome.durable_op).map_err(grm_err)
+        self.append_autocommit(&[outcome.durable_op])
+            .map_err(grm_err)
     }
 
     fn link_create(
@@ -157,6 +148,7 @@ impl PySession {
         id_field: &str,
         fields: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        self.recover_failed_save()?;
         let outcome = self
             .state
             .apply_define_edge(DefineEdgeRequest {
@@ -167,17 +159,20 @@ impl PySession {
                 fields: parse_field_specs(fields)?,
             })
             .map_err(grm_err)?;
-        self.append_autocommit(outcome.durable_op).map_err(grm_err)
+        self.append_autocommit(&[outcome.durable_op])
+            .map_err(grm_err)
     }
 
-    fn model_show(&self, py: Python<'_>, name: &str) -> PyResult<Option<PyObject>> {
+    fn model_show(&mut self, py: Python<'_>, name: &str) -> PyResult<Option<PyObject>> {
+        self.recover_failed_save()?;
         self.state
             .model(name)
             .map(|model| runtime_node_model_to_py(py, model))
             .transpose()
     }
 
-    fn model_list(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn model_list(&mut self, py: Python<'_>) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let items = PyList::empty_bound(py);
         for model in self.state.model_list() {
             items.append(runtime_node_model_to_py(py, model)?)?;
@@ -185,14 +180,16 @@ impl PySession {
         Ok(items.into())
     }
 
-    fn link_show(&self, py: Python<'_>, name: &str) -> PyResult<Option<PyObject>> {
+    fn link_show(&mut self, py: Python<'_>, name: &str) -> PyResult<Option<PyObject>> {
+        self.recover_failed_save()?;
         self.state
             .rel_model(name)
             .map(|model| runtime_rel_model_to_py(py, model))
             .transpose()
     }
 
-    fn link_list(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn link_list(&mut self, py: Python<'_>) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let items = PyList::empty_bound(py);
         for model in self.state.rel_model_list() {
             items.append(runtime_rel_model_to_py(py, model)?)?;
@@ -207,6 +204,7 @@ impl PySession {
         model_name: &str,
         values: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let outcome = block_on(
             py,
             self.state.apply_node_create(NodeCreateRequest {
@@ -214,7 +212,7 @@ impl PySession {
                 props: extract_json_map(values)?,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op)
+        self.append_autocommit(&[outcome.durable_op])
             .map_err(grm_err)?;
         stored_node_to_py(py, &outcome.value)
     }
@@ -228,6 +226,7 @@ impl PySession {
         response: &str,
         allow_deletes: bool,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let params_value = Value::Object(serde_json::Map::from_iter([
             ("ops".to_string(), py_any_to_json_value(ops)?),
             ("atomic".to_string(), Value::Bool(atomic)),
@@ -238,7 +237,7 @@ impl PySession {
             .map_err(|err| PyTypeError::new_err(format!("invalid batch parameters: {err}")))?;
         let outcome = block_on(py, apply_session_batch(&mut self.state, params))?;
         if outcome.should_persist {
-            self.append_autocommit_many(&outcome.durable_ops)
+            self.append_autocommit(&outcome.durable_ops)
                 .map_err(grm_err)?;
         }
         json_value_to_py(py, &outcome.value)
@@ -252,6 +251,7 @@ impl PySession {
         node_id: &Bound<'_, PyAny>,
         values: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let id = python_value_to_string(node_id)?;
         let raw_id = self
             .state
@@ -265,7 +265,7 @@ impl PySession {
                 props: extract_json_map(values)?,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op)
+        self.append_autocommit(&[outcome.durable_op])
             .map_err(grm_err)?;
         stored_node_to_py(py, &outcome.value)
     }
@@ -276,6 +276,7 @@ impl PySession {
         model_name: &str,
         node_id: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        self.recover_failed_save()?;
         let id = python_value_to_string(node_id)?;
         let raw_id = self
             .state
@@ -288,7 +289,8 @@ impl PySession {
                 id: raw_id,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op).map_err(grm_err)
+        self.append_autocommit(&[outcome.durable_op])
+            .map_err(grm_err)
     }
 
     #[pyo3(signature = (model_name, filters=None, *, via=None, end_filters=None, edge_filters=None, return_=None, order=None, limit=None, offset=None))]
@@ -309,6 +311,7 @@ impl PySession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let has_structured_query = via.is_some()
             || end_filters.is_some()
             || edge_filters.is_some()
@@ -378,7 +381,7 @@ impl PySession {
         reason = "PyO3 method signature mirrors the Python API keyword arguments"
     )]
     fn explain_node_find(
-        &self,
+        &mut self,
         py: Python<'_>,
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
@@ -390,6 +393,7 @@ impl PySession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let request = build_node_find_request(
             model_name,
             filters,
@@ -416,7 +420,7 @@ impl PySession {
         reason = "PyO3 method signature mirrors the Python API keyword arguments"
     )]
     fn profile_node_find(
-        &self,
+        &mut self,
         py: Python<'_>,
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
@@ -428,6 +432,7 @@ impl PySession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let request = build_node_find_request(
             model_name,
             filters,
@@ -457,6 +462,7 @@ impl PySession {
         to_id: &Bound<'_, PyAny>,
         values: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let from_id = self
             .state
             .parse_backend_id(
@@ -482,7 +488,7 @@ impl PySession {
                 props: extract_json_map(values)?,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op)
+        self.append_autocommit(&[outcome.durable_op])
             .map_err(grm_err)?;
         stored_rel_to_py(py, &outcome.value)
     }
@@ -495,6 +501,7 @@ impl PySession {
         edge_id: &Bound<'_, PyAny>,
         values: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let id = python_value_to_string(edge_id)?;
         let raw_id = self
             .state
@@ -508,7 +515,7 @@ impl PySession {
                 props: extract_json_map(values)?,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op)
+        self.append_autocommit(&[outcome.durable_op])
             .map_err(grm_err)?;
         stored_rel_to_py(py, &outcome.value)
     }
@@ -519,6 +526,7 @@ impl PySession {
         model_name: &str,
         edge_id: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        self.recover_failed_save()?;
         let id = python_value_to_string(edge_id)?;
         let raw_id = self
             .state
@@ -531,7 +539,8 @@ impl PySession {
                 id: raw_id,
             }),
         )?;
-        self.append_autocommit(outcome.durable_op).map_err(grm_err)
+        self.append_autocommit(&[outcome.durable_op])
+            .map_err(grm_err)
     }
 
     #[pyo3(signature = (model_name, filters=None))]
@@ -541,6 +550,7 @@ impl PySession {
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let request = EdgeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
             extract_json_map(filters)?,
@@ -569,11 +579,12 @@ impl PySession {
 
     #[pyo3(signature = (model_name, filters=None))]
     fn explain_edge_find(
-        &self,
+        &mut self,
         py: Python<'_>,
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let terms = build_terms_from_filters(filters)?;
         let value = self
             .state
@@ -584,11 +595,12 @@ impl PySession {
 
     #[pyo3(signature = (model_name, filters=None))]
     fn profile_edge_find(
-        &self,
+        &mut self,
         py: Python<'_>,
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let terms = build_terms_from_filters(filters)?;
         let value = self
             .state
@@ -597,41 +609,49 @@ impl PySession {
         json_value_to_py(py, &value)
     }
 
-    fn indexes(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn indexes(&mut self, py: Python<'_>) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let value = self.state.index_catalog_value();
         json_value_to_py(py, &value)
     }
 
-    fn save_json(&self, path: &str) -> PyResult<()> {
+    fn save_json(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.save_to_json(path).map_err(grm_err)
     }
 
-    fn save_binary(&self, path: &str) -> PyResult<()> {
+    fn save_binary(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.save_to_binary(path).map_err(grm_err)
     }
 
-    fn export_json(&self, path: &str) -> PyResult<()> {
+    fn export_json(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.export_to_json(path).map_err(grm_err)
     }
 
-    fn export_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn export_dict(&mut self, py: Python<'_>) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
         let value = self.state.export_value().map_err(grm_err)?;
         json_value_to_py(py, &value)
     }
 
     fn load_json(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.load_from_json(path).map_err(grm_err)?;
-        self.checkpoint_autocommit().map_err(grm_err)
+        self.save_all_autocommit().map_err(grm_err)
     }
 
     fn load_binary(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.load_from_binary(path).map_err(grm_err)?;
-        self.checkpoint_autocommit().map_err(grm_err)
+        self.save_all_autocommit().map_err(grm_err)
     }
 
     fn import_json(&mut self, path: &str) -> PyResult<()> {
+        self.recover_failed_save()?;
         self.state.import_from_json(path).map_err(grm_err)?;
-        self.checkpoint_autocommit().map_err(grm_err)
+        self.save_all_autocommit().map_err(grm_err)
     }
 }
 
@@ -1358,43 +1378,28 @@ impl PyNeo4jSession {
 }
 
 impl PySession {
-    fn append_autocommit(&self, op: DurableOperation) -> grm_rs::Result<()> {
-        let Some(target) = &self.autocommit else {
-            return Ok(());
-        };
-
-        self.state
-            .append_durable_operation(&target.path, &op)
-            .map_err(|err| {
-                grm_rs::GrmError::Backend(format!(
-                    "autocommit failed for '{}': {}",
-                    target.path.display(),
-                    err
-                ))
-            })
-    }
-
-    fn append_autocommit_many(&self, ops: &[DurableOperation]) -> grm_rs::Result<()> {
-        for op in ops {
-            self.append_autocommit(op.clone())?;
+    /// Reload the session if the last autocommit save failed, so that no call reads
+    /// or builds on a change that was not saved. Every method that uses the graph or
+    /// schema must call this first.
+    fn recover_failed_save(&mut self) -> PyResult<()> {
+        if let Some(autocommit) = &mut self.autocommit {
+            autocommit.recover(&mut self.state).map_err(grm_err)?;
         }
         Ok(())
     }
 
-    fn checkpoint_autocommit(&self) -> grm_rs::Result<()> {
-        let Some(target) = &self.autocommit else {
-            return Ok(());
-        };
+    fn append_autocommit(&mut self, ops: &[DurableOperation]) -> grm_rs::Result<()> {
+        match &mut self.autocommit {
+            Some(autocommit) => autocommit.append(&self.state, ops),
+            None => Ok(()),
+        }
+    }
 
-        self.state
-            .checkpoint_durable(target.format.durability_format(), &target.path)
-            .map_err(|err| {
-                grm_rs::GrmError::Backend(format!(
-                    "autocommit failed for '{}': {}",
-                    target.path.display(),
-                    err
-                ))
-            })
+    fn save_all_autocommit(&mut self) -> grm_rs::Result<()> {
+        match &mut self.autocommit {
+            Some(autocommit) => autocommit.save_all(&self.state),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1560,7 +1565,7 @@ fn configure_autocommit(
     autocommit: bool,
     autocommit_path: Option<String>,
     autocommit_format: &str,
-) -> PyResult<Option<PyAutocommitTarget>> {
+) -> PyResult<Option<(DurabilityFormat, PathBuf)>> {
     if !autocommit {
         return Ok(None);
     }
@@ -1568,38 +1573,17 @@ fn configure_autocommit(
     let path = autocommit_path.ok_or_else(|| {
         PyTypeError::new_err("autocommit_path is required when autocommit is enabled")
     })?;
-    let format = PySessionFileFormat::parse(autocommit_format)?;
-
-    Ok(Some(PyAutocommitTarget {
-        format,
-        path: PathBuf::from(path),
-    }))
-}
-
-impl PySessionFileFormat {
-    fn parse(value: &str) -> PyResult<Self> {
-        match value {
-            "json" => Ok(Self::Json),
-            "binary" | "bin" => Ok(Self::Binary),
-            _ => Err(PyTypeError::new_err(
+    let format = match autocommit_format {
+        "json" => DurabilityFormat::Json,
+        "binary" | "bin" => DurabilityFormat::Binary,
+        _ => {
+            return Err(PyTypeError::new_err(
                 "autocommit_format must be 'json' or 'binary'",
-            )),
+            ));
         }
-    }
+    };
 
-    fn keyword(&self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Binary => "binary",
-        }
-    }
-
-    fn durability_format(self) -> DurabilityFormat {
-        match self {
-            Self::Json => DurabilityFormat::Json,
-            Self::Binary => DurabilityFormat::Binary,
-        }
-    }
+    Ok(Some((format, PathBuf::from(path))))
 }
 
 fn required_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {

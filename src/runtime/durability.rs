@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -18,35 +18,73 @@ pub enum DurableOperation {
     Batch { ops: Vec<DurableOperation> },
 }
 
+/// Append one record to the log and sync it.
+///
+/// A record is only added after the end of the last complete one, and is cut off
+/// again if the append fails. Either way a partial record is never left for a later
+/// append to run into, which would make the whole log unreadable.
 pub(crate) fn append_operation(path: &Path, entry: &DurableOperation) -> io::Result<()> {
     let log_path = log_path(path);
-    let log_existed = log_path.exists();
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
-    let line = serde_json::to_vec(entry).map_err(|_| {
+    let mut line = serde_json::to_vec(entry).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "failed to serialize durable operation",
         )
     })?;
-    file.write_all(&line)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    if !log_existed {
-        sync_parent_dir(path)?;
-    }
-    Ok(())
+    line.push(b'\n');
+
+    let log_existed = log_path.exists();
+    // Not append mode: Windows does not allow an append-only handle to truncate.
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(log_path)?;
+    let start = complete_len(&mut file)?;
+    file.set_len(start)?;
+    file.seek(SeekFrom::Start(start))?;
+
+    file.write_all(&line)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            if log_existed {
+                Ok(())
+            } else {
+                sync_parent_dir(path)
+            }
+        })
+        .inspect_err(|_| {
+            let _ = file.set_len(start).and_then(|()| file.sync_all());
+        })
 }
 
-/// Length of the append log, or 0 when there is none.
-pub(crate) fn log_len(path: &Path) -> io::Result<u64> {
-    match fs::metadata(log_path(path)) {
-        Ok(metadata) => Ok(metadata.len()),
+/// Length of the append log up to its last complete record, or 0 when there is none.
+pub(crate) fn complete_log_len(path: &Path) -> io::Result<u64> {
+    match fs::File::open(log_path(path)) {
+        Ok(mut file) => complete_len(&mut file),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(err) => Err(err),
     }
+}
+
+fn complete_len(file: &mut fs::File) -> io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(len);
+    }
+    // Only after an interrupted append, so reading the whole log is fine.
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut bytes)?;
+    let complete = bytes.iter().rposition(|byte| *byte == b'\n');
+    Ok(complete.map_or(0, |end| end as u64 + 1))
 }
 
 /// Drop everything after `len`, which must be the end of a saved record.

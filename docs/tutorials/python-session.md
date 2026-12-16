@@ -305,6 +305,9 @@ When autocommit is enabled, successful schema changes and data mutations are
 persisted through the shared append-log/checkpoint path. Autocommit is a
 runtime choice, not a setting stored inside the session file.
 
+If a save fails, the call raises `GrmError` and its change is dropped. The next
+call reloads the last saved state first.
+
 ## Export For Interchange
 
 Export a machine-friendly graph document:
