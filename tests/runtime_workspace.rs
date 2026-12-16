@@ -347,6 +347,73 @@ async fn workspace_reopen_rejects_malformed_complete_autocommit_record() {
 }
 
 #[tokio::test]
+async fn workspace_discards_unsaved_change_after_failed_autocommit_append() {
+    for format in [DurabilityFormat::Json, DurabilityFormat::Binary] {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("failed-append");
+        let mut workspace = Workspace::new();
+        define_workspace_schema(&mut workspace).await;
+        create_workspace_data(&mut workspace).await;
+        workspace.enable_autocommit(format, &path).unwrap();
+
+        // A directory where the append log belongs makes the save fail.
+        fs::create_dir(log_path(&path)).unwrap();
+        let err = try_create_user(&mut workspace, "Ghost").await.unwrap_err();
+        assert!(err.contains("workspace autocommit failed"), "{err}");
+        assert!(workspace.has_failed_save());
+
+        // Nothing may use or persist the unsaved change while it cannot be reloaded.
+        let err = try_create_user(&mut workspace, "Bob").await.unwrap_err();
+        assert!(err.contains("could not be reloaded"), "{err}");
+        let copy = temp.path().join("copy");
+        assert!(workspace.save(format, &copy).is_err());
+        assert!(workspace.checkpoint(format, &copy).is_err());
+        assert!(workspace.enable_autocommit(format, &copy).is_err());
+        assert!(!copy.exists());
+
+        // A failed append can also leave part of a record behind.
+        fs::remove_dir(log_path(&path)).unwrap();
+        fs::write(log_path(&path), br#"{"UpsertNode":"#).unwrap();
+        try_create_user(&mut workspace, "Bob").await.unwrap();
+        assert!(!workspace.has_failed_save());
+        assert_workspace_counts(&workspace, 2, 1, 1).await;
+
+        let reopened = Workspace::open(format, &path).unwrap();
+        assert_workspace_counts(&reopened, 2, 1, 1).await;
+        find_one_node_id(&reopened, "User", "name", "Bob").await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_keeps_appended_change_after_failed_autocommit_checkpoint() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("failed-checkpoint.json");
+    let backup = temp.path().join("failed-checkpoint.json.bak");
+    let mut workspace = Workspace::new();
+    define_workspace_schema(&mut workspace).await;
+    workspace
+        .enable_autocommit(DurabilityFormat::Json, &path)
+        .unwrap();
+    for index in 0..7 {
+        try_create_user(&mut workspace, &format!("User {index}"))
+            .await
+            .unwrap();
+    }
+
+    // The eighth record is appended, then its checkpoint cannot write the backup.
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    try_create_user(&mut workspace, "Eighth").await.unwrap_err();
+    assert!(workspace.has_failed_save());
+    workspace.recover_failed_save().unwrap_err();
+
+    fs::remove_dir(&backup).unwrap();
+    workspace.recover_failed_save().unwrap();
+    assert_workspace_counts(&workspace, 8, 0, 0).await;
+    find_one_node_id(&workspace, "User", "name", "Eighth").await;
+}
+
+#[tokio::test]
 async fn workspace_replay_covers_schema_crud_edge_crud_and_grouped_batch_ops() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("crud-and-batch-replay.json");
@@ -503,6 +570,19 @@ async fn create_workspace_node(
         panic!("expected node create response");
     };
     node.id
+}
+
+async fn try_create_user(workspace: &mut Workspace, name: &str) -> Result<(), String> {
+    workspace
+        .execute_runtime(RuntimeRequest::Node(NodeRequest::Create(
+            NodeCreateRequest {
+                model: "User".to_string(),
+                props: props([("name", json!(name))]),
+            },
+        )))
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 async fn define_workspace_schema(workspace: &mut Workspace) -> Vec<DurableOperation> {

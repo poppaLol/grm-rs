@@ -11,6 +11,9 @@ struct WorkspaceAutocommitTarget {
     format: DurabilityFormat,
     path: PathBuf,
     pending_entries: usize,
+    /// Set when a save fails. The in-memory state may then hold a change that is
+    /// not on disk, so it must be reloaded before it is used again.
+    save_failed: bool,
 }
 
 /// Runtime-level graph workspace.
@@ -66,12 +69,14 @@ impl Workspace {
         format: DurabilityFormat,
         path: impl AsRef<Path>,
     ) -> Result<()> {
+        self.ensure_no_failed_save()?;
         let path = path.as_ref().to_path_buf();
         self.state.checkpoint_durable(format, &path)?;
         self.autocommit = Some(WorkspaceAutocommitTarget {
             format,
             path,
             pending_entries: 0,
+            save_failed: false,
         });
         Ok(())
     }
@@ -89,20 +94,66 @@ impl Workspace {
     /// successful mutations append the durable operations returned by
     /// `SessionState::execute_runtime`. Requests that return no durable
     /// operations do not touch the append log.
+    ///
+    /// If saving fails, the request returns an error and its change may or may not
+    /// be on disk. The next request first reloads the workspace from its durable
+    /// files, and is refused if that reload fails, so no request ever reads or
+    /// builds on a change that was not saved.
     pub async fn execute_runtime(
         &mut self,
         request: RuntimeRequest,
     ) -> Result<RuntimeDispatchOutcome> {
+        self.recover_failed_save()?;
         let outcome = self.state.execute_runtime(request).await?;
         self.persist_autocommit_ops(&outcome.durable_ops)?;
         Ok(outcome)
     }
 
+    /// Whether the last autocommit save failed and the workspace has not been
+    /// reloaded since. Until then, `state()` may include an unsaved change.
+    pub fn has_failed_save(&self) -> bool {
+        self.autocommit
+            .as_ref()
+            .is_some_and(|target| target.save_failed)
+    }
+
+    /// Reload the workspace from its durable files if the last save failed.
+    ///
+    /// Reloading writes a fresh checkpoint, which also clears any partly written
+    /// append record. Does nothing when there is no failed save. On error the
+    /// workspace stays in the failed state and the call can be repeated.
+    pub fn recover_failed_save(&mut self) -> Result<()> {
+        let Some(target) = self.autocommit.as_ref().filter(|target| target.save_failed) else {
+            return Ok(());
+        };
+        let recovered = Self::open_autocommit(target.format, &target.path).map_err(|err| {
+            GrmError::Backend(format!(
+                "workspace '{}' could not be reloaded after a failed save: {}",
+                target.path.display(),
+                err
+            ))
+        })?;
+        *self = recovered;
+        Ok(())
+    }
+
+    fn ensure_no_failed_save(&self) -> Result<()> {
+        if self.has_failed_save() {
+            return Err(GrmError::Backend(
+                "workspace must be reloaded after a failed save before it can be saved again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save(&self, format: DurabilityFormat, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_no_failed_save()?;
         self.state.save_workspace(format, path)
     }
 
     pub fn checkpoint(&self, format: DurabilityFormat, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_no_failed_save()?;
         self.state.checkpoint_durable(format, path)
     }
 
@@ -120,6 +171,16 @@ impl Workspace {
     }
 
     fn persist_autocommit_ops(&mut self, ops: &[super::DurableOperation]) -> Result<()> {
+        let result = self.try_persist_autocommit_ops(ops);
+        if result.is_err()
+            && let Some(target) = &mut self.autocommit
+        {
+            target.save_failed = true;
+        }
+        result
+    }
+
+    fn try_persist_autocommit_ops(&mut self, ops: &[super::DurableOperation]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }

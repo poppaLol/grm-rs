@@ -332,10 +332,22 @@ fn optional_path_pair(
 #[derive(Debug)]
 pub enum WorkspaceServiceError {
     Runtime(grm_rs::GrmError),
-    WorkspaceAlreadyExists { workspace: WorkspaceRef },
-    UnknownWorkspaceHandle { handle: WorkspaceHandle },
-    UnknownSnapshotHandle { snapshot: SnapshotHandle },
+    WorkspaceAlreadyExists {
+        workspace: WorkspaceRef,
+    },
+    UnknownWorkspaceHandle {
+        handle: WorkspaceHandle,
+    },
+    UnknownSnapshotHandle {
+        snapshot: SnapshotHandle,
+    },
     UnsupportedWorkspaceOperation(&'static str),
+    /// Saving failed after the change was applied in memory. Whether it reached
+    /// disk is unknown until the workspace is reloaded.
+    WorkspaceSaveFailed(grm_rs::GrmError),
+    /// An earlier save failed and the workspace could not be reloaded yet. The
+    /// request was not applied.
+    WorkspaceReloadFailed(grm_rs::GrmError),
 }
 
 impl fmt::Display for WorkspaceServiceError {
@@ -358,6 +370,16 @@ impl fmt::Display for WorkspaceServiceError {
             Self::UnsupportedWorkspaceOperation(operation) => {
                 write!(f, "workspace operation is not supported: {operation}")
             }
+            // The underlying errors name server-local paths, so clients get only
+            // the outcome; the service logs the detail.
+            Self::WorkspaceSaveFailed(_) => f.write_str(
+                "the workspace could not be saved, so this change may or may not have been kept; \
+                 check whether it exists before retrying",
+            ),
+            Self::WorkspaceReloadFailed(_) => f.write_str(
+                "the workspace is unavailable: an earlier save failed and it could not be \
+                 reloaded from disk; this request was not applied and can be retried",
+            ),
         }
     }
 }
@@ -365,7 +387,9 @@ impl fmt::Display for WorkspaceServiceError {
 impl Error for WorkspaceServiceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Runtime(error) => Some(error),
+            Self::Runtime(error)
+            | Self::WorkspaceSaveFailed(error)
+            | Self::WorkspaceReloadFailed(error) => Some(error),
             Self::WorkspaceAlreadyExists { .. }
             | Self::UnknownWorkspaceHandle { .. }
             | Self::UnknownSnapshotHandle { .. }
@@ -1053,9 +1077,17 @@ impl InProcessWorkspaceService {
     ) -> WorkspaceServiceResult<WorkspaceRuntimeResponse> {
         let handle = request.handle;
         let workspace = self.workspace_mut(&handle)?;
-        let outcome = workspace
-            .execute_runtime(request.request.into_runtime_request()?)
-            .await?;
+        let runtime_request = request.request.into_runtime_request()?;
+        workspace
+            .recover_failed_save()
+            .map_err(WorkspaceServiceError::WorkspaceReloadFailed)?;
+        let outcome = match workspace.execute_runtime(runtime_request).await {
+            Ok(outcome) => outcome,
+            Err(error) if workspace.has_failed_save() => {
+                return Err(WorkspaceServiceError::WorkspaceSaveFailed(error));
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(WorkspaceRuntimeResponse {
             handle,
             response: outcome.response,
@@ -4137,7 +4169,18 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         let response = match service.execute_runtime(request).await {
             Ok(response) => response,
             Err(error) => {
-                audit_runtime_failure(self, &audit, SecurityAuditDurabilityOutcome::NotCommitted);
+                let durability = match &error {
+                    WorkspaceServiceError::WorkspaceSaveFailed(_) => {
+                        SecurityAuditDurabilityOutcome::Unknown
+                    }
+                    _ => SecurityAuditDurabilityOutcome::NotCommitted,
+                };
+                if let WorkspaceServiceError::WorkspaceSaveFailed(detail)
+                | WorkspaceServiceError::WorkspaceReloadFailed(detail) = &error
+                {
+                    eprintln!("workspace '{workspace}': {detail}");
+                }
+                audit_runtime_failure(self, &audit, durability);
                 return Err(workspace_status(error));
             }
         };
@@ -5186,6 +5229,8 @@ fn workspace_status(error: WorkspaceServiceError) -> Status {
         WorkspaceServiceError::UnsupportedWorkspaceOperation(_) => {
             Status::unimplemented(error.to_string())
         }
+        WorkspaceServiceError::WorkspaceSaveFailed(_) => Status::internal(error.to_string()),
+        WorkspaceServiceError::WorkspaceReloadFailed(_) => Status::unavailable(error.to_string()),
         WorkspaceServiceError::Runtime(error) => proto_status(error),
     }
 }

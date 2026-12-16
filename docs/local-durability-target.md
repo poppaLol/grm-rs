@@ -81,6 +81,16 @@ syncs each appended record. On recovery, a final log record without a newline is
 treated as a possible torn write and ignored, while earlier complete records
 remain replay input. A malformed complete log record aborts load.
 
+If a save fails, for example because the disk is full, the request returns an
+error (`INTERNAL` over gRPC) and its change may or may not be on disk. The
+in-memory state may then hold a change that was never saved, so the next request
+from any connection first reloads the workspace from its checkpoint and append
+log and writes a fresh checkpoint. While that reload fails, every request on the
+workspace, reads included, is refused (`UNAVAILABLE` over gRPC) and can be
+retried. Existing handles keep working once the reload succeeds. This covers
+runtime workspaces and the gRPC service; the interactive CLI session and MCP
+local mode use their own autocommit path and do not reload after a failed save.
+
 The current implementation uses a single in-process mutex around the local gRPC
 workspace service. That serializes requests inside one service process, but it
 is not a cross-process lock, lease, transaction manager, or distributed
