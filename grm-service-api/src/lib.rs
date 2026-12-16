@@ -567,6 +567,7 @@ impl GrpcWorkspaceClient {
                 request: Some(proto::RuntimeRequest {
                     request: Some(request),
                 }),
+                idempotency_key: String::new(),
             })
             .await
             .map(|response| response.into_inner())
@@ -865,6 +866,8 @@ pub struct WorkspaceOpenResponse {
 pub struct WorkspaceRuntimeRequest {
     pub handle: WorkspaceHandle,
     pub request: ServiceRequest,
+    /// See `WorkspaceRuntimeRequest.idempotency_key` in the service contract.
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -872,6 +875,21 @@ pub struct WorkspaceRuntimeResponse {
     pub handle: WorkspaceHandle,
     pub response: grm_rs::RuntimeResponse,
     pub durable_operations: Vec<grm_rs::DurableOperation>,
+    /// The original response to an earlier request with the same idempotency key.
+    /// This request wrote nothing.
+    pub replayed: bool,
+}
+
+/// Keyed writes remembered per loaded workspace.
+const MAX_KEYED_WRITES: usize = 128;
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+/// A saved write that can be answered again without being applied again.
+struct KeyedWrite {
+    key: String,
+    request: ServiceRequest,
+    response: grm_rs::RuntimeResponse,
+    durable_operations: Vec<grm_rs::DurableOperation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -922,6 +940,8 @@ pub struct InProcessWorkspaceService {
     workspace_handles: BTreeMap<String, String>,
     live_workspace_paths: BTreeMap<PathBuf, String>,
     workspace_refs: BTreeMap<String, Option<WorkspaceRef>>,
+    // Keyed by workspace, not handle: a resent request can arrive on a new handle.
+    keyed_writes: BTreeMap<String, VecDeque<KeyedWrite>>,
     local_snapshots: BTreeMap<String, LocalWorkspaceSnapshot>,
     local_workspace_root: Option<PathBuf>,
 }
@@ -1077,7 +1097,19 @@ impl InProcessWorkspaceService {
     ) -> WorkspaceServiceResult<WorkspaceRuntimeResponse> {
         let handle = request.handle;
         let log_name = self.workspace_log_name(&handle);
+        let workspace_id = self.workspace_handles.get(&handle.id).cloned();
         let workspace = self.workspace_mut(&handle)?;
+        let keyed_request = match request.idempotency_key {
+            Some(key) if key.len() > MAX_IDEMPOTENCY_KEY_BYTES => {
+                return Err(WorkspaceServiceError::Runtime(
+                    grm_rs::GrmError::Constraint(format!(
+                        "idempotency key must be at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+                    )),
+                ));
+            }
+            Some(key) => Some((key, request.request.clone())),
+            None => None,
+        };
         let runtime_request = request.request.into_runtime_request()?;
         if workspace
             .recover_failed_save()
@@ -1085,6 +1117,29 @@ impl InProcessWorkspaceService {
         {
             eprintln!("workspace '{log_name}': reloaded from disk after a failed save");
         }
+        if let Some((key, request)) = &keyed_request
+            && let Some(earlier) = workspace_id
+                .as_ref()
+                .and_then(|id| self.keyed_writes.get(id))
+                .and_then(|writes| writes.iter().find(|write| &write.key == key))
+        {
+            if &earlier.request != request {
+                return Err(WorkspaceServiceError::Runtime(
+                    grm_rs::GrmError::Constraint(
+                        "idempotency key was already used for a different request; \
+                         use a new key for each intended write"
+                            .into(),
+                    ),
+                ));
+            }
+            return Ok(WorkspaceRuntimeResponse {
+                handle,
+                response: earlier.response.clone(),
+                durable_operations: earlier.durable_operations.clone(),
+                replayed: true,
+            });
+        }
+        let workspace = self.workspace_mut(&handle)?;
         let outcome = match workspace.execute_runtime(runtime_request).await {
             Ok(outcome) => outcome,
             Err(error) if workspace.has_failed_save() => {
@@ -1100,10 +1155,27 @@ impl InProcessWorkspaceService {
                  write; changes are saved in the append log: {error}"
             );
         }
+        // Only saved writes are remembered, so a request that failed can be sent
+        // again with the same key.
+        if let (Some((key, request)), Some(id)) = (keyed_request, workspace_id)
+            && !outcome.durable_ops.is_empty()
+        {
+            let writes = self.keyed_writes.entry(id).or_default();
+            if writes.len() == MAX_KEYED_WRITES {
+                writes.pop_front();
+            }
+            writes.push_back(KeyedWrite {
+                key,
+                request,
+                response: outcome.response.clone(),
+                durable_operations: outcome.durable_ops.clone(),
+            });
+        }
         Ok(WorkspaceRuntimeResponse {
             handle,
             response: outcome.response,
             durable_operations: outcome.durable_ops,
+            replayed: false,
         })
     }
 
@@ -1124,6 +1196,7 @@ impl InProcessWorkspaceService {
             .any(|id| id == &workspace_id)
         {
             self.workspaces.remove(&workspace_id);
+            self.keyed_writes.remove(&workspace_id);
             self.live_workspace_paths
                 .retain(|_, id| id != &workspace_id);
         }
@@ -4196,8 +4269,15 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
                 return Err(workspace_status(error));
             }
         };
-        let summary = WorkspaceOperationSummary::from_response(&response.response);
-        let durability = if response.durable_operations.is_empty() {
+        let outcome = if response.replayed {
+            format!(
+                "workspace_operation replayed workspace={workspace}: \
+                 idempotency key already used, nothing written"
+            )
+        } else {
+            WorkspaceOperationSummary::from_response(&response.response).render(&workspace)
+        };
+        let durability = if response.durable_operations.is_empty() || response.replayed {
             SecurityAuditDurabilityOutcome::NotApplicable
         } else {
             SecurityAuditDurabilityOutcome::Committed
@@ -4206,7 +4286,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         let response = response.try_into().map_err(proto_status)?;
         audit_runtime_success(self, &audit);
         audit_durability(self, &audit, durability);
-        println!("{}", summary.render(&workspace));
+        println!("{outcome}");
         audit_delivery_handoff(self, &audit);
         Ok(Response::new(response))
     }
@@ -5315,6 +5395,7 @@ impl TryFrom<proto::WorkspaceRuntimeRequest> for WorkspaceRuntimeRequest {
                 .request
                 .ok_or_else(|| missing_proto_field("WorkspaceRuntimeRequest.request"))?
                 .try_into()?,
+            idempotency_key: Some(request.idempotency_key).filter(|key| !key.is_empty()),
         })
     }
 }
@@ -5328,6 +5409,7 @@ impl TryFrom<WorkspaceRuntimeResponse> for proto::WorkspaceRuntimeResponse {
         Ok(Self {
             handle: Some(response.handle.into()),
             response: Some(runtime_response),
+            replayed: response.replayed,
             durable_operations: response
                 .durable_operations
                 .into_iter()

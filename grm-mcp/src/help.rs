@@ -13,6 +13,7 @@ Recommended agent workflow:
 8. Prefer grm_node_find for structured traversal-capable node.find requests; use grm_query for exact CLI parity when supported by the active backend.
 9. After any tool error you cannot immediately fix, call grm_tool_help for that tool.
 10. Verify writes with grm://graph/summary, grm://graph/export, or grm_export when supported by the active backend.
+11. A request can be delivered more than once, for example after a dropped connection, and the response may describe only one of the copies. In gRPC mode, set a new unique idempotency_key on each batch that creates nodes or edges, so a repeat writes nothing. Without a key, look up each created node by an identifying field such as name or title and expect exactly one match. If there are two, report it and ask before deleting anything.
 
 Neo4j mode note:
 - Runtime schema metadata is session-local. Neo4j graph data may already exist even when grm_schema_list is empty.
@@ -300,7 +301,8 @@ pub fn tool_help(name: &str) -> Option<Value> {
             "before_calling": [
                 "Use this for more than 3 creates or updates.",
                 "Use grm_batch_destructive only when the intended batch includes node_delete or edge_delete.",
-                "Use operation objects, not CLI strings or JSON-encoded strings."
+                "Use operation objects, not CLI strings or JSON-encoded strings.",
+                "In gRPC mode, set a new unique idempotency_key when the batch creates nodes or edges."
             ],
             "supported_ops": [
                 "schema_define_node",
@@ -311,6 +313,8 @@ pub fn tool_help(name: &str) -> Option<Value> {
                 "edge_update"
             ],
             "common_errors": [
+                recovery("idempotency key was already used for a different request", "Use a new key for each intended batch; keep the key only when resending the same batch."),
+                recovery("idempotency_key is only supported in gRPC mode", "Omit idempotency_key and check created nodes by an identifying field."),
                 recovery("rejects allow_deletes=true", "Use grm_batch_destructive for delete-bearing batches, or omit allow_deletes for ordinary create/update batches."),
                 recovery("rejects node_delete", "Use grm_batch_destructive with allow_deletes=true when the delete is intentional."),
                 recovery("rejects edge_delete", "Use grm_batch_destructive with allow_deletes=true when the delete is intentional."),

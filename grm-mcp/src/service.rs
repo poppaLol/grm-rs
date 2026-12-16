@@ -342,11 +342,19 @@ impl ServiceMcpBackend {
         .await
     }
 
-    pub(crate) async fn batch(&self, params: SessionBatchParams) -> GrmResult<Value> {
-        self.execute_value(proto::runtime_request::Request::ApplyBatch(proto_batch(
-            params,
-        )?))
-        .await
+    pub(crate) async fn batch(
+        &self,
+        params: SessionBatchParams,
+        idempotency_key: Option<String>,
+    ) -> GrmResult<Value> {
+        let request = proto::runtime_request::Request::ApplyBatch(proto_batch(params)?);
+        let response = self.execute_keyed(request, idempotency_key).await?;
+        let replayed = response.replayed;
+        let mut value = workspace_response_value(response)?;
+        if replayed {
+            value["replayed"] = json!(true);
+        }
+        Ok(value)
     }
 
     pub(crate) async fn explain_node_find_terms(
@@ -440,19 +448,20 @@ impl ServiceMcpBackend {
     }
 
     async fn execute_value(&self, request: proto::runtime_request::Request) -> GrmResult<Value> {
-        let response = self.execute(request).await?;
-        let runtime = response
-            .response
-            .and_then(|response| response.response)
-            .ok_or_else(|| {
-                GrmError::Backend("gRPC service returned empty runtime response".into())
-            })?;
-        runtime_response_value(runtime)
+        workspace_response_value(self.execute(request).await?)
     }
 
     async fn execute(
         &self,
         request: proto::runtime_request::Request,
+    ) -> GrmResult<proto::WorkspaceRuntimeResponse> {
+        self.execute_keyed(request, None).await
+    }
+
+    async fn execute_keyed(
+        &self,
+        request: proto::runtime_request::Request,
+        idempotency_key: Option<String>,
     ) -> GrmResult<proto::WorkspaceRuntimeResponse> {
         let mut connection = self.connection.lock().await;
         let mut message = proto::WorkspaceRuntimeRequest {
@@ -460,6 +469,7 @@ impl ServiceMcpBackend {
             request: Some(proto::RuntimeRequest {
                 request: Some(request),
             }),
+            idempotency_key: idempotency_key.unwrap_or_default(),
         };
         let mut result = connection.client.execute_workspace(message.clone()).await;
         // An unknown handle is rejected before runtime dispatch, so even a write
@@ -485,6 +495,14 @@ impl ServiceMcpBackend {
             .map_err(service_status_error)
             .map(|response| response.into_inner())
     }
+}
+
+fn workspace_response_value(response: proto::WorkspaceRuntimeResponse) -> GrmResult<Value> {
+    let runtime = response
+        .response
+        .and_then(|response| response.response)
+        .ok_or_else(|| GrmError::Backend("gRPC service returned empty runtime response".into()))?;
+    runtime_response_value(runtime)
 }
 
 enum WorkspaceConnectError {

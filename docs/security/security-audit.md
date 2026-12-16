@@ -143,7 +143,8 @@ path succeeded or failed.
 
 Durability outcome is narrower:
 
-- read-only and in-memory lifecycle operations use `NotApplicable`;
+- read-only and in-memory lifecycle operations use `NotApplicable`, as does a
+  resent write answered from its idempotency key, because it writes nothing;
 - local-autocommit workspace create can report `Committed`;
 - failed runtime paths report `NotCommitted` when no durable mutation was
   established; and

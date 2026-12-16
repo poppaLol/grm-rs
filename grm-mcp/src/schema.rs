@@ -286,8 +286,12 @@ pub enum BatchResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BatchParams(pub grm_rs::SessionBatchParams);
+pub struct BatchParams {
+    #[serde(flatten)]
+    pub batch: grm_rs::SessionBatchParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
 
 impl JsonSchema for BatchParams {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -313,6 +317,12 @@ impl JsonSchema for BatchParams {
                     "enum": ["summary", "detailed"],
                     "default": "summary",
                     "description": "Use detailed to include created, updated, or deleted ids in the response."
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "gRPC mode only. A new unique value for each intended batch, such as a UUID; recommended when the batch creates nodes or edges. If the same batch is sent again with the same key, the original result is returned with replayed=true and nothing is written again. Omit it in other modes, which reject it."
                 },
                 "ops": {
                     "type": "array",

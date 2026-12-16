@@ -1798,6 +1798,134 @@ async fn failed_checkpoint_keeps_workspace_available_and_reports_saved_writes_as
 }
 
 #[tokio::test]
+async fn resent_keyed_write_returns_the_original_response_without_writing_again() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("shared.json.log");
+    let audit = BoundedSecurityAuditSink::default_local();
+    let (mut client, shutdown, server) = start_local_service(
+        root.path(),
+        secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(Arc::new(audit.clone())),
+    )
+    .await;
+    let workspace = proto::WorkspaceRef {
+        id: "shared".into(),
+    };
+    let open = proto::WorkspaceOpenRequest {
+        workspace: Some(workspace.clone()),
+        snapshot: None,
+        format: proto::DurabilityFormat::Json as i32,
+    };
+    let first = client
+        .create_workspace(proto::WorkspaceCreateRequest {
+            mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+            workspace: Some(workspace),
+            format: proto::DurabilityFormat::Json as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .handle
+        .unwrap();
+    let second = opened_handle(&mut client, &open).await;
+    let keyed = |handle: &proto::WorkspaceHandle, request, key: &str| {
+        let mut request = workspace_request(handle, request).into_inner();
+        request.idempotency_key = key.into();
+        request
+    };
+
+    // A failed save is not remembered, so the same key works once saving does.
+    let define = proto::runtime_request::Request::DefineNode(user_model());
+    std::fs::create_dir(&log).unwrap();
+    let failed = client
+        .execute_workspace(keyed(&first, define.clone(), "define"))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code(), Code::Internal);
+    std::fs::remove_dir(&log).unwrap();
+    let defined = client
+        .execute_workspace(keyed(&first, define, "define"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!defined.replayed);
+
+    let batch = |name: &str| {
+        proto::runtime_request::Request::ApplyBatch(proto::BatchRequest {
+            atomic: true,
+            allow_deletes: false,
+            response_mode: proto::BatchResponseMode::Detailed as i32,
+            ops: vec![proto::BatchOperation {
+                op: Some(proto::batch_operation::Op::SchemaDefineNode(
+                    proto::DefineNodeRequest {
+                        name: name.into(),
+                        ..post_model()
+                    },
+                )),
+            }],
+        })
+    };
+    let create = || proto::runtime_request::Request::CreateNode(user_create("Alice"));
+    for (key, request) in [("create", create()), ("batch", batch("Post"))] {
+        // The copies overlap and arrive on different handles.
+        let mut other = client.clone();
+        let (a, b) = tokio::join!(
+            client.execute_workspace(keyed(&first, request.clone(), key)),
+            other.execute_workspace(keyed(&second, request.clone(), key)),
+        );
+        let (a, b) = (a.unwrap().into_inner(), b.unwrap().into_inner());
+        assert_ne!(a.replayed, b.replayed, "exactly one copy should write");
+        assert_eq!(a.response, b.response);
+        let outcomes: Vec<_> = audit
+            .retained_events()
+            .iter()
+            .filter(|event| event.stage == SecurityAuditStage::Durability)
+            .map(|event| event.durability_outcome)
+            .collect();
+        let [.., x, y] = outcomes.as_slice() else {
+            panic!("expected two durability events");
+        };
+        assert!(
+            [*x, *y].contains(&SecurityAuditDurabilityOutcome::Committed)
+                && [*x, *y].contains(&SecurityAuditDurabilityOutcome::NotApplicable),
+            "a replay must not be audited as another commit: {outcomes:?}"
+        );
+    }
+    let counts = summary(&mut client, &first).await.unwrap();
+    assert_eq!((counts.node_count, counts.node_model_count), (1, 2));
+
+    let reused = client
+        .execute_workspace(keyed(
+            &first,
+            proto::runtime_request::Request::CreateNode(user_create("Bob")),
+            "create",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reused.code(), Code::InvalidArgument);
+    assert!(reused.message().contains("different request"), "{reused}");
+    let oversized = client
+        .execute_workspace(keyed(&first, create(), &"k".repeat(129)))
+        .await
+        .unwrap_err();
+    assert_eq!(oversized.code(), Code::InvalidArgument);
+    assert_eq!(summary(&mut client, &first).await.unwrap(), counts);
+
+    // A new key, or none, is a new write.
+    for key in ["create-again", "", ""] {
+        let written = client
+            .execute_workspace(keyed(&first, create(), key))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!written.replayed);
+    }
+    let after = summary(&mut client, &first).await.unwrap();
+    assert_eq!(after.node_count, 4);
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn secured_large_batch_audits_distinct_permissions_and_preserves_denials() {
     for deny_edges in [false, true] {
         let audit_root = tempfile::tempdir().unwrap();
@@ -2707,6 +2835,7 @@ async fn security_audit_records_denied_unauthenticated_policy_error_and_malforme
         .execute_workspace(proto::WorkspaceRuntimeRequest {
             handle: None,
             request: None,
+            idempotency_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -3568,6 +3697,7 @@ fn workspace_request(
         request: Some(proto::RuntimeRequest {
             request: Some(request),
         }),
+        idempotency_key: String::new(),
     })
 }
 

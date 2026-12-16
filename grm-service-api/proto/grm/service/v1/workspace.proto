@@ -48,12 +48,21 @@ message WorkspaceOpenResponse {
 message WorkspaceRuntimeRequest {
   WorkspaceHandle handle = 1;
   RuntimeRequest request = 2;
+  // Optional client-chosen key, unique per intended write. If a write with this
+  // key was already saved in the workspace, its original response is returned and
+  // nothing is written. Reusing a key for a different request is an error. Keys
+  // are remembered in memory, for recent writes only, while the workspace is
+  // loaded. Empty means no key.
+  string idempotency_key = 3;
 }
 
 message WorkspaceRuntimeResponse {
   WorkspaceHandle handle = 1;
   RuntimeResponse response = 2;
   repeated DurableOperation durable_operations = 3;
+  // True when this is the original response to an earlier request with the same
+  // idempotency_key, and this request wrote nothing.
+  bool replayed = 4;
 }
 
 message WorkspaceCloseRequest {
