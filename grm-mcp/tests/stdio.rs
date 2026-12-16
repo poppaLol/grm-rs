@@ -2048,6 +2048,106 @@ async fn autocommit_single_operation_tools_append_wal_records() {
 }
 
 #[tokio::test]
+async fn failed_autocommit_save_is_dropped_and_file_reopens() {
+    for flag in ["--autocommit-json", "--autocommit-bin"] {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("session");
+        let log = temp.path().join("session.log");
+        let kept = temp.path().join("kept");
+        let path_arg = path.to_string_lossy().into_owned();
+        let create = |name: &str| json!({ "model": "User", "props": { "name": name } });
+        let writer = client(&[flag, &path_arg]).await;
+        call(
+            &writer,
+            "grm_schema_define_node",
+            json!({
+                "name": "User",
+                "id_field": "userId",
+                "fields": [{ "name": "name", "type": "string", "required": true }]
+            }),
+        )
+        .await;
+        call(&writer, "grm_node_create", create("Alice")).await;
+
+        // A directory where the append log belongs makes the save fail.
+        std::fs::rename(&log, &kept).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let error = call_error(&writer, "grm_node_create", create("Ghost")).await;
+        assert!(error.contains("autocommit failed"), "{error}");
+
+        // Every way of reading is refused, not served from memory, until the saved
+        // state can be reloaded.
+        let find = json!({ "model": "User" });
+        let query = json!({ "command": "node.find User" });
+        for (tool, args) in [
+            ("grm_node_find", find.clone()),
+            ("grm_schema_list", json!({})),
+            ("grm_query", query.clone()),
+            ("grm_explain", query.clone()),
+            ("grm_profile", query),
+            ("grm_export", json!({})),
+            ("grm_batch_write", json!({ "ops": [] })),
+        ] {
+            let error = call_error(&writer, tool, args).await;
+            assert!(error.contains("could not be reloaded"), "{tool}: {error}");
+        }
+
+        // A full disk also leaves part of the failed record behind.
+        std::fs::remove_dir(&log).unwrap();
+        let mut saved = std::fs::read(&kept).unwrap();
+        saved.extend_from_slice(br#"{"UpsertNode":"#);
+        std::fs::write(&log, saved).unwrap();
+        call(&writer, "grm_node_create", create("Bob")).await;
+        let names = |found: Value| -> Vec<String> {
+            found["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|node| node["props"]["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let found = call(&writer, "grm_node_find", find.clone()).await;
+        assert_eq!(names(found), ["Alice", "Bob"]);
+        writer.cancel().await.unwrap();
+
+        let reopened = client(&[flag, &path_arg]).await;
+        let found = call(&reopened, "grm_node_find", find).await;
+        assert_eq!(names(found), ["Alice", "Bob"]);
+        reopened.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn autocommit_continues_after_a_write_was_interrupted_by_a_crash() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("session.json");
+    let log = temp.path().join("session.json.log");
+    let path_arg = path.to_string_lossy().into_owned();
+    let define = |name: &str| json!({ "name": name, "id_field": "recordId", "fields": [] });
+
+    let writer = client(&["--autocommit-json", &path_arg]).await;
+    call(&writer, "grm_schema_define_node", define("Before")).await;
+    writer.cancel().await.unwrap();
+    let mut interrupted = std::fs::read(&log).unwrap();
+    interrupted.extend_from_slice(br#"{"RegisterNodeModel":"#);
+    std::fs::write(&log, interrupted).unwrap();
+
+    let restarted = client(&["--autocommit-json", &path_arg]).await;
+    call(&restarted, "grm_schema_define_node", define("After")).await;
+    restarted.cancel().await.unwrap();
+
+    let reopened = client(&["--autocommit-json", &path_arg]).await;
+    let schema = call(&reopened, "grm_schema_list", json!({}))
+        .await
+        .to_string();
+    assert!(
+        schema.contains("Before") && schema.contains("After"),
+        "{schema}"
+    );
+    reopened.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn help_tools_teach_recovery_workflow() {
     let client = client(&[]).await;
 

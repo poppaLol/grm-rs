@@ -1,3 +1,4 @@
+mod autocommit;
 mod batch;
 mod catalog;
 mod durability;
@@ -9,6 +10,7 @@ mod session;
 mod value;
 mod workspace;
 
+pub use autocommit::Autocommit;
 pub use batch::{
     SessionBatchDefineEdgeParams, SessionBatchDefineNodeParams, SessionBatchEdgeCreateParams,
     SessionBatchEdgeDeleteParams, SessionBatchEdgeUpdateParams, SessionBatchEndpoint,

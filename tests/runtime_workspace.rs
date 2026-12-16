@@ -359,7 +359,7 @@ async fn workspace_discards_unsaved_change_after_failed_autocommit_append() {
         // A directory where the append log belongs makes the save fail.
         fs::create_dir(log_path(&path)).unwrap();
         let err = try_create_user(&mut workspace, "Ghost").await.unwrap_err();
-        assert!(err.contains("workspace autocommit failed"), "{err}");
+        assert!(err.contains("autocommit failed"), "{err}");
         assert!(workspace.has_failed_save());
 
         // Nothing may use or persist the unsaved change while it cannot be reloaded.

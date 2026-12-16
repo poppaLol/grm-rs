@@ -43,7 +43,9 @@ between client configurations.
 
 The server owns one in-memory `SessionState` per process.
 `--autocommit-json` persists successful mutations through the shared
-append-log/checkpoint path. `--export-json` keeps a readable
+append-log/checkpoint path. If a save fails, the tool call returns an error and
+its change is dropped; the next call reloads the last saved state first.
+`--export-json` keeps a readable
 `grm.interchange` graph file updated after successful mutations.
 
 ## Use The gRPC Workspace Backend

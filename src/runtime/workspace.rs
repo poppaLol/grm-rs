@@ -1,25 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::{GrmError, Result};
+use crate::Result;
 
-use super::{DurabilityFormat, RuntimeDispatchOutcome, RuntimeRequest, SessionState, durability};
-
-const AUTOCOMMIT_CHECKPOINT_INTERVAL: usize = 8;
-
-#[derive(Debug, Clone)]
-struct WorkspaceAutocommitTarget {
-    format: DurabilityFormat,
-    path: PathBuf,
-    pending_entries: usize,
-    /// Length of the append log up to its last saved record.
-    log_len: u64,
-    /// Set when an append fails. The in-memory state then holds a change that was
-    /// not saved, so it must be reloaded before it is used again.
-    save_failed: bool,
-    /// Why the last checkpoint failed, until one succeeds. Nothing is lost while
-    /// this is set: every change since the last checkpoint is in the append log.
-    checkpoint_error: Option<String>,
-}
+use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
+use super::{DurabilityFormat, RuntimeDispatchOutcome, RuntimeRequest, SessionState};
 
 /// Runtime-level graph workspace.
 ///
@@ -27,7 +11,7 @@ struct WorkspaceAutocommitTarget {
 /// carried together through the current session snapshot mechanics.
 pub struct Workspace {
     state: SessionState,
-    autocommit: Option<WorkspaceAutocommitTarget>,
+    autocommit: Option<Autocommit>,
 }
 
 impl Default for Workspace {
@@ -75,24 +59,22 @@ impl Workspace {
         path: impl AsRef<Path>,
     ) -> Result<()> {
         self.ensure_no_failed_save()?;
-        let path = path.as_ref().to_path_buf();
-        self.state.checkpoint_durable(format, &path)?;
-        self.autocommit = Some(WorkspaceAutocommitTarget {
-            format,
-            path,
-            pending_entries: 0,
-            log_len: 0,
-            save_failed: false,
-            checkpoint_error: None,
-        });
+        self.autocommit = Some(
+            Autocommit::create(&self.state, format, path)?
+                .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+        );
         Ok(())
     }
 
     pub fn open_autocommit(format: DurabilityFormat, path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let mut workspace = Self::open(format, path)?;
-        workspace.enable_autocommit(format, path)?;
-        Ok(workspace)
+        let mut state = SessionState::new();
+        let mut autocommit = Autocommit::resume(&mut state, format, path)?
+            .with_checkpoint_interval(CHECKPOINT_INTERVAL);
+        autocommit.checkpoint(&state)?;
+        Ok(Self {
+            state,
+            autocommit: Some(autocommit),
+        })
     }
 
     /// Execute a structured runtime request through the workspace.
@@ -116,7 +98,9 @@ impl Workspace {
     ) -> Result<RuntimeDispatchOutcome> {
         self.recover_failed_save()?;
         let outcome = self.state.execute_runtime(request).await?;
-        self.persist_autocommit_ops(&outcome.durable_ops)?;
+        if let Some(autocommit) = &mut self.autocommit {
+            autocommit.append(&self.state, &outcome.durable_ops)?;
+        }
         Ok(outcome)
     }
 
@@ -125,7 +109,7 @@ impl Workspace {
     pub fn has_failed_save(&self) -> bool {
         self.autocommit
             .as_ref()
-            .is_some_and(|target| target.save_failed)
+            .is_some_and(Autocommit::has_failed_save)
     }
 
     /// Why the last autocommit checkpoint failed, if none has succeeded since.
@@ -134,43 +118,26 @@ impl Workspace {
     pub fn checkpoint_error(&self) -> Option<&str> {
         self.autocommit
             .as_ref()
-            .and_then(|target| target.checkpoint_error.as_deref())
+            .and_then(Autocommit::checkpoint_error)
     }
 
     /// Reload the workspace from its durable files if the last save failed, and
     /// return whether it did.
     ///
-    /// The failed record is first cut off the append log. No checkpoint is written,
+    /// The failed request is first cut off the append log. No checkpoint is written,
     /// so this works on a full disk. On error the workspace stays in the failed
     /// state and the call can be repeated.
     pub fn recover_failed_save(&mut self) -> Result<bool> {
-        let Some(target) = self.autocommit.as_mut().filter(|target| target.save_failed) else {
-            return Ok(false);
-        };
-        let reload_error = |path: &Path, err: &dyn std::fmt::Display| {
-            GrmError::Backend(format!(
-                "workspace '{}' could not be reloaded after a failed save: {}",
-                path.display(),
-                err
-            ))
-        };
-        durability::truncate_log(&target.path, target.log_len)
-            .map_err(|err| reload_error(&target.path, &err))?;
-        self.state = Self::open(target.format, &target.path)
-            .map_err(|err| reload_error(&target.path, &err))?
-            .state;
-        target.save_failed = false;
-        Ok(true)
+        match &mut self.autocommit {
+            Some(autocommit) => autocommit.recover(&mut self.state),
+            None => Ok(false),
+        }
     }
 
     fn ensure_no_failed_save(&self) -> Result<()> {
-        if self.has_failed_save() {
-            return Err(GrmError::Backend(
-                "workspace must be reloaded after a failed save before it can be saved again"
-                    .into(),
-            ));
-        }
-        Ok(())
+        self.autocommit
+            .as_ref()
+            .map_or(Ok(()), Autocommit::ensure_no_failed_save)
     }
 
     pub fn save(&self, format: DurabilityFormat, path: impl AsRef<Path>) -> Result<()> {
@@ -194,67 +161,5 @@ impl Workspace {
 
     pub fn open(format: DurabilityFormat, path: impl AsRef<Path>) -> Result<Self> {
         Self::load(format, path)
-    }
-
-    fn persist_autocommit_ops(&mut self, ops: &[super::DurableOperation]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-
-        let Some(target) = &mut self.autocommit else {
-            return Ok(());
-        };
-
-        for op in ops {
-            let appended = self
-                .state
-                .append_durable_operation(&target.path, op)
-                .and_then(|()| {
-                    durability::log_len(&target.path).map_err(|err| {
-                        GrmError::Backend(format!("failed to inspect append log: {err}"))
-                    })
-                });
-            match appended {
-                Ok(log_len) => target.log_len = log_len,
-                Err(err) => {
-                    target.save_failed = true;
-                    return Err(GrmError::Backend(format!(
-                        "workspace autocommit failed for '{}': {}",
-                        target.path.display(),
-                        err
-                    )));
-                }
-            }
-            target.pending_entries += 1;
-        }
-
-        if target.pending_entries >= AUTOCOMMIT_CHECKPOINT_INTERVAL {
-            self.checkpoint_autocommit();
-        }
-
-        Ok(())
-    }
-
-    /// Replace the append log with a fresh checkpoint. On failure the log is kept
-    /// and `pending_entries` stays due, so the next mutation tries again.
-    fn checkpoint_autocommit(&mut self) {
-        let Some(target) = &mut self.autocommit else {
-            return;
-        };
-
-        match self.state.checkpoint_durable(target.format, &target.path) {
-            Ok(()) => {
-                target.pending_entries = 0;
-                target.log_len = 0;
-                target.checkpoint_error = None;
-            }
-            Err(err) => {
-                target.checkpoint_error = Some(err.to_string());
-                // The checkpoint may have removed the log before it failed.
-                if let Ok(log_len) = durability::log_len(&target.path) {
-                    target.log_len = log_len;
-                }
-            }
-        }
     }
 }

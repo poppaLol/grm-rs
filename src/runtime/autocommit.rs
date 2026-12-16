@@ -1,0 +1,219 @@
+use std::path::{Path, PathBuf};
+
+use crate::{GrmError, Result};
+
+use super::{DurabilityFormat, DurableOperation, SessionState, durability};
+
+/// Number of appended records after which the interactive session and
+/// `Workspace` replace the append log with a checkpoint.
+pub(crate) const CHECKPOINT_INTERVAL: usize = 8;
+
+/// Keeps one session saved to a local file: a checkpoint plus an append log.
+///
+/// Every surface that autocommits shares this type, so they all treat a failed
+/// save the same way. The owner applies a change to its `SessionState`, passes the
+/// resulting operations to `append`, and calls `recover` before it next uses the
+/// state. That keeps a change that was not saved from being read or built on.
+#[derive(Debug, Clone)]
+pub struct Autocommit {
+    format: DurabilityFormat,
+    path: PathBuf,
+    /// Checkpoint after this many appended records, or only on request.
+    checkpoint_interval: Option<usize>,
+    pending_entries: usize,
+    /// Length of the append log up to the last request that was saved in full.
+    log_len: u64,
+    /// Set when a save fails. The session then holds a change that was not saved,
+    /// so it must be reloaded before it is used again.
+    save_failed: bool,
+    /// Why the last checkpoint failed, until one succeeds. Nothing is lost while
+    /// this is set: every change since the last checkpoint is in the append log.
+    checkpoint_error: Option<String>,
+}
+
+impl Autocommit {
+    /// Start autocommit by writing `state` to `path`, replacing what is there.
+    pub fn create(
+        state: &SessionState,
+        format: DurabilityFormat,
+        path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let autocommit = Self::new(format, path.as_ref());
+        state.replace_workspace(format, &autocommit.path)?;
+        Ok(autocommit)
+    }
+
+    /// Load `state` from `path` and continue autocommit there. Writes nothing.
+    pub fn resume(
+        state: &mut SessionState,
+        format: DurabilityFormat,
+        path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let mut autocommit = Self::new(format, path.as_ref());
+        state.recover_durable(format, &autocommit.path)?;
+        autocommit.log_len = autocommit.complete_log_len()?;
+        Ok(autocommit)
+    }
+
+    fn new(format: DurabilityFormat, path: &Path) -> Self {
+        Self {
+            format,
+            path: path.to_path_buf(),
+            checkpoint_interval: None,
+            pending_entries: 0,
+            log_len: 0,
+            save_failed: false,
+            checkpoint_error: None,
+        }
+    }
+
+    /// Checkpoint after every `records` appended records. Without this, the append
+    /// log grows until `checkpoint` or `save_all` is called.
+    pub fn with_checkpoint_interval(mut self, records: usize) -> Self {
+        self.checkpoint_interval = Some(records);
+        self
+    }
+
+    pub fn format(&self) -> DurabilityFormat {
+        self.format
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the last save failed and the session has not been reloaded since.
+    pub fn has_failed_save(&self) -> bool {
+        self.save_failed
+    }
+
+    /// Why the last checkpoint failed, if none has succeeded since. Every change is
+    /// still saved in the append log.
+    pub fn checkpoint_error(&self) -> Option<&str> {
+        self.checkpoint_error.as_deref()
+    }
+
+    /// Save the operations of one request that has been applied to `state`.
+    ///
+    /// On error `state` must be passed to `recover` before it is used again, which
+    /// drops all of them, including any already written. A checkpoint that fails afterwards is not an error,
+    /// because the operations are already saved; see `checkpoint_error`.
+    pub fn append(&mut self, state: &SessionState, ops: &[DurableOperation]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.ensure_no_failed_save()?;
+
+        match self.append_to_log(state, ops) {
+            Ok(log_len) => self.log_len = log_len,
+            Err(err) => return Err(self.save_failure(err)),
+        }
+        self.pending_entries += ops.len();
+
+        if self
+            .checkpoint_interval
+            .is_some_and(|interval| self.pending_entries >= interval)
+        {
+            self.checkpoint_error = self.write_checkpoint(state).err().map(|e| e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Save all of `state`, for a change that has no durable operations, such as
+    /// loading another file. On error, `state` must be passed to `recover` before it
+    /// is used again.
+    pub fn save_all(&mut self, state: &SessionState) -> Result<()> {
+        let written = state.replace_workspace(self.format, &self.path);
+        self.checkpoint_written(&written);
+        written.map_err(|err| self.save_failure(err))?;
+        self.save_failed = false;
+        Ok(())
+    }
+
+    /// Replace the append log with a checkpoint of `state`, whose changes are all
+    /// saved already. On error they still are, and the append log is kept.
+    pub fn checkpoint(&mut self, state: &SessionState) -> Result<()> {
+        self.ensure_no_failed_save()?;
+        self.write_checkpoint(state).map_err(|err| {
+            GrmError::Backend(format!(
+                "checkpoint failed for '{}': {err}. Saved changes are still in the append log.",
+                self.path.display()
+            ))
+        })
+    }
+
+    /// Reload `state` from the saved files if the last save failed, and return
+    /// whether it did.
+    ///
+    /// The failed request is first cut off the append log. No checkpoint is written,
+    /// so this works on a full disk. On error `state` is unchanged, must still not be
+    /// used, and the call can be repeated.
+    pub fn recover(&mut self, state: &mut SessionState) -> Result<bool> {
+        if !self.save_failed {
+            return Ok(false);
+        }
+        let reload_error = |err: &dyn std::fmt::Display| {
+            GrmError::Backend(format!(
+                "'{}' could not be reloaded after a failed save: {err}",
+                self.path.display()
+            ))
+        };
+        durability::truncate_log(&self.path, self.log_len).map_err(|err| reload_error(&err))?;
+        let mut saved = SessionState::new();
+        saved
+            .recover_durable(self.format, &self.path)
+            .map_err(|err| reload_error(&err))?;
+        *state = saved;
+        self.save_failed = false;
+        Ok(true)
+    }
+
+    pub(crate) fn ensure_no_failed_save(&self) -> Result<()> {
+        if self.save_failed {
+            return Err(GrmError::Backend(format!(
+                "'{}' must be reloaded after a failed save before it can be saved again",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn append_to_log(&mut self, state: &SessionState, ops: &[DurableOperation]) -> Result<u64> {
+        // Saving the session to this same path elsewhere clears the log.
+        self.log_len = self.complete_log_len()?;
+        for op in ops {
+            state.append_durable_operation(&self.path, op)?;
+        }
+        self.complete_log_len()
+    }
+
+    fn complete_log_len(&self) -> Result<u64> {
+        durability::complete_log_len(&self.path)
+            .map_err(|err| GrmError::Backend(format!("failed to inspect append log: {err}")))
+    }
+
+    fn write_checkpoint(&mut self, state: &SessionState) -> Result<()> {
+        let written = state.checkpoint_durable(self.format, &self.path);
+        self.checkpoint_written(&written);
+        written
+    }
+
+    fn checkpoint_written(&mut self, written: &Result<()>) {
+        if written.is_ok() {
+            self.pending_entries = 0;
+            self.log_len = 0;
+            self.checkpoint_error = None;
+        } else if let Ok(log_len) = self.complete_log_len() {
+            // The checkpoint may have removed the log before it failed.
+            self.log_len = log_len;
+        }
+    }
+
+    fn save_failure(&mut self, err: GrmError) -> GrmError {
+        self.save_failed = true;
+        GrmError::Backend(format!(
+            "autocommit failed for '{}': {err}. The last saved state will be reloaded before the next operation.",
+            self.path.display()
+        ))
+    }
+}

@@ -111,7 +111,7 @@ impl GrmMcpServer {
         if let Some(err) = self.unsupported_in_neo4j("grm_index_list") {
             return Err(err);
         }
-        let state = self.state.lock().await;
+        let state = self.saved_state().await.map_err(to_mcp_error)?;
         Ok(Json(to_object(state.index_catalog_value())?))
     }
 
@@ -548,7 +548,7 @@ impl GrmMcpServer {
         if let Some(err) = self.unsupported_in_neo4j("grm_query") {
             return Err(err);
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.saved_state().await.map_err(to_mcp_error)?;
         let current = std::mem::take(&mut *state);
         let mut session =
             CliSession::with_state(current, Cursor::new(Vec::<u8>::new()), Vec::new());
@@ -599,7 +599,7 @@ impl GrmMcpServer {
         if let Some(err) = self.unsupported_in_neo4j("grm_explain") {
             return Err(err);
         }
-        let state = self.state.lock().await;
+        let state = self.saved_state().await.map_err(to_mcp_error)?;
         let value = match parse_introspection_command("session.explain", &params.command)? {
             SessionCommand::SessionExplainNodeFind {
                 model_name, terms, ..
@@ -649,7 +649,7 @@ impl GrmMcpServer {
         if let Some(err) = self.unsupported_in_neo4j("grm_profile") {
             return Err(err);
         }
-        let state = self.state.lock().await;
+        let state = self.saved_state().await.map_err(to_mcp_error)?;
         let value = match parse_introspection_command("session.profile", &params.command)? {
             SessionCommand::SessionProfileNodeFind {
                 model_name, terms, ..
@@ -795,7 +795,7 @@ impl GrmMcpServer {
             let value = self.neo4j_batch(params).await.map_err(to_mcp_error)?;
             return Ok(Json(to_object(value)?));
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.saved_state().await.map_err(to_mcp_error)?;
         let outcome = apply_session_batch(&mut state, params)
             .await
             .map_err(to_mcp_error)?;

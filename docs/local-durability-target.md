@@ -96,9 +96,28 @@ checkpoint is retried on the next mutation; the service logs each failure.
 Opening a workspace does write a checkpoint, so a service restarted on a nearly
 full disk cannot open the workspace until space is freed.
 
-This covers runtime workspaces and the gRPC service. The interactive CLI session
-and MCP local mode use their own autocommit path and do not reload after a failed
-save.
+Runtime workspaces, the gRPC service, the interactive CLI session, MCP local mode
+and the embedded Python `Session` all share this behavior. They differ in these
+ways:
+
+- Only workspaces, the service and the CLI checkpoint after 8 records. MCP local
+  mode and Python append until the session is loaded or imported into, or, in MCP,
+  `grm_query` runs.
+- MCP local mode and Python resume an existing file without writing a checkpoint,
+  so they can start on a full disk.
+- The CLI saves `tx.commit` as one log record. If that fails, the whole
+  transaction is dropped.
+- In the CLI, `help` and `session.exit` still work while a reload fails.
+
+Loading or importing into an autocommitting session replaces the saved file. If
+that fails, the session is reloaded and holds either the old content or the new,
+never a mix.
+
+A crash can also cut off an append. The partial record is ignored on load and
+removed by the next append.
+
+In Neo4j MCP mode, schema memory uses the same append log but is not reloaded: a
+model whose save failed stays defined until the server restarts.
 
 ## Resending A Write
 

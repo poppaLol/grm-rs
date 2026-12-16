@@ -2,15 +2,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use grm_rs::{
-    DurabilityFormat, DurableOperation, GraphClient, GrmError, Neo4jBackend, Neo4jConfig,
-    Result as GrmResult, SessionState,
+    Autocommit, DurabilityFormat, DurableOperation, GraphClient, GrmError, Neo4jBackend,
+    Neo4jConfig, Result as GrmResult, SessionState,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::router::tool::ToolRouter;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
-use crate::config::{AutocommitTarget, StartupOptions};
+use crate::config::StartupOptions;
 use crate::service::{ServiceMcpBackend, ServiceWorkspaceFormat, ServiceWorkspaceMode};
 use crate::tools::to_mcp_error;
 
@@ -42,7 +42,8 @@ pub struct GrmMcpServer {
     pub(crate) service: Option<ServiceMcpBackend>,
     pub(crate) schema_template_source: Option<PathBuf>,
     pub(crate) schema_template_loaded_from_file: bool,
-    pub(crate) autocommit: Option<AutocommitTarget>,
+    /// Only locked while `state` is locked.
+    autocommit: Option<Arc<Mutex<Autocommit>>>,
     pub(crate) export_json: Option<PathBuf>,
     pub(crate) read_only: bool,
     pub(crate) tool_router: ToolRouter<Self>,
@@ -65,13 +66,17 @@ impl GrmMcpServer {
             state.import_from_json(path)?;
         }
 
-        if let Some(target) = &options.autocommit {
-            if !has_startup_source && target.path.exists() {
-                state.recover_durable(target.format.durability_format(), &target.path)?;
-            } else {
-                state.checkpoint_durable(target.format.durability_format(), &target.path)?;
+        let autocommit = match &options.autocommit {
+            Some(target) => {
+                let format = target.format.durability_format();
+                Some(if !has_startup_source && target.path.exists() {
+                    Autocommit::resume(&mut state, format, &target.path)?
+                } else {
+                    Autocommit::create(&state, format, &target.path)?
+                })
             }
-        }
+            None => None,
+        };
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
@@ -80,7 +85,7 @@ impl GrmMcpServer {
             service: None,
             schema_template_source: None,
             schema_template_loaded_from_file: false,
-            autocommit: options.autocommit,
+            autocommit: autocommit.map(|autocommit| Arc::new(Mutex::new(autocommit))),
             export_json: options.export_json,
             read_only,
             tool_router: Self::configured_tool_router(read_only),
@@ -250,7 +255,7 @@ impl GrmMcpServer {
             self.annotate_access_mode(&mut value);
             return Ok(value);
         }
-        let state = self.state.lock().await;
+        let state = self.saved_state().await?;
         let mut value = state.schema_value();
         if self.is_neo4j() {
             let node_count = state.catalog().list_node_models().len();
@@ -290,7 +295,20 @@ impl GrmMcpServer {
             self.annotate_access_mode(&mut value);
             return value;
         }
-        let state = self.state.lock().await;
+        let state = match self.saved_state().await {
+            Ok(state) => state,
+            Err(err) => {
+                let mut value = json!({
+                    "backend": {
+                        "mode": "in-memory",
+                        "connected": false,
+                        "error": err.to_string()
+                    }
+                });
+                self.annotate_access_mode(&mut value);
+                return value;
+            }
+        };
         let node_count = state.catalog().list_node_models().len();
         let edge_count = state.catalog().list_rel_models().len();
         let mut value = if self.is_neo4j() {
@@ -315,7 +333,7 @@ impl GrmMcpServer {
     }
 
     pub async fn export_json(&self) -> GrmResult<Value> {
-        self.state.lock().await.export_value()
+        self.saved_state().await?.export_value()
     }
 
     pub async fn summary_json(&self) -> GrmResult<Value> {
@@ -325,7 +343,7 @@ impl GrmMcpServer {
         if self.is_neo4j() {
             return self.neo4j_summary_json().await;
         }
-        Ok(self.state.lock().await.summary_value())
+        Ok(self.saved_state().await?.summary_value())
     }
 
     async fn neo4j_summary_json(&self) -> GrmResult<Value> {
@@ -385,13 +403,29 @@ impl GrmMcpServer {
         }))
     }
 
+    /// Lock the session state for use.
+    ///
+    /// If the last autocommit save failed, this first reloads the state from disk,
+    /// and fails if it cannot, so that no request reads or builds on a change that
+    /// was not saved. Local-mode code must lock the state through here.
+    pub(crate) async fn saved_state(&self) -> GrmResult<MutexGuard<'_, SessionState>> {
+        let mut state = self.state.lock().await;
+        if let Some(autocommit) = &self.autocommit {
+            let mut autocommit = autocommit.lock().await;
+            if autocommit.recover(&mut state)? {
+                eprintln!(
+                    "grm-mcp: reloaded '{}' after a failed autocommit save",
+                    autocommit.path().display()
+                );
+            }
+        }
+        Ok(state)
+    }
+
     pub(crate) async fn persist_autocommit(&self, state: &SessionState) -> GrmResult<()> {
-        let Some(target) = &self.autocommit else {
-            return self.persist_export(state).await;
-        };
-
-        state.checkpoint_durable(target.format.durability_format(), &target.path)?;
-
+        if let Some(autocommit) = &self.autocommit {
+            autocommit.lock().await.save_all(state)?;
+        }
         self.persist_export(state).await
     }
 
@@ -400,14 +434,9 @@ impl GrmMcpServer {
         state: &SessionState,
         ops: &[DurableOperation],
     ) -> GrmResult<()> {
-        let Some(target) = &self.autocommit else {
-            return self.persist_export(state).await;
-        };
-
-        for op in ops {
-            state.append_durable_operation(&target.path, op)?;
+        if let Some(autocommit) = &self.autocommit {
+            autocommit.lock().await.append(state, ops)?;
         }
-
         self.persist_export(state).await
     }
 
@@ -443,7 +472,7 @@ impl GrmMcpServer {
         persist: bool,
         work: impl AsyncFnOnce(&mut SessionState) -> GrmResult<T>,
     ) -> Result<T, McpError> {
-        let mut state = self.state.lock().await;
+        let mut state = self.saved_state().await.map_err(to_mcp_error)?;
         let value = work(&mut state).await.map_err(to_mcp_error)?;
         if persist {
             self.persist_autocommit(&state)
@@ -457,7 +486,7 @@ impl GrmMcpServer {
         &self,
         work: impl AsyncFnOnce(&mut SessionState) -> GrmResult<(T, Vec<DurableOperation>)>,
     ) -> Result<T, McpError> {
-        let mut state = self.state.lock().await;
+        let mut state = self.saved_state().await.map_err(to_mcp_error)?;
         let (value, ops) = work(&mut state).await.map_err(to_mcp_error)?;
         self.append_autocommit_ops(&state, &ops)
             .await
