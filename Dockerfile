@@ -1,6 +1,6 @@
-FROM rust:1.88.0-slim-trixie AS builder
+FROM rust:1.89.0-slim-trixie AS builder
 
-ENV RUSTUP_TOOLCHAIN=1.88.0
+ENV RUSTUP_TOOLCHAIN=1.89.0
 
 WORKDIR /src
 

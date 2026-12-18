@@ -192,18 +192,18 @@ impl BatchSummary {
             .entry(applied.model.clone())
             .or_default() += 1;
 
-        if self.detailed {
-            if let Some(id) = applied.id {
-                let mut value = json!({
-                    "op": applied.op,
-                    "model": applied.model,
-                    "id": id,
-                });
-                if let Some(local_ref) = applied.local_ref {
-                    value["ref"] = json!(local_ref);
-                }
-                self.ids.push(value);
+        if self.detailed
+            && let Some(id) = applied.id
+        {
+            let mut value = json!({
+                "op": applied.op,
+                "model": applied.model,
+                "id": id,
+            });
+            if let Some(local_ref) = applied.local_ref {
+                value["ref"] = json!(local_ref);
             }
+            self.ids.push(value);
         }
     }
 
@@ -342,12 +342,12 @@ async fn apply_batch_op(
             })
         }
         SessionBatchOp::NodeCreate(params) => {
-            if let Some(local_ref) = &params.local_ref {
-                if refs.contains_key(local_ref) {
-                    return Err(GrmError::Constraint(format!(
-                        "duplicate batch ref '{local_ref}'"
-                    )));
-                }
+            if let Some(local_ref) = &params.local_ref
+                && refs.contains_key(local_ref)
+            {
+                return Err(GrmError::Constraint(format!(
+                    "duplicate batch ref '{local_ref}'"
+                )));
             }
             let model = params.model;
             let outcome = state

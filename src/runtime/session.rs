@@ -7052,12 +7052,11 @@ fn format_plan_step_access_metadata(step: &PlanStep) -> String {
         if let Some(anchor) = &planner.chosen_anchor {
             parts.push(format!("chosen_anchor={anchor}"));
         }
-        if let Some(selected) = planner.selected_access_path {
-            if let Ok(value) = serde_json::to_value(selected) {
-                if let Some(selected) = value.as_str() {
-                    parts.push(format!("selected_access_path={selected}"));
-                }
-            }
+        if let Some(selected) = planner.selected_access_path
+            && let Ok(value) = serde_json::to_value(selected)
+            && let Some(selected) = value.as_str()
+        {
+            parts.push(format!("selected_access_path={selected}"));
         }
         if !planner.residual_filters.is_empty() {
             parts.push(format!(

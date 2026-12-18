@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use grm_rs::{
     GraphBackend, GraphQuery, GraphTx, InMemoryBackend, QueryResult, Result, StoredNode, StoredRel,
 };
