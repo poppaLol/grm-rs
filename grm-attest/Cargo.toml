@@ -1,0 +1,17 @@
+[package]
+name = "grm-attest"
+version = "0.1.1"
+edition = "2024"
+description = "Session seals for GRM attribution: a hash-chained, signed record of a work session that a human or a named service closes."
+repository = "https://github.com/poppaLol/grm-rs"
+homepage = "https://github.com/poppaLol/grm-rs"
+documentation = "https://github.com/poppaLol/grm-rs/tree/main/docs"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ed25519-dalek = "3"
+# Deterministic signing only, so no random-number feature. Not independently
+# audited (see the crate's own README).
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+sha2 = "0.11"
