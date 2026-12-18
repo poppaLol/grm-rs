@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -21,6 +21,33 @@ const METADATA_FILE: &str = "store-metadata";
 const LOG_FILE: &str = "security-audit.log";
 const COMPACTION_FILE: &str = "security-audit.log.compacting";
 const COUNTER_RESERVATION_RANGE: u64 = 64;
+/// Largest log the store accepts, whatever the configured retention. A log written
+/// under a higher limit must still open after an operator lowers the limit.
+const MAX_LOG_BYTES: usize = 1024 * 1024 * 1024;
+/// How long past `max_age` an expired record may stay before it is trimmed, so a
+/// steady flow of requests does not rewrite the log for each expiring record.
+const MAX_AGE_TRIM_DELAY: Duration = Duration::from_secs(60 * 60);
+
+/// How much audit history the durable store keeps. The log is trimmed when any limit
+/// is exceeded. Going over the count or byte limit removes the oldest quarter, so the
+/// log is rewritten once for many records instead of once for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityAuditRetention {
+    pub max_events: usize,
+    pub max_bytes: usize,
+    pub max_age: Duration,
+}
+
+impl Default for SecurityAuditRetention {
+    /// About 7,000 ordinary requests, which write seven records each.
+    fn default() -> Self {
+        Self {
+            max_events: 50_000,
+            max_bytes: 64 * 1024 * 1024,
+            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditStoreFailurePoint {
@@ -187,10 +214,39 @@ struct StoreState {
     record_bytes: VecDeque<usize>,
     retained_bytes: usize,
     degraded: bool,
+    // Records are in the log but have not been synced to disk yet.
+    unsynced: bool,
+    // A log write or sync failed. Nothing more is accepted until recovery has re-read
+    // the log, so a new record can never follow a partial one.
+    needs_recovery: bool,
+    // After a failed sync the system may report a later sync of the same file as
+    // successful without having written the data. Recovery then writes a new file.
+    rewrite_on_recovery: bool,
     next_event_id: u64,
     next_request_id: u64,
     next_service_sequence: u64,
     future_dated_records: usize,
+}
+
+impl StoreState {
+    /// Every record written so far is on disk.
+    fn mark_synced(&mut self) {
+        self.unsynced = false;
+        if let Some(last) = self.events.back() {
+            let metadata = &mut self.metadata;
+            metadata.accepted_event_id = metadata.accepted_event_id.max(last.event_id);
+            metadata.accepted_request_id = metadata.accepted_request_id.max(last.request_id);
+            metadata.accepted_service_sequence = metadata
+                .accepted_service_sequence
+                .max(last.service_sequence);
+        }
+    }
+
+    fn fail(&mut self) -> SecurityAuditSinkError {
+        self.degraded = true;
+        self.needs_recovery = true;
+        SecurityAuditSinkError::Unavailable
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,11 +267,18 @@ impl DurableSecurityAuditStore {
     pub fn open_default(
         service_root: impl AsRef<Path>,
     ) -> Result<Self, SecurityAuditStoreOpenError> {
+        Self::open_with_retention(service_root, SecurityAuditRetention::default())
+    }
+
+    pub fn open_with_retention(
+        service_root: impl AsRef<Path>,
+        retention: SecurityAuditRetention,
+    ) -> Result<Self, SecurityAuditStoreOpenError> {
         Self::open(
             service_root,
-            crate::DEFAULT_SECURITY_AUDIT_MAX_EVENTS,
-            crate::DEFAULT_SECURITY_AUDIT_MAX_BYTES,
-            crate::DEFAULT_SECURITY_AUDIT_MAX_AGE,
+            retention.max_events,
+            retention.max_bytes,
+            retention.max_age,
         )
     }
 
@@ -241,7 +304,7 @@ impl DurableSecurityAuditStore {
         max_age: Duration,
         instrumentation: AuditStoreInstrumentation,
     ) -> Result<Self, SecurityAuditStoreOpenError> {
-        if max_events == 0 || max_bytes == 0 || max_age.is_zero() {
+        if max_events == 0 || max_bytes == 0 || max_bytes > MAX_LOG_BYTES || max_age.is_zero() {
             return Err(SecurityAuditStoreOpenError::InvalidRetention);
         }
         let service_root = service_root.as_ref().to_path_buf();
@@ -305,7 +368,7 @@ impl DurableSecurityAuditStore {
         {
             return Err(SecurityAuditStoreOpenError::MalformedMetadata);
         }
-        let (records, ignored_torn_final_record) = read_records(&log_path, &metadata, max_bytes)?;
+        let (records, ignored_torn_final_record) = read_records(&log_path, &metadata)?;
         let mut events = VecDeque::new();
         let mut record_bytes = VecDeque::new();
         let mut retained_bytes = 0usize;
@@ -359,6 +422,9 @@ impl DurableSecurityAuditStore {
             record_bytes,
             retained_bytes,
             degraded: false,
+            unsynced: false,
+            needs_recovery: false,
+            rewrite_on_recovery: false,
             next_event_id,
             next_request_id,
             next_service_sequence,
@@ -424,6 +490,94 @@ impl DurableSecurityAuditStore {
         &self.audit_dir
     }
 
+    fn lock(&self) -> Result<MutexGuard<'_, StoreState>, SecurityAuditSinkError> {
+        self.state
+            .lock()
+            .map_err(|_| SecurityAuditSinkError::Unavailable)
+    }
+
+    /// Write one complete record to the log without waiting for the disk.
+    fn write(
+        &self,
+        state: &mut StoreState,
+        event: SecurityAuditEvent,
+    ) -> Result<(), SecurityAuditSinkError> {
+        if state.needs_recovery {
+            return Err(SecurityAuditSinkError::Unavailable);
+        }
+        validate_event_for_append(&event).map_err(|_| SecurityAuditSinkError::EventTooLarge)?;
+        let record = PersistedAuditRecord {
+            version: RECORD_VERSION,
+            store_generation_id: state.metadata.store_generation_id.clone(),
+            event,
+        };
+        let mut line =
+            serde_json::to_vec(&record).map_err(|_| SecurityAuditSinkError::Unavailable)?;
+        line.push(b'\n');
+        if line.len() > SECURITY_AUDIT_MAX_EVENT_BYTES || line.len() > self.max_bytes {
+            return Err(SecurityAuditSinkError::EventTooLarge);
+        }
+        if record.event.event_id > state.metadata.reserved_event_id
+            || record.event.request_id > state.metadata.reserved_request_id
+            || record.event.service_sequence > state.metadata.reserved_service_sequence
+        {
+            state.degraded = true;
+            return Err(SecurityAuditSinkError::Unavailable);
+        }
+        let log_existed = self.log_path.exists();
+        if append_to_log(&self.log_path, &line, &self.instrumentation).is_err()
+            || (!log_existed
+                && (self
+                    .instrumentation
+                    .check(AuditStoreFailurePoint::FirstAuditDirectorySync)
+                    .is_err()
+                    || sync_dir(&self.audit_dir).is_err()))
+        {
+            return Err(state.fail());
+        }
+        state.unsynced = true;
+        state.retained_bytes += line.len();
+        state.record_bytes.push_back(line.len());
+        state.events.push_back(record.event);
+        if trim_retention(
+            state,
+            self.max_events,
+            self.max_bytes,
+            self.max_age,
+            SystemTime::now(),
+        ) {
+            if compact(
+                &self.audit_dir,
+                &self.log_path,
+                &state.metadata,
+                &state.events,
+                &self.instrumentation,
+            )
+            .is_err()
+            {
+                return Err(state.fail());
+            }
+            state.mark_synced();
+        }
+        Ok(())
+    }
+
+    /// Wait until every record written so far is on disk.
+    fn sync_log(&self, state: &mut StoreState) -> Result<(), SecurityAuditSinkError> {
+        if state.needs_recovery {
+            return Err(SecurityAuditSinkError::Unavailable);
+        }
+        if state.unsynced {
+            if sync_log_file(&self.log_path, &self.instrumentation).is_err() {
+                state.rewrite_on_recovery = true;
+                return Err(state.fail());
+            }
+            state.mark_synced();
+        }
+        state.degraded = false;
+        Ok(())
+    }
+
     fn compact_if_pruned(&self) -> Result<(), SecurityAuditStoreOpenError> {
         let state = self
             .state
@@ -444,10 +598,12 @@ impl DurableSecurityAuditStore {
 
 impl SecurityAuditSink for DurableSecurityAuditStore {
     fn allocate_request_id(&self) -> Result<u64, SecurityAuditSinkError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SecurityAuditSinkError::Unavailable)?;
+        // A request starts here, so this is where a store that failed for an earlier
+        // request gets its chance to recover.
+        if self.lock()?.needs_recovery {
+            self.try_recover()?;
+        }
+        let mut state = self.lock()?;
         if state.next_request_id > state.metadata.reserved_request_id {
             let previous_reserved = state.metadata.reserved_request_id;
             state.metadata.reserved_request_id = state
@@ -521,88 +677,17 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
     }
 
     fn append(&self, event: SecurityAuditEvent) -> Result<(), SecurityAuditSinkError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SecurityAuditSinkError::Unavailable)?;
-        validate_event_for_append(&event).map_err(|_| SecurityAuditSinkError::EventTooLarge)?;
-        let record = PersistedAuditRecord {
-            version: RECORD_VERSION,
-            store_generation_id: state.metadata.store_generation_id.clone(),
-            event,
-        };
-        let mut line =
-            serde_json::to_vec(&record).map_err(|_| SecurityAuditSinkError::Unavailable)?;
-        line.push(b'\n');
-        if line.len() > SECURITY_AUDIT_MAX_EVENT_BYTES || line.len() > self.max_bytes {
-            return Err(SecurityAuditSinkError::EventTooLarge);
-        }
-        if record.event.event_id > state.metadata.reserved_event_id
-            || record.event.request_id > state.metadata.reserved_request_id
-            || record.event.service_sequence > state.metadata.reserved_service_sequence
-        {
-            state.degraded = true;
-            return Err(SecurityAuditSinkError::Unavailable);
-        }
-        let log_existed = self.log_path.exists();
-        if append_and_sync(&self.log_path, &line, &self.instrumentation).is_err()
-            || (!log_existed
-                && (self
-                    .instrumentation
-                    .check(AuditStoreFailurePoint::FirstAuditDirectorySync)
-                    .is_err()
-                    || sync_dir(&self.audit_dir).is_err()))
-        {
-            state.degraded = true;
-            return Err(SecurityAuditSinkError::Unavailable);
-        }
-        state.metadata.accepted_event_id =
-            state.metadata.accepted_event_id.max(record.event.event_id);
-        state.metadata.accepted_request_id = state
-            .metadata
-            .accepted_request_id
-            .max(record.event.request_id);
-        state.metadata.accepted_service_sequence = state
-            .metadata
-            .accepted_service_sequence
-            .max(record.event.service_sequence);
-        state.retained_bytes += line.len();
-        state.record_bytes.push_back(line.len());
-        state.events.push_back(record.event);
-        let before = state.events.len();
-        prune_retention(
-            &mut state,
-            self.max_events,
-            self.max_bytes,
-            self.max_age,
-            SystemTime::now(),
-        );
-        if state.events.len() != before
-            && compact(
-                &self.audit_dir,
-                &self.log_path,
-                &state.metadata,
-                &state.events,
-                &self.instrumentation,
-            )
-            .is_err()
-        {
-            state.degraded = true;
-            return Err(SecurityAuditSinkError::Unavailable);
-        }
-        if replace_metadata(
-            &self.metadata_path,
-            &self.audit_dir,
-            &state.metadata,
-            &self.instrumentation,
-        )
-        .is_err()
-        {
-            state.degraded = true;
-            return Err(SecurityAuditSinkError::Unavailable);
-        }
-        state.degraded = false;
-        Ok(())
+        let mut state = self.lock()?;
+        self.write(&mut state, event)?;
+        self.sync_log(&mut state)
+    }
+
+    fn append_unsynced(&self, event: SecurityAuditEvent) -> Result<(), SecurityAuditSinkError> {
+        self.write(&mut *self.lock()?, event)
+    }
+
+    fn sync(&self) -> Result<(), SecurityAuditSinkError> {
+        self.sync_log(&mut *self.lock()?)
     }
 
     fn health(&self) -> SecurityAuditSinkHealth {
@@ -650,7 +735,7 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
                 .reserved_service_sequence
                 .checked_add(1)
                 .ok_or(SecurityAuditStoreOpenError::CounterExhausted)?;
-            let (records, torn) = read_records(&self.log_path, &metadata, self.max_bytes)?;
+            let (records, torn) = read_records(&self.log_path, &metadata)?;
             let recovered_count = records.len();
             let mut events = VecDeque::new();
             let mut record_bytes = VecDeque::new();
@@ -692,6 +777,9 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
                 record_bytes,
                 retained_bytes,
                 degraded: true,
+                unsynced: false,
+                needs_recovery: false,
+                rewrite_on_recovery: false,
                 next_event_id: state.next_event_id.max(next_reserved_event),
                 next_request_id: state.next_request_id.max(next_reserved_request),
                 next_service_sequence: state.next_service_sequence.max(next_reserved_sequence),
@@ -705,6 +793,7 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
                 SystemTime::now(),
             );
             let compacted = torn
+                || state.rewrite_on_recovery
                 || recovered_count != candidate.events.len()
                 || recovered_bytes != candidate.retained_bytes;
             if compacted {
@@ -763,6 +852,23 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
         self.state
             .lock()
             .map(|state| state.events.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn retained_event_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.events.len())
+            .unwrap_or_default()
+    }
+
+    fn recent_events(&self, limit: usize) -> Vec<SecurityAuditEvent> {
+        self.state
+            .lock()
+            .map(|state| {
+                let skipped = state.events.len().saturating_sub(limit);
+                state.events.iter().skip(skipped).cloned().collect()
+            })
             .unwrap_or_default()
     }
 
@@ -870,7 +976,7 @@ fn replace_metadata(
     Ok(())
 }
 
-fn append_and_sync(
+fn append_to_log(
     path: &Path,
     line: &[u8],
     instrumentation: &AuditStoreInstrumentation,
@@ -879,8 +985,13 @@ fn append_and_sync(
     instrumentation.check(AuditStoreFailurePoint::AuditLogWrite)?;
     file.write_all(line)?;
     instrumentation.update(|stats| stats.audit_log_writes += 1);
+    Ok(())
+}
+
+fn sync_log_file(path: &Path, instrumentation: &AuditStoreInstrumentation) -> io::Result<()> {
     instrumentation.check(AuditStoreFailurePoint::AuditLogSync)?;
-    file.sync_all()?;
+    // Opened for writing because Windows cannot sync a read-only handle.
+    OpenOptions::new().append(true).open(path)?.sync_all()?;
     instrumentation.update(|stats| stats.audit_log_syncs += 1);
     Ok(())
 }
@@ -888,13 +999,9 @@ fn append_and_sync(
 fn read_records(
     path: &Path,
     metadata: &StoreMetadata,
-    max_bytes: usize,
 ) -> Result<(Vec<(SecurityAuditEvent, usize)>, bool), SecurityAuditStoreOpenError> {
-    let maximum_physical_bytes = max_bytes
-        .checked_add(SECURITY_AUDIT_MAX_EVENT_BYTES)
-        .ok_or(SecurityAuditStoreOpenError::Unavailable)?;
     match fs::metadata(path) {
-        Ok(file) if file.len() > maximum_physical_bytes as u64 => {
+        Ok(file) if file.len() > (MAX_LOG_BYTES + SECURITY_AUDIT_MAX_EVENT_BYTES) as u64 => {
             return Err(SecurityAuditStoreOpenError::MalformedRecord);
         }
         Ok(_) => {}
@@ -996,6 +1103,54 @@ fn validate_event_common(event: &SecurityAuditEvent) -> Result<(), ()> {
         return Err(());
     }
     Ok(())
+}
+
+/// Trim the retained records if they exceed a limit, and report whether they did.
+///
+/// Leaves room for new records, so the next trim is not due straight away. The newest
+/// record is always kept.
+fn trim_retention(
+    state: &mut StoreState,
+    max_events: usize,
+    max_bytes: usize,
+    max_age: Duration,
+    now: SystemTime,
+) -> bool {
+    let full = state.events.len() > max_events || state.retained_bytes > max_bytes;
+    let trim_delay = MAX_AGE_TRIM_DELAY.min(max_age / 4);
+    let expired = max_age
+        .checked_add(trim_delay)
+        .and_then(|age| now.checked_sub(age))
+        .is_some_and(|cutoff| {
+            state
+                .events
+                .front()
+                .is_some_and(|event| event.timestamp < cutoff)
+        });
+    if !full && !expired {
+        return false;
+    }
+    let (target_events, target_bytes) = if full {
+        (max_events - max_events / 4, max_bytes - max_bytes / 4)
+    } else {
+        (max_events, max_bytes)
+    };
+    let newest = state.events.pop_back().zip(state.record_bytes.pop_back());
+    let newest_bytes = newest.as_ref().map_or(0, |(_, bytes)| *bytes);
+    state.retained_bytes -= newest_bytes;
+    prune_retention(
+        state,
+        target_events - 1,
+        target_bytes.saturating_sub(newest_bytes),
+        max_age,
+        now,
+    );
+    if let Some((event, bytes)) = newest {
+        state.retained_bytes += bytes;
+        state.events.push_back(event);
+        state.record_bytes.push_back(bytes);
+    }
+    true
 }
 
 fn prune_retention(

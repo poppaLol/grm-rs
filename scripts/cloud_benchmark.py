@@ -53,6 +53,19 @@ PROFILES: dict[str, dict[str, Any]] = {
         "dataset_shape": "deterministic 250-row and 1,000-row workspace fixtures",
         "comparator_environment": "none",
     },
+    "local-grpc-secured-audit": {
+        "command": [
+            "scripts/benchmarks.sh",
+            "local-grpc-secured-audit",
+            "--",
+            "--noplot",
+        ],
+        "benchmark_line": "GRM local gRPC secured profile with disk audit log",
+        "tls_mode": "mutual TLS",
+        "persistence_format": "binary workspace and audit log",
+        "dataset_shape": "deterministic 250-row workspace fixture",
+        "comparator_environment": "none",
+    },
     "persistence": {
         "command": ["scripts/benchmarks.sh", "persistence", "--", "--noplot"],
         "benchmark_line": "GRM embedded persistence",
@@ -73,6 +86,7 @@ SAFE_ENVIRONMENT_KEYS = (
 )
 
 FUNCTION_PREFIXES = (
+    "grm_local_grpc_secured_audit_",
     "grm_local_grpc_mtls_",
     "grm_local_grpc_insecure_",
     "grm_embedded_in_memory_",
@@ -88,6 +102,7 @@ DATASET_LABELS = {
 
 OPERATION_LABELS = {
     "create_node_populated_workspace": "Node create",
+    "create_node": "Node create (growing workspace)",
     "update_node_populated_workspace": "Node update",
     "create_edge_populated_workspace": "Edge create",
     "update_edge_populated_workspace": "Edge update",

@@ -129,7 +129,15 @@ The insecure names remain unchanged under `baseline_grpc_insecure_*` and
 `grm_local_grpc_insecure_*`. Certificate generation, service startup, schema
 definition, fixture population, connection establishment, and workspace close
 are not timed. Read/query rows reuse an established connection, so this is a
-steady-state secured RPC baseline rather than a TLS handshake benchmark.
+steady-state mutual TLS RPC baseline rather than a TLS handshake benchmark. It does
+not use the secured service profile or an audit log on disk.
+
+`baseline_grpc_secured_audit_250` adds both, as the service binary runs them, with
+functions `grm_local_grpc_secured_audit_node_find_name_eq` and
+`grm_local_grpc_secured_audit_create_node`. Each request waits for the disk twice for
+its audit records, and a write once more for the workspace log, so the result depends
+mostly on how fast the disk can sync. Creates go into one workspace that grows during
+the run.
 
 ### Persistence Cost
 
@@ -252,6 +260,7 @@ scripts/benchmarks.sh persistence
 scripts/benchmarks.sh local-grpc-workspace
 scripts/benchmarks.sh local-grpc-insecure
 scripts/benchmarks.sh local-grpc-mtls
+scripts/benchmarks.sh local-grpc-secured-audit
 scripts/benchmarks.sh quick
 scripts/benchmarks.sh scaled
 scripts/benchmarks.sh stress
@@ -259,8 +268,8 @@ scripts/benchmarks.sh profile-insert
 scripts/benchmarks.sh check
 ```
 
-`local-grpc-workspace` runs both local service lines.
-`local-grpc-insecure` and `local-grpc-mtls` select one line by its stable
+`local-grpc-workspace` runs all local service lines. `local-grpc-insecure`,
+`local-grpc-mtls` and `local-grpc-secured-audit` select one line by its stable
 Criterion group prefix.
 
 `profile-insert` builds the Criterion benchmark, then runs the compiled

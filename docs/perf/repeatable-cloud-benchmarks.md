@@ -67,6 +67,7 @@ Available profiles:
 - `embedded-quick`
 - `local-grpc-insecure`
 - `local-grpc-mtls`
+- `local-grpc-secured-audit`
 - `persistence`
 
 Additional Criterion arguments can follow `--`:
@@ -165,7 +166,10 @@ Compare runs only when their provenance is materially compatible. CPU model,
 instance shape, storage class, kernel, Rust toolchain, commit, benchmark command,
 dataset, TLS mode, and persistence format can all change results.
 
-The secured `local-grpc-mtls` profile is the credible GRM service baseline.
+The `local-grpc-mtls` profile is the GRM service baseline for operation cost over
+mutual TLS. It runs without the secured service profile and without an audit log on
+disk. `local-grpc-secured-audit` measures what a request costs with both, as the
+service binary runs them, and depends mostly on how fast the disk can sync.
 `local-grpc-insecure` remains local transport evidence, while `embedded-quick`
 is an engine/local-runtime line. Do not merge these into one headline.
 
