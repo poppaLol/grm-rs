@@ -17,6 +17,12 @@ fn ed25519(seed: u8) -> (Ed25519Signer, Ed25519Verifier) {
     (Ed25519Signer(sk), Ed25519Verifier(vk))
 }
 
+fn p384(seed: u8) -> (P384Signer, P384Verifier) {
+    let sk = P384Signer(p384::ecdsa::SigningKey::from_slice(&[seed; 48]).unwrap());
+    let vk = sk.verifier();
+    (sk, vk)
+}
+
 fn ml_dsa(seed: u8) -> (MlDsaSigner, MlDsaVerifier) {
     let sk = MlDsaSigner::from_seed([seed; 32]);
     let vk = sk.verifier();
@@ -32,6 +38,14 @@ impl Key {
         }
     }
 
+    fn p384(seed: u8) -> Key {
+        let (s, v) = p384(seed);
+        Key {
+            signer: Box::new(s),
+            verifier: Box::new(v),
+        }
+    }
+
     fn ml_dsa(seed: u8) -> Key {
         let (s, v) = ml_dsa(seed);
         Key {
@@ -40,13 +54,14 @@ impl Key {
         }
     }
 
-    /// Ed25519 with ML-DSA-65: the pairing recommended for long-lived records.
+    /// P-384 with ML-DSA-65: the pairing recommended for human and service
+    /// keys.
     fn hybrid(seed: u8) -> Key {
-        let (es, ev) = ed25519(seed);
+        let (ps, pv) = p384(seed);
         let (ms, mv) = ml_dsa(seed);
         Key {
-            signer: Box::new(HybridSigner(es, ms)),
-            verifier: Box::new(HybridVerifier(ev, mv)),
+            signer: Box::new(HybridSigner(ps, ms)),
+            verifier: Box::new(HybridVerifier(pv, mv)),
         }
     }
 
@@ -65,7 +80,7 @@ fn keys() -> Keys {
     Keys {
         human: Key::hybrid(1),
         agent: Key::ed25519(2),
-        service: Key::ed25519(3),
+        service: Key::p384(3),
     }
 }
 
@@ -603,9 +618,9 @@ fn a_hybrid_seal_needs_both_signatures() {
     let ctx = k.ctx(9, "grm-memory@slice-538");
     let mut chain = sealed(&k, &ctx, 2, receipts);
     let seal = chain.last_mut().unwrap();
-    let ed_len = u32::from_be_bytes(seal.sig[..4].try_into().unwrap()) as usize;
+    let first_len = u32::from_be_bytes(seal.sig[..4].try_into().unwrap()) as usize;
     assert!(
-        4 + ed_len < seal.sig.len(),
+        4 + first_len < seal.sig.len(),
         "the corruption must land in the ML-DSA half"
     );
     *seal.sig.last_mut().unwrap() ^= 0xff;
@@ -620,7 +635,7 @@ fn a_hybrid_key_cannot_be_satisfied_by_one_component() {
     let k = keys();
     let ctx = k.ctx(9, "grm-memory@slice-538");
     let chain = sealed(&k, &ctx, 2, receipts);
-    let (ed_signer, ed_verifier) = ed25519(1); // the Ed25519 half of the human key
+    let (p384_signer, p384_verifier) = p384(1); // the P-384 half of the human key
     let spec = |declared| TurnSpec {
         actor: Actor::Human,
         declared,
@@ -634,19 +649,22 @@ fn a_hybrid_key_cannot_be_satisfied_by_one_component() {
         &*k.human.verifier,
         &*k.agent.verifier,
         &*k.service.verifier,
-        &ed_verifier,
+        &p384_verifier,
     ];
 
-    // Declares the hybrid key but signs with Ed25519 alone.
+    // Declares the hybrid key but signs with P-384 alone.
     let mut forged = chain.clone();
-    forged[2] = make_turn(&spec(Declared::Own(k.human.id())), Some(&ed_signer));
+    forged[2] = make_turn(&spec(Declared::Own(k.human.id())), Some(&p384_signer));
     assert_eq!(
         verify(&forged, &ctx, &verifiers),
         Err(Invalid::BadSignature { at: 2 })
     );
 
-    // Declares the Ed25519 half as if it were the human's key.
-    forged[2] = make_turn(&spec(Declared::Own(ed_signer.key_id())), Some(&ed_signer));
+    // Declares the P-384 half as if it were the human's key.
+    forged[2] = make_turn(
+        &spec(Declared::Own(p384_signer.key_id())),
+        Some(&p384_signer),
+    );
     assert_eq!(
         verify(&forged, &ctx, &verifiers),
         Err(Invalid::KeyMismatch { at: 2 })
@@ -666,11 +684,37 @@ fn an_ml_dsa_agent_key_works_alone() {
 
 #[test]
 fn key_ids_differ_by_scheme() {
-    let (ed, _) = ed25519(5);
-    let (ml, _) = ml_dsa(5);
-    let hybrid = HybridSigner(ed25519(5).0, ml_dsa(5).0);
-    let ids = [ed.key_id(), ml.key_id(), hybrid.key_id()];
-    assert_ne!(ids[0], ids[1]);
-    assert_ne!(ids[0], ids[2]);
-    assert_ne!(ids[1], ids[2]);
+    let ids = [
+        ed25519(5).0.key_id(),
+        p384(5).0.key_id(),
+        ml_dsa(5).0.key_id(),
+        HybridSigner(p384(5).0, ml_dsa(5).0).key_id(),
+        HybridSigner(ml_dsa(5).0, p384(5).0).key_id(),
+    ];
+    for (i, a) in ids.iter().enumerate() {
+        for b in &ids[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
+fn a_high_s_seal_is_rejected() {
+    // Rewrites the P-384 half of the human's hybrid seal into its high-s twin,
+    // which plain ECDSA would accept. The rewritten seal would have a
+    // different hash, so it must not verify.
+    let k = keys();
+    let ctx = k.ctx(9, "grm-memory@slice-538");
+    let mut chain = sealed(&k, &ctx, 2, receipts);
+    let seal = chain.last_mut().unwrap();
+    let first_len = u32::from_be_bytes(seal.sig[..4].try_into().unwrap()) as usize;
+    assert_eq!(first_len, 96);
+    let low = p384::ecdsa::Signature::from_slice(&seal.sig[4..100]).unwrap();
+    let (r, s) = low.split_scalars();
+    let high = p384::ecdsa::Signature::from_scalars(r, -s).unwrap();
+    seal.sig[4..100].copy_from_slice(&high.to_bytes());
+    assert_eq!(
+        check(&chain, &ctx, &k),
+        Err(Invalid::BadSignature { at: 2 })
+    );
 }

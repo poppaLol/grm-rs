@@ -14,4 +14,7 @@ ed25519-dalek = "3"
 # Deterministic signing only, so no random-number feature. Not independently
 # audited (see the crate's own README).
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+# ECDSA P-384 with SHA-384. Deterministic signing (RFC 6979), so no
+# random-number feature.
+p384 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"] }
 sha2 = "0.11"

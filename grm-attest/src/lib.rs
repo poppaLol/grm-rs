@@ -30,13 +30,15 @@
 //!
 //! Signatures are pluggable; see [`schemes`]. Every key is identified by a hash
 //! of its scheme and public key, so a record names the scheme it must be
-//! checked under. Use a hybrid of Ed25519 and ML-DSA-65 for records that must
-//! stay sound if one scheme is broken, including by a quantum computer.
+//! checked under. Use a hybrid of ECDSA P-384 and ML-DSA-65 for human and
+//! service keys: the record stays sound if either scheme is broken, including
+//! by a quantum computer, and P-384 is the curve hardware tokens such as
+//! YubiKey PIV can hold.
 //!
 //! A signature proves which key signed, never that a person read what they
 //! approved. The human key must live where no agent can reach it, on a
-//! hardware token that needs a touch to sign. This crate does not yet sign
-//! with hardware keys, which need an ECDSA P-256 backend.
+//! hardware token that needs a touch to sign. This crate does not yet talk to
+//! hardware tokens.
 
 pub mod schemes;
 
@@ -52,6 +54,8 @@ pub enum Scheme {
     Ed25519,
     /// ML-DSA-65 (FIPS 204), post-quantum.
     MlDsa65,
+    /// ECDSA over NIST P-384 with SHA-384, low-s form only.
+    EcdsaP384,
 }
 
 impl Scheme {
@@ -59,6 +63,7 @@ impl Scheme {
         match self {
             Scheme::Ed25519 => 1,
             Scheme::MlDsa65 => 2,
+            Scheme::EcdsaP384 => 3,
         }
     }
 }
