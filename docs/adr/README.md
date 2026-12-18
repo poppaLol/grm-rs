@@ -26,3 +26,5 @@ Current records:
 - [ADR 0011: Use Passwordless Secured-Local Bootstrap With Editable Access Templates](0011-passwordless-secured-local-bootstrap.md)
 - [ADR 0012: Use Visual Projection Schema While Keeping The Flight-Deck Web-First](0012-visual-projection-schema-and-flight-deck-client-boundary.md)
 - [ADR 0013: Establish SOML Primitive Value Types](0013-establish-soml-primitive-value-types.md)
+- [ADR 0014: Attribute Project Memory To End-User Principals And Their Agents](0014-attribute-project-memory-to-end-user-principals.md) (proposed)
+- [ADR 0015: Version Workspaces And Apply Breaking Changes Through Recorded Migrations](0015-version-workspaces-and-record-migrations.md) (proposed)

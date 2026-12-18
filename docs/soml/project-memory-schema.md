@@ -5,7 +5,8 @@ Profile ID: `soml.profile.software-project-memory`
 Profile version: `0.1.0`  
 Applicability: Any software product or project  
 Origin: Developed through practical project-memory work on GRM and RAPTOR  
-Schema source: `tmp/project-memory-schema.json`
+Schema source: `tmp/project-memory-schema.json`  
+Next version: [0.2.0 draft](project-memory-schema-0.2-draft.md) adds a Collaboration domain for team workspaces
 
 ## Purpose
 
@@ -150,84 +151,85 @@ flowchart LR
 ## Executable SOML schema
 
 The following commands can be run in a new SOML-compatible workspace. Types use
-the current command spelling: `string` and `int`. Fields without `:required`
-are optional.
+the current command spelling: `string` and `int`. Every field is written as
+`name:type:required` or `name:type:optional`; the parser rejects a field
+without its requirement.
 
 ```text
-model.define AcceptanceCriteria acceptanceCriteriaId text:string:required status:string
-model.define ArchitectureBoundary architectureBoundaryId name:string:required summary:string:required status:string
-model.define ArchitectureComponent architectureComponentId name:string:required layer:string:required summary:string:required status:string
-model.define Constraint constraintId title:string:required summary:string:required status:string
-model.define Decision decisionId title:string:required summary:string:required status:string date:string rationale:string
-model.define Doc docId path:string:required title:string:required summary:string:required status:string
-model.define EffortEstimate effortEstimateId size:string:required uncertainty:string:required rationale:string
-model.define IdentityKind identityKindId name:string:required summary:string:required proofSource:string status:string
-model.define ImplementationArea implementationAreaId name:string:required summary:string:required status:string
-model.define LocalCheck localCheckId name:string:required command:string:required purpose:string:required whenToRun:string notes:string status:string
-model.define OpenQuestion openQuestionId question:string:required impact:string:required status:string
-model.define Policy policyId title:string:required summary:string:required status:string rationale:string
-model.define ProductContext productContextId name:string:required summary:string:required status:string
-model.define ProductDirection productDirectionId title:string:required summary:string:required timeframe:string
-model.define Risk riskId title:string:required summary:string:required severity:string status:string
-model.define RoadmapItem roadmapItemId title:string:required summary:string:required status:string rank:int userValue:int architectureLeverage:int riskReduction:int readiness:int rankingRationale:string
-model.define SecurityControl securityControlId title:string:required summary:string:required controlType:string:required layer:string:required status:string
-model.define SecurityDecision securityDecisionId title:string:required summary:string:required status:string date:string rationale:string
-model.define SecurityOpenQuestion securityOpenQuestionId question:string:required impact:string:required decisionNeededBy:string status:string
-model.define SecurityRequirement securityRequirementId title:string:required summary:string:required priority:string verification:string status:string
-model.define TestSurface testSurfaceId name:string:required pathPattern:string summary:string:required status:string
-model.define Threat threatId title:string:required summary:string:required category:string:required severity:string status:string
-model.define TrustBoundary trustBoundaryId name:string:required summary:string:required trustAssumption:string deploymentScope:string status:string
-model.define WorkSlice workSliceId title:string:required summary:string:required status:string rank:int userValue:int architectureLeverage:int riskReduction:int readiness:int rankingRationale:string
+model.define AcceptanceCriteria acceptanceCriteriaId text:string:required status:string:optional
+model.define ArchitectureBoundary architectureBoundaryId name:string:required summary:string:required status:string:optional
+model.define ArchitectureComponent architectureComponentId name:string:required layer:string:required summary:string:required status:string:optional
+model.define Constraint constraintId title:string:required summary:string:required status:string:optional
+model.define Decision decisionId title:string:required summary:string:required status:string:optional date:string:optional rationale:string:optional
+model.define Doc docId path:string:required title:string:required summary:string:required status:string:optional
+model.define EffortEstimate effortEstimateId size:string:required uncertainty:string:required rationale:string:optional
+model.define IdentityKind identityKindId name:string:required summary:string:required proofSource:string:optional status:string:optional
+model.define ImplementationArea implementationAreaId name:string:required summary:string:required status:string:optional
+model.define LocalCheck localCheckId name:string:required command:string:required purpose:string:required whenToRun:string:optional notes:string:optional status:string:optional
+model.define OpenQuestion openQuestionId question:string:required impact:string:required status:string:optional
+model.define Policy policyId title:string:required summary:string:required status:string:optional rationale:string:optional
+model.define ProductContext productContextId name:string:required summary:string:required status:string:optional
+model.define ProductDirection productDirectionId title:string:required summary:string:required timeframe:string:optional
+model.define Risk riskId title:string:required summary:string:required severity:string:optional status:string:optional
+model.define RoadmapItem roadmapItemId title:string:required summary:string:required status:string:optional rank:int:optional userValue:int:optional architectureLeverage:int:optional riskReduction:int:optional readiness:int:optional rankingRationale:string:optional
+model.define SecurityControl securityControlId title:string:required summary:string:required controlType:string:required layer:string:required status:string:optional
+model.define SecurityDecision securityDecisionId title:string:required summary:string:required status:string:optional date:string:optional rationale:string:optional
+model.define SecurityOpenQuestion securityOpenQuestionId question:string:required impact:string:required decisionNeededBy:string:optional status:string:optional
+model.define SecurityRequirement securityRequirementId title:string:required summary:string:required priority:string:optional verification:string:optional status:string:optional
+model.define TestSurface testSurfaceId name:string:required pathPattern:string:optional summary:string:required status:string:optional
+model.define Threat threatId title:string:required summary:string:required category:string:required severity:string:optional status:string:optional
+model.define TrustBoundary trustBoundaryId name:string:required summary:string:required trustAssumption:string:optional deploymentScope:string:optional status:string:optional
+model.define WorkSlice workSliceId title:string:required summary:string:required status:string:optional rank:int:optional userValue:int:optional architectureLeverage:int:optional riskReduction:int:optional readiness:int:optional rankingRationale:string:optional
 
-link.define ARCHITECTURE_DOCUMENTED_BY ArchitectureComponent Doc architectureDocumentedById reason:string
-link.define BOUNDARY_DOCUMENTED_BY ArchitectureBoundary Doc boundaryDocumentedById reason:string
-link.define BOUNDARY_INFORMS_ROADMAP_ITEM ArchitectureBoundary RoadmapItem boundaryInformsRoadmapItemId reason:string
-link.define BOUNDARY_REINFORCES_CONSTRAINT ArchitectureBoundary Constraint boundaryReinforcesConstraintId reason:string
-link.define COMPONENT_DEPENDS_ON ArchitectureComponent ArchitectureComponent componentDependsOnId reason:string
-link.define COMPONENT_INFORMS_ROADMAP_ITEM ArchitectureComponent RoadmapItem componentInformsRoadmapItemId reason:string
-link.define COMPONENT_IN_BOUNDARY ArchitectureComponent ArchitectureBoundary componentInBoundaryId reason:string
-link.define CONTROL_APPLIES_TO_BOUNDARY SecurityControl TrustBoundary controlAppliesToBoundaryId reason:string
-link.define CONTROL_ESTABLISHES_IDENTITY SecurityControl IdentityKind controlEstablishesIdentityId reason:string
-link.define CONTROL_MITIGATES_THREAT SecurityControl Threat controlMitigatesThreatId reason:string
-link.define DECISION_RESOLVES_SECURITY_QUESTION SecurityDecision SecurityOpenQuestion decisionResolvesSecurityQuestionId reason:string
-link.define DECISION_SATISFIES_SECURITY_REQUIREMENT SecurityDecision SecurityRequirement decisionSatisfiesSecurityRequirementId reason:string
-link.define DECISION_SELECTS_SECURITY_CONTROL SecurityDecision SecurityControl decisionSelectsSecurityControlId reason:string
-link.define DOCUMENTED_BY Decision Doc documentedById reason:string
-link.define HAS_ACCEPTANCE_CRITERIA WorkSlice AcceptanceCriteria hasAcceptanceCriteriaId reason:string
-link.define HAS_CONSTRAINT ProductContext Constraint hasConstraintId reason:string
-link.define HAS_DECISION ProductContext Decision hasDecisionId reason:string
-link.define HAS_DIRECTION ProductContext ProductDirection hasDirectionId reason:string
-link.define HAS_EFFORT_ESTIMATE WorkSlice EffortEstimate hasEffortEstimateId reason:string
-link.define HAS_POLICY ProductContext Policy hasPolicyId reason:string
-link.define HAS_ROADMAP_ITEM ProductContext RoadmapItem hasRoadmapItemId reason:string
-link.define HAS_WORK_SLICE RoadmapItem WorkSlice hasWorkSliceId reason:string
-link.define IDENTITY_ESTABLISHED_AT IdentityKind TrustBoundary identityEstablishedAtId reason:string
-link.define INFORMS_ROADMAP_ITEM Decision RoadmapItem informsRoadmapItemId reason:string
-link.define INFORMS_WORK_SLICE Decision WorkSlice informsWorkSliceId reason:string
-link.define ITEM_HAS_OPEN_QUESTION RoadmapItem OpenQuestion itemHasOpenQuestionId reason:string
-link.define ITEM_HAS_RISK RoadmapItem Risk itemHasRiskId reason:string
-link.define LOCAL_CHECK_VALIDATES_SURFACE LocalCheck TestSurface localCheckValidatesSurfaceId reason:string
-link.define POLICY_APPLIES_TO Policy ImplementationArea policyAppliesToId reason:string
-link.define POLICY_DOCUMENTED_BY Policy Doc policyDocumentedById reason:string
-link.define POLICY_HAS_CONSTRAINT Policy Constraint policyHasConstraintId reason:string
-link.define POLICY_INFORMS_WORK_SLICE Policy WorkSlice policyInformsWorkSliceId reason:string
-link.define POLICY_REQUIRES_LOCAL_CHECK Policy LocalCheck policyRequiresLocalCheckId reason:string
-link.define PRODUCT_CONTEXT_DOCUMENTED_BY ProductContext Doc productContextDocumentedById reason:string
-link.define QUESTION_CONCERNS_REQUIREMENT SecurityOpenQuestion SecurityRequirement questionConcernsRequirementId reason:string
-link.define REINFORCES_CONSTRAINT Decision Constraint reinforcesConstraintId reason:string
-link.define REQUIREMENT_ADDRESSES_THREAT SecurityRequirement Threat requirementAddressesThreatId reason:string
-link.define REQUIREMENT_APPLIES_TO_BOUNDARY SecurityRequirement TrustBoundary requirementAppliesToBoundaryId reason:string
-link.define REQUIREMENT_REQUIRES_CONTROL SecurityRequirement SecurityControl requirementRequiresControlId reason:string
-link.define REQUIRES_TEST_SURFACE ImplementationArea TestSurface requiresTestSurfaceId reason:string
-link.define ROADMAP_DEPENDS_ON RoadmapItem RoadmapItem roadmapDependsOnId reason:string
-link.define SECURITY_DECISION_DOCUMENTED_BY SecurityDecision Doc securityDecisionDocumentedById reason:string
-link.define SLICE_ADDRESSES_SECURITY_REQUIREMENT WorkSlice SecurityRequirement sliceAddressesSecurityRequirementId reason:string
-link.define SLICE_DEPENDS_ON WorkSlice WorkSlice sliceDependsOnId reason:string
-link.define SLICE_HAS_OPEN_QUESTION WorkSlice OpenQuestion sliceHasOpenQuestionId reason:string
-link.define SLICE_HAS_RISK WorkSlice Risk sliceHasRiskId reason:string
-link.define SLICE_HAS_SECURITY_QUESTION WorkSlice SecurityOpenQuestion sliceHasSecurityQuestionId reason:string
-link.define SLICE_TARGETS_SECURITY_CONTROL WorkSlice SecurityControl sliceTargetsSecurityControlId reason:string
-link.define THREAT_TARGETS_BOUNDARY Threat TrustBoundary threatTargetsBoundaryId reason:string
+link.define ARCHITECTURE_DOCUMENTED_BY ArchitectureComponent Doc architectureDocumentedById reason:string:optional
+link.define BOUNDARY_DOCUMENTED_BY ArchitectureBoundary Doc boundaryDocumentedById reason:string:optional
+link.define BOUNDARY_INFORMS_ROADMAP_ITEM ArchitectureBoundary RoadmapItem boundaryInformsRoadmapItemId reason:string:optional
+link.define BOUNDARY_REINFORCES_CONSTRAINT ArchitectureBoundary Constraint boundaryReinforcesConstraintId reason:string:optional
+link.define COMPONENT_DEPENDS_ON ArchitectureComponent ArchitectureComponent componentDependsOnId reason:string:optional
+link.define COMPONENT_INFORMS_ROADMAP_ITEM ArchitectureComponent RoadmapItem componentInformsRoadmapItemId reason:string:optional
+link.define COMPONENT_IN_BOUNDARY ArchitectureComponent ArchitectureBoundary componentInBoundaryId reason:string:optional
+link.define CONTROL_APPLIES_TO_BOUNDARY SecurityControl TrustBoundary controlAppliesToBoundaryId reason:string:optional
+link.define CONTROL_ESTABLISHES_IDENTITY SecurityControl IdentityKind controlEstablishesIdentityId reason:string:optional
+link.define CONTROL_MITIGATES_THREAT SecurityControl Threat controlMitigatesThreatId reason:string:optional
+link.define DECISION_RESOLVES_SECURITY_QUESTION SecurityDecision SecurityOpenQuestion decisionResolvesSecurityQuestionId reason:string:optional
+link.define DECISION_SATISFIES_SECURITY_REQUIREMENT SecurityDecision SecurityRequirement decisionSatisfiesSecurityRequirementId reason:string:optional
+link.define DECISION_SELECTS_SECURITY_CONTROL SecurityDecision SecurityControl decisionSelectsSecurityControlId reason:string:optional
+link.define DOCUMENTED_BY Decision Doc documentedById reason:string:optional
+link.define HAS_ACCEPTANCE_CRITERIA WorkSlice AcceptanceCriteria hasAcceptanceCriteriaId reason:string:optional
+link.define HAS_CONSTRAINT ProductContext Constraint hasConstraintId reason:string:optional
+link.define HAS_DECISION ProductContext Decision hasDecisionId reason:string:optional
+link.define HAS_DIRECTION ProductContext ProductDirection hasDirectionId reason:string:optional
+link.define HAS_EFFORT_ESTIMATE WorkSlice EffortEstimate hasEffortEstimateId reason:string:optional
+link.define HAS_POLICY ProductContext Policy hasPolicyId reason:string:optional
+link.define HAS_ROADMAP_ITEM ProductContext RoadmapItem hasRoadmapItemId reason:string:optional
+link.define HAS_WORK_SLICE RoadmapItem WorkSlice hasWorkSliceId reason:string:optional
+link.define IDENTITY_ESTABLISHED_AT IdentityKind TrustBoundary identityEstablishedAtId reason:string:optional
+link.define INFORMS_ROADMAP_ITEM Decision RoadmapItem informsRoadmapItemId reason:string:optional
+link.define INFORMS_WORK_SLICE Decision WorkSlice informsWorkSliceId reason:string:optional
+link.define ITEM_HAS_OPEN_QUESTION RoadmapItem OpenQuestion itemHasOpenQuestionId reason:string:optional
+link.define ITEM_HAS_RISK RoadmapItem Risk itemHasRiskId reason:string:optional
+link.define LOCAL_CHECK_VALIDATES_SURFACE LocalCheck TestSurface localCheckValidatesSurfaceId reason:string:optional
+link.define POLICY_APPLIES_TO Policy ImplementationArea policyAppliesToId reason:string:optional
+link.define POLICY_DOCUMENTED_BY Policy Doc policyDocumentedById reason:string:optional
+link.define POLICY_HAS_CONSTRAINT Policy Constraint policyHasConstraintId reason:string:optional
+link.define POLICY_INFORMS_WORK_SLICE Policy WorkSlice policyInformsWorkSliceId reason:string:optional
+link.define POLICY_REQUIRES_LOCAL_CHECK Policy LocalCheck policyRequiresLocalCheckId reason:string:optional
+link.define PRODUCT_CONTEXT_DOCUMENTED_BY ProductContext Doc productContextDocumentedById reason:string:optional
+link.define QUESTION_CONCERNS_REQUIREMENT SecurityOpenQuestion SecurityRequirement questionConcernsRequirementId reason:string:optional
+link.define REINFORCES_CONSTRAINT Decision Constraint reinforcesConstraintId reason:string:optional
+link.define REQUIREMENT_ADDRESSES_THREAT SecurityRequirement Threat requirementAddressesThreatId reason:string:optional
+link.define REQUIREMENT_APPLIES_TO_BOUNDARY SecurityRequirement TrustBoundary requirementAppliesToBoundaryId reason:string:optional
+link.define REQUIREMENT_REQUIRES_CONTROL SecurityRequirement SecurityControl requirementRequiresControlId reason:string:optional
+link.define REQUIRES_TEST_SURFACE ImplementationArea TestSurface requiresTestSurfaceId reason:string:optional
+link.define ROADMAP_DEPENDS_ON RoadmapItem RoadmapItem roadmapDependsOnId reason:string:optional
+link.define SECURITY_DECISION_DOCUMENTED_BY SecurityDecision Doc securityDecisionDocumentedById reason:string:optional
+link.define SLICE_ADDRESSES_SECURITY_REQUIREMENT WorkSlice SecurityRequirement sliceAddressesSecurityRequirementId reason:string:optional
+link.define SLICE_DEPENDS_ON WorkSlice WorkSlice sliceDependsOnId reason:string:optional
+link.define SLICE_HAS_OPEN_QUESTION WorkSlice OpenQuestion sliceHasOpenQuestionId reason:string:optional
+link.define SLICE_HAS_RISK WorkSlice Risk sliceHasRiskId reason:string:optional
+link.define SLICE_HAS_SECURITY_QUESTION WorkSlice SecurityOpenQuestion sliceHasSecurityQuestionId reason:string:optional
+link.define SLICE_TARGETS_SECURITY_CONTROL WorkSlice SecurityControl sliceTargetsSecurityControlId reason:string:optional
+link.define THREAT_TARGETS_BOUNDARY Threat TrustBoundary threatTargetsBoundaryId reason:string:optional
 ```
 
 ## Domain guide
