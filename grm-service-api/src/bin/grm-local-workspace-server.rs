@@ -1,17 +1,22 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{env, fs, io};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 use grm_service_api::{
-    GrpcServerTlsOptions, GrpcWorkspaceService, SecurityPolicyReloader, ServiceSecurityConfig,
+    GrpcServerTlsOptions, GrpcWorkspaceService, SecurityAuditRetention, SecurityPolicyReloader,
+    ServiceSecurityConfig,
 };
 use tonic::transport::Server;
 
 const GRM_SERVICE_SECURITY_PROFILE_ENV: &str = "GRM_SERVICE_SECURITY_PROFILE";
 const GRM_SERVICE_SECURITY_CONFIG_ENV: &str = "GRM_SERVICE_SECURITY_CONFIG";
+const GRM_SERVICE_AUDIT_MAX_EVENTS_ENV: &str = "GRM_SERVICE_AUDIT_MAX_EVENTS";
+const GRM_SERVICE_AUDIT_MAX_BYTES_ENV: &str = "GRM_SERVICE_AUDIT_MAX_BYTES";
+const GRM_SERVICE_AUDIT_MAX_AGE_DAYS_ENV: &str = "GRM_SERVICE_AUDIT_MAX_AGE_DAYS";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,7 +28,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace_root = prepare_workspace_root(args.next().map(PathBuf::from))?;
 
     let security = service_security_config_from_env(|key| env::var_os(key))?
-        .with_durable_audit_store(&workspace_root)?;
+        .with_durable_audit_retention(
+            &workspace_root,
+            audit_retention_from_env(|key| env::var_os(key))?,
+        )?;
     security.validate_bind_addr(addr)?;
     // Taken after the durable audit store is selected so reloads are audited there.
     let reloader = security.policy_reloader();
@@ -119,6 +127,40 @@ fn service_security_config_from_env(
             ),
         )),
     }
+}
+
+/// How much audit history to keep. Unset values keep their default. An invalid value
+/// stops the service rather than silently keeping less evidence than asked for.
+fn audit_retention_from_env(
+    getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> io::Result<SecurityAuditRetention> {
+    let positive = |key: &str| {
+        getenv(key)
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|value| value.trim().parse::<u32>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{key} must be a whole number from 1 to {}", u32::MAX),
+                        )
+                    })
+            })
+            .transpose()
+    };
+    let mut retention = SecurityAuditRetention::default();
+    if let Some(events) = positive(GRM_SERVICE_AUDIT_MAX_EVENTS_ENV)? {
+        retention.max_events = events as usize;
+    }
+    if let Some(bytes) = positive(GRM_SERVICE_AUDIT_MAX_BYTES_ENV)? {
+        retention.max_bytes = bytes as usize;
+    }
+    if let Some(days) = positive(GRM_SERVICE_AUDIT_MAX_AGE_DAYS_ENV)? {
+        retention.max_age = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+    }
+    Ok(retention)
 }
 
 fn prepare_workspace_root(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
@@ -314,6 +356,35 @@ mod tests {
         let public: SocketAddr = "0.0.0.0:50051".parse().unwrap();
 
         assert!(security.validate_bind_addr(public).is_ok());
+    }
+
+    #[test]
+    fn audit_retention_comes_from_the_environment_and_rejects_invalid_values() {
+        assert_eq!(
+            audit_retention_from_env(|_| None).unwrap(),
+            SecurityAuditRetention::default()
+        );
+
+        let retention = audit_retention_from_env(|key| match key {
+            GRM_SERVICE_AUDIT_MAX_EVENTS_ENV => Some("1000".into()),
+            GRM_SERVICE_AUDIT_MAX_AGE_DAYS_ENV => Some("7".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(retention.max_events, 1000);
+        assert_eq!(
+            retention.max_bytes,
+            SecurityAuditRetention::default().max_bytes
+        );
+        assert_eq!(retention.max_age, Duration::from_secs(7 * 24 * 60 * 60));
+
+        for invalid in ["0", "-1", "lots", ""] {
+            let error = audit_retention_from_env(|key| {
+                (key == GRM_SERVICE_AUDIT_MAX_EVENTS_ENV).then_some(invalid.into())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+        }
     }
 
     #[test]

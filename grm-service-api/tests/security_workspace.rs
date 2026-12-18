@@ -3324,6 +3324,140 @@ async fn durable_sink_failures_preserve_profile_specific_enforcement() {
     server.await.unwrap().unwrap();
 }
 
+fn instrumented_audit_store(
+    root: &std::path::Path,
+    max_events: usize,
+) -> (Arc<DurableSecurityAuditStore>, AuditStoreInstrumentation) {
+    let hooks = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        root,
+        max_events,
+        1024 * 1024,
+        Duration::from_secs(3600),
+        hooks.clone(),
+    )
+    .unwrap();
+    (Arc::new(store), hooks)
+}
+
+#[tokio::test]
+async fn secured_request_waits_for_the_audit_disk_at_most_twice_even_when_the_log_is_full() {
+    const MAX_EVENTS: usize = 80;
+    const REQUESTS: u64 = 100;
+    let temp = tempfile::tempdir().unwrap();
+    let (store, hooks) = instrumented_audit_store(temp.path(), MAX_EVENTS);
+    let (mut client, shutdown, server) =
+        start_service(secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(store)).await;
+    let handle = create_workspace(&mut client).await;
+    let before = hooks.stats();
+    for _ in 0..REQUESTS {
+        summary(&mut client, &handle).await.unwrap();
+    }
+    let after = hooks.stats();
+    let records = after.audit_log_writes - before.audit_log_writes;
+    assert_eq!(records, REQUESTS * 7);
+    assert!(after.audit_log_syncs - before.audit_log_syncs <= REQUESTS * 2);
+    // Trimming and reserving identifiers are shared by many requests.
+    assert!(after.compactions > before.compactions, "the log was full");
+    assert!(after.compactions - before.compactions <= records / (MAX_EVENTS as u64 / 4));
+    assert!(
+        after.metadata_replacements - before.metadata_replacements
+            <= records.div_ceil(64) + REQUESTS.div_ceil(64)
+    );
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_request_that_ends_early_still_leaves_its_audit_records_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, hooks) = instrumented_audit_store(temp.path(), 1000);
+    let (mut client, shutdown, server) =
+        start_service(secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(store.clone()))
+            .await;
+    // Allowed by policy but unknown, so the request ends right after authorization.
+    let missing = proto::WorkspaceHandle {
+        id: "missing-workspace".into(),
+    };
+    let error = summary(&mut client, &missing).await.unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
+    let events = store.retained_events();
+    assert_eq!(
+        stages(&events.iter().collect::<Vec<_>>()),
+        [
+            SecurityAuditStage::Attempt,
+            SecurityAuditStage::Authentication,
+            SecurityAuditStage::Authorization,
+        ]
+    );
+    let synced = hooks.stats().audit_log_syncs;
+    assert_eq!(synced, 1);
+    store.sync().unwrap();
+    assert_eq!(hooks.stats().audit_log_syncs, synced, "nothing was left");
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn secured_effect_does_not_run_when_its_audit_records_cannot_reach_the_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, hooks) = instrumented_audit_store(temp.path(), 1000);
+    let (mut client, shutdown, server) =
+        start_service(secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(store.clone()))
+            .await;
+    let handle = create_workspace(&mut client).await;
+    let define = || {
+        proto::runtime_request::Request::DefineNode(proto::DefineNodeRequest {
+            name: "Audited".into(),
+            id_field: "auditedId".into(),
+            fields: vec![],
+        })
+    };
+
+    // The first sync of a request is the one before its effect.
+    hooks.fail_next(AuditStoreFailurePoint::AuditLogSync);
+    let error = execute(&mut client, &handle, define()).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    let failed = store.retained_events().last().unwrap().request_id;
+
+    // The next request repairs the store and defines the model.
+    execute(&mut client, &handle, define()).await.unwrap();
+    assert_eq!(store.health(), SecurityAuditSinkHealth::Healthy);
+    let events = store.retained_events();
+    let failed = events
+        .iter()
+        .filter(|event| event.request_id == failed)
+        .collect::<Vec<_>>();
+    assert!(!failed.is_empty());
+    assert!(!stages(&failed).contains(&SecurityAuditStage::Runtime));
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_transient_audit_failure_after_an_effect_is_itself_recorded() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, hooks) = instrumented_audit_store(temp.path(), 1000);
+    let failing = Arc::new(FailDurableAfter {
+        store: store.as_ref().clone(),
+        hooks,
+        fail_after: 4,
+        appends: AtomicUsize::new(0),
+        failed_once: AtomicBool::new(false),
+    });
+    let (mut client, shutdown, server) =
+        start_service(secured_with_policy(Arc::new(AllowPolicy)).with_audit_sink(failing)).await;
+    create_workspace(&mut client).await;
+    assert!(
+        store
+            .retained_events()
+            .iter()
+            .any(|event| event.reason == SecurityAuditReason::SinkUnavailable)
+    );
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn persistent_durable_recovery_failure_keeps_secured_effects_blocked() {
     let temp = tempfile::tempdir().unwrap();

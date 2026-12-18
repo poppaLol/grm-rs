@@ -30,8 +30,8 @@ use tonic::{Request, Response, Status};
 mod audit_store;
 pub use audit_store::{
     AuditStoreFailurePoint, AuditStoreInstrumentation, AuditStoreIoStats,
-    DurableSecurityAuditStore, SecurityAuditStoreOpenError, SecurityAuditStoreOpenState,
-    SecurityAuditStoreRecovery,
+    DurableSecurityAuditStore, SecurityAuditRetention, SecurityAuditStoreOpenError,
+    SecurityAuditStoreOpenState, SecurityAuditStoreRecovery,
 };
 
 #[allow(warnings)]
@@ -1696,7 +1696,20 @@ pub enum SecurityAuditSinkHealth {
 }
 
 pub trait SecurityAuditSink: Send + Sync {
+    /// Accept one record. A durable sink returns only once this record, and every
+    /// record it accepted before it, is on disk.
     fn append(&self, event: SecurityAuditEvent) -> Result<(), SecurityAuditSinkError>;
+
+    /// Accept one record that a later `append` or `sync` makes durable. Records of one
+    /// request that are only needed together can then share one wait for the disk.
+    fn append_unsynced(&self, event: SecurityAuditEvent) -> Result<(), SecurityAuditSinkError> {
+        self.append(event)
+    }
+
+    /// Make every record accepted so far durable.
+    fn sync(&self) -> Result<(), SecurityAuditSinkError> {
+        Ok(())
+    }
 
     fn allocate_request_id(&self) -> Result<u64, SecurityAuditSinkError> {
         Ok(0)
@@ -1716,6 +1729,17 @@ pub trait SecurityAuditSink: Send + Sync {
 
     fn retained_events(&self) -> Vec<SecurityAuditEvent> {
         Vec::new()
+    }
+
+    fn retained_event_count(&self) -> usize {
+        self.retained_events().len()
+    }
+
+    /// The newest `limit` records, oldest first.
+    fn recent_events(&self, limit: usize) -> Vec<SecurityAuditEvent> {
+        let mut events = self.retained_events();
+        events.drain(..events.len().saturating_sub(limit));
+        events
     }
 
     fn retained_bytes(&self) -> usize {
@@ -2872,9 +2896,19 @@ impl ServiceSecurityConfig {
         self,
         service_root: impl AsRef<Path>,
     ) -> Result<Self, SecurityAuditStoreOpenError> {
+        self.with_durable_audit_retention(service_root, SecurityAuditRetention::default())
+    }
+
+    /// Like [`Self::with_durable_audit_store`], keeping the given amount of history.
+    pub fn with_durable_audit_retention(
+        self,
+        service_root: impl AsRef<Path>,
+        retention: SecurityAuditRetention,
+    ) -> Result<Self, SecurityAuditStoreOpenError> {
         Ok(
-            self.with_audit_sink(Arc::new(DurableSecurityAuditStore::open_default(
+            self.with_audit_sink(Arc::new(DurableSecurityAuditStore::open_with_retention(
                 service_root,
+                retention,
             )?)),
         )
     }
@@ -3380,13 +3414,11 @@ impl GrpcWorkspaceService {
         &self,
         include_recent_events: bool,
     ) -> proto::SecurityAuditStatusResponse {
-        let events = self.security.audit_sink.retained_events();
         let recent_events = if include_recent_events {
-            events
+            self.security
+                .audit_sink
+                .recent_events(25)
                 .iter()
-                .rev()
-                .take(25)
-                .rev()
                 .map(security_audit_event_summary)
                 .collect::<Vec<_>>()
         } else {
@@ -3402,7 +3434,7 @@ impl GrpcWorkspaceService {
             mandatory_audit_available: self.security.profile == ServiceSecurityProfile::Secured
                 && sink_health == SecurityAuditSinkHealth::Healthy
                 && !self.audit_degraded.load(Ordering::Acquire),
-            retained_event_count: events.len() as u64,
+            retained_event_count: self.security.audit_sink.retained_event_count() as u64,
             recent_event_count: recent_events.len() as u64,
             retention_max_events: retention_max_events as u64,
             retention_max_bytes: retention_max_bytes as u64,
@@ -3445,6 +3477,12 @@ impl GrpcWorkspaceService {
             service_identity: "grm-local-workspace-service".into(),
             mode,
             authoritative_persistence: Arc::new(AtomicBool::new(authoritative_persistence)),
+            unsynced: UnsyncedAudit {
+                pending: AtomicBool::new(false),
+                sink: self.security.audit_sink.clone(),
+                degraded: (mode == SecurityAuditMode::Mandatory)
+                    .then(|| self.audit_degraded.clone()),
+            },
             transport_peer: SecurityAuditTransportPeer {
                 remote_address_present: false,
                 client_certificate_present: false,
@@ -3457,10 +3495,31 @@ impl GrpcWorkspaceService {
         })
     }
 
+    /// Record an event and wait until it, and everything this request recorded before
+    /// it, is durable. Needed before an effect and before a response.
     fn audit_append(
         &self,
         request: &SecurityAuditRequest,
+        event: SecurityAuditEvent,
+    ) -> Result<(), SecurityEnforcementError> {
+        self.audit_record(request, event, true)
+    }
+
+    /// Record an event that a later `audit_append` of the same request makes durable.
+    /// If the request ends first, dropping it does.
+    fn audit_append_unsynced(
+        &self,
+        request: &SecurityAuditRequest,
+        event: SecurityAuditEvent,
+    ) -> Result<(), SecurityEnforcementError> {
+        self.audit_record(request, event, false)
+    }
+
+    fn audit_record(
+        &self,
+        request: &SecurityAuditRequest,
         mut event: SecurityAuditEvent,
+        durable: bool,
     ) -> Result<(), SecurityEnforcementError> {
         if !request.authoritative_persistence.load(Ordering::Acquire) {
             return Ok(());
@@ -3486,8 +3545,16 @@ impl GrpcWorkspaceService {
         } else {
             sequence
         };
-        match self.security.audit_sink.append(event) {
-            Ok(()) => Ok(()),
+        let recorded = if durable {
+            self.security.audit_sink.append(event)
+        } else {
+            self.security.audit_sink.append_unsynced(event)
+        };
+        match recorded {
+            Ok(()) => {
+                request.unsynced.pending.store(!durable, Ordering::Release);
+                Ok(())
+            }
             Err(_) if request.mode == SecurityAuditMode::BestEffort => {
                 self.record_best_effort_audit_failure();
                 request
@@ -3503,10 +3570,20 @@ impl GrpcWorkspaceService {
     }
 
     fn audit_append_post_effect(&self, request: &SecurityAuditRequest, event: SecurityAuditEvent) {
-        if self.audit_append(request, event).is_err()
-            && request.mode == SecurityAuditMode::Mandatory
-        {
+        let recorded = self.audit_append(request, event);
+        self.audit_check_post_effect(request, recorded);
+    }
+
+    fn audit_check_post_effect(
+        &self,
+        request: &SecurityAuditRequest,
+        recorded: Result<(), SecurityEnforcementError>,
+    ) {
+        if recorded.is_err() && request.mode == SecurityAuditMode::Mandatory {
             self.audit_degraded.store(true, Ordering::Release);
+            // The sink may accept nothing more until it has recovered. The service stays
+            // degraded either way, so the next request checks again.
+            let _ = self.security.audit_sink.try_recover();
             let emergency = self.audit_event(
                 request,
                 SecurityAuditStage::Delivery,
@@ -3572,12 +3649,32 @@ impl GrpcWorkspaceService {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Makes a request's remaining audit records durable when the request ends early, for
+/// example because the client went away.
+struct UnsyncedAudit {
+    pending: AtomicBool,
+    sink: Arc<dyn SecurityAuditSink>,
+    /// Set when the records could not be saved and the profile requires them.
+    degraded: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for UnsyncedAudit {
+    fn drop(&mut self) {
+        if *self.pending.get_mut()
+            && self.sink.sync().is_err()
+            && let Some(degraded) = &self.degraded
+        {
+            degraded.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct SecurityAuditRequest {
     request_id: u64,
     service_identity: String,
     mode: SecurityAuditMode,
     authoritative_persistence: Arc<AtomicBool>,
+    unsynced: UnsyncedAudit,
     transport_peer: SecurityAuditTransportPeer,
     authenticated_principal: Option<SecurityAuditPrincipal>,
     asserted_actor: Option<SecurityAuditActorAssertion>,
@@ -3765,7 +3862,7 @@ fn audit_authorization_decision(
     decision: AuthorizationDecision,
 ) -> Result<(), SecurityEnforcementError> {
     match decision {
-        AuthorizationDecision::Allow { reason } => service.audit_append(
+        AuthorizationDecision::Allow { reason } => service.audit_append_unsynced(
             request,
             service.audit_event(
                 request,
@@ -3812,7 +3909,8 @@ fn audit_runtime_success(service: &GrpcWorkspaceService, request: &SecurityAudit
         SecurityAuditReason::RuntimeSucceeded,
     );
     event.runtime_outcome = SecurityAuditRuntimeOutcome::Succeeded;
-    service.audit_append_post_effect(request, event);
+    let recorded = service.audit_append_unsynced(request, event);
+    service.audit_check_post_effect(request, recorded);
 }
 
 fn audit_runtime_failure(
@@ -3849,7 +3947,8 @@ fn audit_durability(
         reason,
     );
     event.durability_outcome = durability;
-    service.audit_append_post_effect(request, event);
+    let recorded = service.audit_append_unsynced(request, event);
+    service.audit_check_post_effect(request, recorded);
 }
 
 fn audit_delivery_handoff(service: &GrpcWorkspaceService, request: &SecurityAuditRequest) {
@@ -3923,7 +4022,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.transport_peer = audit_transport_peer(&transport_peer_from_request(&request));
         self.ensure_mandatory_audit_available()
             .map_err(security_status)?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -3947,7 +4046,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         .map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Authentication, error)
         })?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -3990,7 +4089,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.transport_peer = audit_transport_peer(&transport_peer_from_request(&request));
         self.ensure_mandatory_audit_available()
             .map_err(security_status)?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4014,7 +4113,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         .map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Authentication, error)
         })?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4092,7 +4191,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.transport_peer = audit_transport_peer(&transport_peer_from_request(&request));
         self.ensure_mandatory_audit_available()
             .map_err(security_status)?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4116,7 +4215,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         .map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Authentication, error)
         })?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4201,7 +4300,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.transport_peer = audit_transport_peer(&transport_peer_from_request(&request));
         self.ensure_mandatory_audit_available()
             .map_err(security_status)?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4225,7 +4324,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         .map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Authentication, error)
         })?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4348,7 +4447,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.transport_peer = audit_transport_peer(&transport_peer_from_request(&request));
         self.ensure_mandatory_audit_available()
             .map_err(security_status)?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,
@@ -4372,7 +4471,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         .map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Authentication, error)
         })?;
-        self.audit_append(
+        self.audit_append_unsynced(
             &audit,
             self.audit_event(
                 &audit,

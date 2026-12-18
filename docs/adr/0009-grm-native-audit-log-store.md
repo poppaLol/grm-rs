@@ -4,6 +4,9 @@ Status: Accepted
 
 Date: 2026-07-07
 
+Amended: 2026-12-17 (when records are synced, how they are trimmed, and how much
+history is kept)
+
 ## Context
 
 [ADR 0008](0008-bounded-authoritative-security-audit.md) accepts a
@@ -103,7 +106,23 @@ acceptance": the complete versioned record and newline are written,
 the audit directory. Initialization likewise syncs the metadata file, its
 audit-directory entry, and a newly created audit-directory entry through the
 service root. `append` returns `Ok` only after the operations required for that
-append succeed.
+append succeed, for its own record and for every record written before it.
+
+A request's records are durable before its effect runs, and again before its
+response is returned. Records in between share those two waits: they are written
+straight away with `append_unsynced` and synced with the next `append`. A request
+that ends early, for example because the client went away, syncs what it wrote as it
+ends. An ordinary request therefore waits for the disk twice, instead of at least
+three times for each of its seven records.
+
+A process crash loses nothing that was written. A power or operating-system failure
+can lose the outcome records of a request that was still running. Its earlier
+records remain, and an effect with no recorded outcome must be read as unknown.
+
+After a failed write or sync the store accepts nothing until it has recovered, so a
+new record never follows a partial one. After a failed sync, recovery writes the
+records to a new file, because a later sync of the same file could report success
+without having saved them. The start of the next request attempts this recovery.
 
 Metadata contains a random 128-bit hexadecimal store-generation ID. Normal
 reopen recovers it; a newly initialized store receives another ID; malformed,
@@ -118,17 +137,18 @@ one atomic metadata replacement. A range is atomically replaced and
 directory-synced before any identifier in it is issued, so a crash may lose at
 most 64 identifiers per counter at a reservation boundary but cannot reuse an
 issued identifier. Accepted high-water fields advance only after the event
-record is durable. Recovery validates ordering, starts above the durable range
+record is durable. They are saved with the next range reservation or recovery, not
+for every record: the log itself shows what was accepted, and recovery uses the
+higher of the two. Recovery validates ordering, starts above the durable range
 ceilings even when compaction removed older records, detects exhaustion, and
 continues service sequence strictly above recovered history.
 
 For a seven-stage request starting with empty reservation ranges, the original
 per-identifier design required 22 metadata replacements: one request-ID
 reservation, fourteen separate event/sequence reservations, and seven accepted
-high-water updates. The bounded combined-range design requires nine: one
-request range, one combined event/sequence range, and seven accepted updates.
-Within an existing range it requires only the seven accepted updates. Event
-file and directory acceptance synchronization is unchanged.
+high-water updates. The bounded combined-range design requires two: one request
+range and one combined event/sequence range. Within an existing range it requires
+none.
 
 The implementation should preserve the existing local append-log recovery
 discipline unless a stronger format is introduced:
@@ -193,7 +213,14 @@ replace the authoritative audit log without a separate decision.
 
 Events are immutable while retained and ordinary acceptance appends complete
 records. Count, serialized retained bytes, age, and individual record size are
-finite. When retention removes an event, the store writes the retained suffix
+finite. The local service binary keeps up to 50,000 records, 64 MiB and 30 days by
+default, about 7,000 ordinary requests, and operators can change each limit. Going
+over the count or byte limit removes the oldest quarter, so one rewrite of the log
+makes room for many records. A record may stay up to an hour past its maximum age
+for the same reason, and longer while no requests arrive. Opening the store applies
+the exact limits, and a log written under a higher limit still opens.
+
+When retention removes an event, the store writes the retained suffix
 to a temporary file, syncs it, atomically renames it over the active log, and
 syncs the audit directory. Only then is compaction committed. Failure before
 rename leaves the previous valid log; failure after rename but before directory

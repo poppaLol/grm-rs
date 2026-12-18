@@ -313,7 +313,7 @@ fn counter_ranges_combine_identity_reservation_and_reduce_metadata_churn() {
 }
 
 #[test]
-fn representative_seven_stage_request_uses_nine_metadata_replacements() {
+fn seven_stage_request_waits_for_the_disk_once_before_and_once_after_its_effect() {
     let temp = tempfile::tempdir().unwrap();
     let instrumentation = AuditStoreInstrumentation::default();
     let store = DurableSecurityAuditStore::open_with_instrumentation(
@@ -335,12 +335,205 @@ fn representative_seven_stage_request_uses_nine_metadata_replacements() {
         SecurityAuditStage::Durability,
         SecurityAuditStage::Delivery,
     ] {
-        store.append(event(&store, request_id, stage)).unwrap();
+        let event = event(&store, request_id, stage);
+        if matches!(
+            stage,
+            SecurityAuditStage::Admission | SecurityAuditStage::Delivery
+        ) {
+            store.append(event).unwrap();
+        } else {
+            store.append_unsynced(event).unwrap();
+        }
     }
     let stats = instrumentation.stats();
-    assert_eq!(stats.metadata_replacements - baseline, 9);
+    // One range of request IDs and one of event IDs; accepting records needs none.
+    assert_eq!(stats.metadata_replacements - baseline, 2);
     assert_eq!(stats.audit_log_writes, 7);
-    assert_eq!(stats.audit_log_syncs, 7);
+    assert_eq!(stats.audit_log_syncs, 2);
+
+    store.sync().unwrap();
+    assert_eq!(
+        instrumentation.stats().audit_log_syncs,
+        2,
+        "nothing was left to sync"
+    );
+    drop(store);
+    let reopened = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert_eq!(reopened.retained_events().len(), 7);
+}
+
+#[test]
+fn a_full_log_is_trimmed_for_many_records_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let instrumentation = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        100,
+        1024 * 1024,
+        Duration::from_secs(3600),
+        instrumentation.clone(),
+    )
+    .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    for _ in 0..400 {
+        let event = event(&store, request_id, SecurityAuditStage::Attempt);
+        let newest = event.event_id;
+        store.append_unsynced(event).unwrap();
+        assert!(store.retained_events().len() <= 100);
+        assert_eq!(store.recent_events(1)[0].event_id, newest);
+    }
+    // Each trim makes room for 25 more records.
+    assert_eq!(instrumentation.stats().compactions, 12);
+    let retained = store.retained_events();
+    assert!(retained.len() >= 75);
+    assert_eq!(store.retained_event_count(), retained.len());
+    assert_eq!(store.recent_events(3), retained[retained.len() - 3..]);
+    drop(store);
+
+    let reopened = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert_eq!(reopened.retained_events(), retained);
+}
+
+#[test]
+fn a_record_stays_a_little_past_its_maximum_age_so_expiry_is_also_batched() {
+    let hour = Duration::from_secs(3600);
+    let temp = tempfile::tempdir().unwrap();
+    let store = DurableSecurityAuditStore::open(temp.path(), 32, 64 * 1024, hour).unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    let aged = |minutes: u64| {
+        let mut event = event(&store, request_id, SecurityAuditStage::Attempt);
+        event.timestamp = SystemTime::now() - Duration::from_secs(minutes * 60);
+        event
+    };
+    store.append(aged(70)).unwrap();
+    store.append(aged(65)).unwrap();
+    store.append(aged(30)).unwrap();
+    assert_eq!(store.retained_events().len(), 3);
+    drop(store);
+
+    // Opening the store applies the exact limit.
+    let store = DurableSecurityAuditStore::open(temp.path(), 32, 64 * 1024, hour).unwrap();
+    assert_eq!(store.retained_events().len(), 1);
+    drop(store);
+
+    // Past the delay, the next record trims it.
+    let temp = tempfile::tempdir().unwrap();
+    let store = DurableSecurityAuditStore::open(temp.path(), 32, 64 * 1024, hour).unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    for minutes in [80, 65, 30] {
+        let mut aged = event(&store, request_id, SecurityAuditStage::Attempt);
+        aged.timestamp = SystemTime::now() - Duration::from_secs(minutes * 60);
+        store.append(aged).unwrap();
+    }
+    assert_eq!(store.retained_events().len(), 2);
+}
+
+#[test]
+fn a_log_written_under_a_higher_limit_opens_after_the_limit_is_lowered() {
+    let temp = tempfile::tempdir().unwrap();
+    let store =
+        DurableSecurityAuditStore::open(temp.path(), 100, 1024 * 1024, Duration::from_secs(3600))
+            .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    for _ in 0..60 {
+        store
+            .append_unsynced(event(&store, request_id, SecurityAuditStage::Attempt))
+            .unwrap();
+    }
+    let before = store.retained_events();
+    let log = store.audit_directory().join("security-audit.log");
+    drop(store);
+    let limit = 8 * 1024;
+    assert!(fs::metadata(&log).unwrap().len() > 3 * limit as u64);
+
+    let store = DurableSecurityAuditStore::open(temp.path(), 100, limit, Duration::from_secs(3600))
+        .unwrap();
+    let after = store.retained_events();
+    assert!(!after.is_empty());
+    assert_eq!(after, before[before.len() - after.len()..]);
+    assert!(fs::metadata(&log).unwrap().len() <= limit as u64);
+}
+
+#[test]
+fn nothing_is_accepted_after_a_failed_write_until_the_log_is_repaired() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        32,
+        64 * 1024,
+        Duration::from_secs(3600),
+        hooks.clone(),
+    )
+    .unwrap();
+    let first = store.allocate_request_id().unwrap();
+    store
+        .append(event(&store, first, SecurityAuditStage::Attempt))
+        .unwrap();
+    // A write that stopped half way.
+    hooks.fail_next(AuditStoreFailurePoint::AuditLogWrite);
+    assert!(
+        store
+            .append_unsynced(event(&store, first, SecurityAuditStage::Authentication))
+            .is_err()
+    );
+    let log = store.audit_directory().join("security-audit.log");
+    OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"{\"version\":1,\"store_gen")
+        .unwrap();
+    assert!(
+        store
+            .append(event(&store, first, SecurityAuditStage::Authentication))
+            .is_err(),
+        "a record after a partial one would make the log unreadable"
+    );
+    assert!(store.sync().is_err());
+
+    // The next request repairs the log first.
+    let second = store.allocate_request_id().unwrap();
+    store
+        .append(event(&store, second, SecurityAuditStage::Attempt))
+        .unwrap();
+    assert_eq!(store.health(), SecurityAuditSinkHealth::Healthy);
+    drop(store);
+    let reopened = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert!(!reopened.recovery().ignored_torn_final_record);
+    assert_eq!(
+        reopened
+            .retained_events()
+            .iter()
+            .map(|event| event.request_id)
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+}
+
+#[test]
+fn records_waiting_for_a_failed_sync_are_rewritten_to_a_new_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        32,
+        64 * 1024,
+        Duration::from_secs(3600),
+        hooks.clone(),
+    )
+    .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    store
+        .append_unsynced(event(&store, request_id, SecurityAuditStage::Attempt))
+        .unwrap();
+    hooks.fail_next(AuditStoreFailurePoint::AuditLogSync);
+    assert!(store.sync().is_err());
+    assert_eq!(hooks.stats().compactions, 0);
+    store.try_recover().unwrap();
+    // Syncing the same file again could report success without saving anything.
+    assert_eq!(hooks.stats().compactions, 1);
+    assert_eq!(store.retained_events().len(), 1);
 }
 
 #[test]
@@ -858,9 +1051,19 @@ fn recovery_syncs_complete_unaccepted_record_and_advances_accepted_high_water() 
 
 #[test]
 fn recovery_log_or_metadata_sync_failure_remains_degraded() {
-    for point in [
-        AuditStoreFailurePoint::RecoveryLogSync,
-        AuditStoreFailurePoint::MetadataTempSync,
+    for (failure, point) in [
+        (
+            AuditStoreFailurePoint::AuditLogWrite,
+            AuditStoreFailurePoint::RecoveryLogSync,
+        ),
+        (
+            AuditStoreFailurePoint::AuditLogSync,
+            AuditStoreFailurePoint::CompactionSync,
+        ),
+        (
+            AuditStoreFailurePoint::AuditLogSync,
+            AuditStoreFailurePoint::MetadataTempSync,
+        ),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let hooks = AuditStoreInstrumentation::default();
@@ -873,7 +1076,10 @@ fn recovery_log_or_metadata_sync_failure_remains_degraded() {
         )
         .unwrap();
         let request_id = store.allocate_request_id().unwrap();
-        hooks.fail_next(AuditStoreFailurePoint::AuditLogSync);
+        store
+            .append(event(&store, request_id, SecurityAuditStage::Attempt))
+            .unwrap();
+        hooks.fail_next(failure);
         assert!(
             store
                 .append(event(&store, request_id, SecurityAuditStage::Attempt))

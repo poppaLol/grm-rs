@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcServerTlsOptions, GrpcWorkspaceClient,
-    GrpcWorkspaceMode, GrpcWorkspaceService,
+    GrpcWorkspaceMode, GrpcWorkspaceService, ServiceSecurityConfig,
+    certificate_fingerprint_from_pem_or_der,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -18,6 +19,9 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
+
+/// The one workspace the secured benchmark's permission table grants.
+const SECURED_WORKSPACE: &str = "bench-secured";
 
 static WORKSPACE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -30,6 +34,9 @@ struct Dataset {
 enum TransportMode {
     Insecure,
     MutualTls,
+    /// Mutual TLS with the secured profile and its audit log on disk, as the service
+    /// binary runs it.
+    SecuredAudit,
 }
 
 impl TransportMode {
@@ -37,6 +44,7 @@ impl TransportMode {
         match self {
             Self::Insecure => "insecure",
             Self::MutualTls => "mtls",
+            Self::SecuredAudit => "secured_audit",
         }
     }
 
@@ -44,6 +52,7 @@ impl TransportMode {
         match self {
             Self::Insecure => "grm_local_grpc_insecure",
             Self::MutualTls => "grm_local_grpc_mtls",
+            Self::SecuredAudit => "grm_local_grpc_secured_audit",
         }
     }
 }
@@ -64,16 +73,20 @@ impl GrpcBenchServer {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let service = GrpcWorkspaceService::with_local_workspace_root(
-            root.path(),
-            grm_service_api::ServiceSecurityConfig::anonymous_local(),
-        )
-        .into_server();
+        let mut security = ServiceSecurityConfig::anonymous_local();
         let (certificates, server_tls, client_tls) = match transport {
             TransportMode::Insecure => (None, None, None),
-            TransportMode::MutualTls => {
+            TransportMode::MutualTls | TransportMode::SecuredAudit => {
                 let certificates = tempfile::tempdir().unwrap();
                 let tls = generate_mutual_tls_material(certificates.path());
+                if matches!(transport, TransportMode::SecuredAudit) {
+                    let config = certificates.path().join("security.json");
+                    write_security_config(&config, &tls.client_cert);
+                    security = ServiceSecurityConfig::secured_from_config_file(&config)
+                        .unwrap()
+                        .with_durable_audit_store(root.path())
+                        .unwrap();
+                }
                 (
                     Some(certificates),
                     Some(
@@ -90,6 +103,8 @@ impl GrpcBenchServer {
                 )
             }
         };
+        let service =
+            GrpcWorkspaceService::with_local_workspace_root(root.path(), security).into_server();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = rt.spawn(async move {
             let mut builder = Server::builder();
@@ -109,10 +124,10 @@ impl GrpcBenchServer {
             _certificates: certificates,
             endpoint: format!(
                 "{}://{addr}",
-                if matches!(transport, TransportMode::MutualTls) {
-                    "https"
-                } else {
+                if matches!(transport, TransportMode::Insecure) {
                     "http"
+                } else {
+                    "https"
                 }
             ),
             client_tls,
@@ -147,6 +162,66 @@ fn bench_local_grpc_workspace(c: &mut Criterion) {
             bench_transport_dataset(c, &rt, transport, rows);
         }
     }
+    bench_secured_audit(c, &rt, 250);
+}
+
+/// What one request costs with the secured profile and its audit log on disk. Every
+/// request waits for the disk here, so this covers one read and one write rather than
+/// each operation, and creates go into one growing workspace.
+fn bench_secured_audit(c: &mut Criterion, rt: &Runtime, rows: usize) {
+    let transport = TransportMode::SecuredAudit;
+    let function_prefix = transport.function_prefix();
+    let mut group = c.benchmark_group(format!(
+        "baseline_grpc_{}_{}",
+        transport.group_label(),
+        size_label(rows)
+    ));
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+
+    let server = GrpcBenchServer::start(rt, transport);
+    let mut client = rt.block_on(async {
+        let mut client = connect(
+            server.endpoint(),
+            SECURED_WORKSPACE.into(),
+            GrpcWorkspaceMode::Create,
+            server.client_tls(),
+        )
+        .await;
+        define_schema(&mut client).await;
+        populate(&mut client, &Dataset { rows }).await;
+        client
+    });
+    let find_request = grm_rs::NodeFindRequest {
+        model: "User".into(),
+        predicates: vec![predicate("name", json!(format!("user-{:06}", rows / 2)))],
+        ..Default::default()
+    };
+
+    group.bench_function(format!("{function_prefix}_node_find_name_eq"), |b| {
+        b.iter(|| {
+            black_box(
+                rt.block_on(client.find_nodes(find_request.clone()))
+                    .unwrap(),
+            )
+        });
+    });
+    group.bench_function(format!("{function_prefix}_create_node"), |b| {
+        b.iter(|| {
+            let request = grm_rs::NodeCreateRequest {
+                model: "User".into(),
+                props: [("name".into(), json!("created")), ("age".into(), json!(42))]
+                    .into_iter()
+                    .collect(),
+            };
+            black_box(rt.block_on(client.create_node(request)).unwrap())
+        });
+    });
+
+    group.finish();
+    rt.block_on(client.close()).unwrap();
+    server.stop(rt);
 }
 
 fn bench_transport_dataset(c: &mut Criterion, rt: &Runtime, transport: TransportMode, rows: usize) {
@@ -549,6 +624,48 @@ fn generate_client_cert(
     let cert = params.signed_by(&key, issuer).unwrap();
     fs::write(cert_path, cert.pem()).unwrap();
     fs::write(key_path, key.serialize_pem()).unwrap();
+}
+
+fn write_security_config(path: &Path, client_cert: &Path) {
+    let fingerprint =
+        certificate_fingerprint_from_pem_or_der(&fs::read(client_cert).unwrap()).unwrap();
+    let principal = json!({"issuer": "bench", "subject": "client"});
+    let permission =
+        |action: &str, kind: &str| json!({"action": action, "resource": {"kind": kind}});
+    let config = json!({
+        "certificate_mappings": [
+            {"fingerprint_sha256": fingerprint.as_hex(), "principal": principal}
+        ],
+        "permission_table": {
+            "version": "bench-v1",
+            "assignments": [
+                {
+                    "principal": principal,
+                    "scope": {"kind": "service"},
+                    "permissions": [permission("workspace.create", "service")]
+                },
+                {
+                    "principal": principal,
+                    "scope": {"kind": "workspace", "workspace": SECURED_WORKSPACE},
+                    "permissions": [
+                        permission("workspace.close", "workspace"),
+                        permission("schema.define", "any_node_model"),
+                        permission("schema.define", "any_edge_model"),
+                        permission("node.create", "any_node_model"),
+                        permission("node.read", "any_node_model"),
+                        permission("edge.create", "any_edge_model"),
+                        permission("query", "operation_family")
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(path, config.to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 async fn define_schema(client: &mut GrpcWorkspaceClient) {

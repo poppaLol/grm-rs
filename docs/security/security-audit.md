@@ -164,8 +164,16 @@ memory. Its authoritative representation is an ordered list of typed immutable
 `SecurityAuditEvent` records. Stable identifiers and service sequence carry
 correlation; graph relationships are optional rebuildable flight-deck projections.
 
-Acceptance writes one complete versioned record and newline, synchronizes the
-file, and synchronizes the audit directory when the log is first created.
+Acceptance writes one complete versioned record and newline, and synchronizes the
+audit directory when the log is first created. The file is synchronized before a
+request's effect runs and again before its response is returned, so an ordinary
+request waits for the disk twice. Losing power during a request can lose its outcome
+records, but not the record of who asked for what and whether it was allowed. Read an
+effect with no recorded outcome as unknown.
+
+After a failed write or sync, the store accepts nothing until it has repaired the
+log. The start of the next request attempts that.
+
 Initialization synchronizes generation metadata and newly created directory
 entries through the service root. A final unterminated record is ignored as a
 torn tail; a malformed complete record, unsupported version, conflicting
@@ -174,7 +182,7 @@ generation, or exhausted counter makes mandatory audit unavailable.
 The generation ID persists across normal restart. Request IDs reserve bounded
 ranges of 64; event IDs and service sequences reserve paired ranges of 64 in a
 single synchronized metadata replacement. Accepted high-water marks advance
-only after the event is durable. A crash can lose at most one reserved range
+only after the event is durable, and are saved with the next range or recovery. A crash can lose at most one reserved range
 per counter at a reservation boundary, but reopening starts above the durable
 range ceiling and cannot duplicate identity within one generation.
 
@@ -185,8 +193,27 @@ no further durable audit calls. Fallback identifiers are never written to the
 durable store. Mandatory secured audit continues to fail closed.
 
 Retention is finite by event count, serialized retained bytes, age, and maximum
-record size. When expiry removes events, the store atomically replaces the
-physical log with a synchronized retained suffix and syncs the directory.
+record size. The local service binary reads the limits at startup:
+
+| Variable | Default |
+| --- | --- |
+| `GRM_SERVICE_AUDIT_MAX_EVENTS` | 50,000 records |
+| `GRM_SERVICE_AUDIT_MAX_BYTES` | 67,108,864 (64 MiB); at most 1 GiB |
+| `GRM_SERVICE_AUDIT_MAX_AGE_DAYS` | 30 |
+
+An ordinary request writes seven records of about 1 KB each, so the default keeps
+about 7,000 requests. Whichever limit is reached first applies. Retained records are
+also held in memory. The service does not start with an invalid value.
+
+Going over the count or byte limit removes the oldest quarter at once. Expired
+records can stay up to an hour longer, or until the next request. When expiry removes
+events, the store atomically replaces the physical log with a synchronized retained
+suffix and syncs the directory.
+
+Versions before this limit was configurable refuse to open a log larger than about
+260 KB. Before going back to one, move the `audit` directory aside; the older version
+then starts a new log.
+
 Events are immutable while retained; ordinary writes append, while physical
 compaction may replace the file.
 
