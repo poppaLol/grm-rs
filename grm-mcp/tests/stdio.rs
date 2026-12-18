@@ -1,5 +1,10 @@
 use grm_rs::{DurabilityFormat, GraphBackend, Neo4jBackend, Neo4jConfig, SessionState};
-use grm_service_api::GrpcWorkspaceService;
+use grm_service_api::{
+    ApplicationAuthenticator, AuthenticationError, BoundedSecurityAuditSink, GrpcWorkspaceService,
+    Permission, PermissionAssignment, PermissionScope, PermissionTableConfig,
+    PermissionTablePolicy, Principal, ResourceSelector, SecurityAction, SecurityAuditStage,
+    ServiceSecurityConfig, TransportPeer,
+};
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, JsonObject, ListToolsResult, ReadResourceRequestParams, ResourceContents,
@@ -8,6 +13,7 @@ use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioC
 use serde_json::{Value, json};
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -219,13 +225,17 @@ async fn restartable_grpc_service(
     root: PathBuf,
     address: &str,
 ) -> (String, tokio::sync::oneshot::Sender<()>, JoinHandle<()>) {
+    restartable_grpc_service_with(root, address, ServiceSecurityConfig::anonymous_local()).await
+}
+
+async fn restartable_grpc_service_with(
+    root: PathBuf,
+    address: &str,
+    security: ServiceSecurityConfig,
+) -> (String, tokio::sync::oneshot::Sender<()>, JoinHandle<()>) {
     let listener = bind_with_retry(address).await;
     let address = listener.local_addr().unwrap();
-    let service = GrpcWorkspaceService::with_local_workspace_root(
-        root,
-        grm_service_api::ServiceSecurityConfig::anonymous_local(),
-    )
-    .into_server();
+    let service = GrpcWorkspaceService::with_local_workspace_root(root, security).into_server();
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         Server::builder()
@@ -344,6 +354,134 @@ async fn grpc_mcp_recovers_after_service_restart_without_replaying_transport_fai
     assert_eq!(schema["backend"]["connected"], true);
     assert!(other.schema_list().await.unwrap().node_models.is_empty());
     client.cancel().await.unwrap();
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn agent_principal() -> Principal {
+    Principal {
+        issuer: "agent".into(),
+        subject: "mcp".into(),
+        authentication_method: "test-fixture".into(),
+    }
+}
+
+struct AgentAuthenticator;
+
+impl ApplicationAuthenticator for AgentAuthenticator {
+    fn authenticate(
+        &self,
+        _transport_peer: &TransportPeer,
+        _metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<Option<Principal>, AuthenticationError> {
+        Ok(Some(agent_principal()))
+    }
+}
+
+/// A secured service where the agent may only use the workspaces named here.
+fn secured_for(workspaces: &[&str]) -> ServiceSecurityConfig {
+    let permission = |action, resource| Permission { action, resource };
+    let mut assignments = vec![PermissionAssignment {
+        principal: agent_principal(),
+        scope: PermissionScope::Service,
+        permissions: vec![permission(
+            SecurityAction::WorkspaceCreate,
+            ResourceSelector::Service,
+        )],
+    }];
+    assignments.extend(workspaces.iter().map(|workspace| PermissionAssignment {
+        principal: agent_principal(),
+        scope: PermissionScope::Workspace((*workspace).into()),
+        permissions: vec![
+            permission(SecurityAction::WorkspaceOpen, ResourceSelector::Workspace),
+            permission(
+                SecurityAction::WorkspaceInspect,
+                ResourceSelector::Workspace,
+            ),
+            permission(SecurityAction::SchemaInspect, ResourceSelector::Workspace),
+            permission(SecurityAction::SchemaDefine, ResourceSelector::AnyNodeModel),
+            permission(SecurityAction::NodeCreate, ResourceSelector::AnyNodeModel),
+        ],
+    }));
+    let policy = PermissionTablePolicy::new(PermissionTableConfig {
+        version: "test-policy-v1".into(),
+        assignments,
+    })
+    .unwrap();
+    ServiceSecurityConfig::secured()
+        .with_authenticator(Arc::new(AgentAuthenticator))
+        .with_policy(Arc::new(policy))
+}
+
+#[tokio::test]
+async fn grpc_mcp_recovers_after_a_secured_service_restarts() {
+    let temp = tempdir().unwrap();
+    let (endpoint, shutdown, task) = restartable_grpc_service_with(
+        temp.path().into(),
+        "127.0.0.1:0",
+        secured_for(&["secured-memory"]),
+    )
+    .await;
+    let address = endpoint.strip_prefix("http://").unwrap();
+    // One client reads first after the restart, the other writes first.
+    let reader = grpc_mcp_client(&endpoint, "secured-memory", "create").await;
+    let writer = grpc_mcp_client(&endpoint, "secured-memory", "open").await;
+    call(
+        &reader,
+        "grm_schema_define_node",
+        json!({
+            "name": "RecoveryRecord", "id_field": "recordId",
+            "fields": [{"name": "name", "type": "string", "required": true}]
+        }),
+    )
+    .await;
+    let record = |name: &str| json!({"model": "RecoveryRecord", "props": {"name": name}});
+    call(&writer, "grm_node_create", record("before")).await;
+
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("stop service")
+        .unwrap();
+    let (_, shutdown, task) = restartable_grpc_service_with(
+        temp.path().into(),
+        address,
+        secured_for(&["secured-memory"]),
+    )
+    .await;
+    assert_eq!(read_summary(&reader).await["nodes"]["total"], 1);
+    call(&writer, "grm_node_create", record("after")).await;
+    call(&reader, "grm_node_create", record("after too")).await;
+    assert_eq!(read_summary(&writer).await["nodes"]["total"], 3);
+
+    // After a restart that also removed the agent's rights, it is denied, and it
+    // asks only twice: once with the old handle and once to reopen.
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("stop service")
+        .unwrap();
+    let audit = BoundedSecurityAuditSink::default_local();
+    let (_, shutdown, task) = restartable_grpc_service_with(
+        temp.path().into(),
+        address,
+        secured_for(&[]).with_audit_sink(Arc::new(audit.clone())),
+    )
+    .await;
+    let error = call_error(&writer, "grm_node_create", record("not allowed")).await;
+    assert!(error.contains("authorization denied"), "{error}");
+    let attempts = audit
+        .retained_events()
+        .iter()
+        .filter(|event| event.stage == SecurityAuditStage::Attempt)
+        .count();
+    assert_eq!(attempts, 2);
+
+    reader.cancel().await.unwrap();
+    writer.cancel().await.unwrap();
     shutdown.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), task)
         .await

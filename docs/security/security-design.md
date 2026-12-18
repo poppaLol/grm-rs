@@ -693,9 +693,16 @@ accept an unresolved broad edge resource. Explicit anonymous-local mode retains
 the existing runtime behavior.
 
 For handle-backed execute and close operations, secured policy evaluation
-precedes public unknown-handle errors. A denied caller receives the same
-permission-denied response for existing and missing handles; an allowed caller
-may receive not-found after authorization.
+precedes public unknown-handle errors for every handle of the current service run.
+A denied caller receives the same permission-denied response for existing and
+missing handles; an allowed caller may receive not-found after authorization.
+
+A handle from another run, usually from before a restart, is answered with
+not-found after authentication and before authorization, so clients such as
+`grm-mcp` can reopen the workspace. The service recognises it from the run ID in
+the handle and does not consult the handles in use. Reopening is authorized as
+usual. The audit record is an admission error with reason `ScopeRejected`, not a
+denial.
 
 ## Implementation Sequence
 

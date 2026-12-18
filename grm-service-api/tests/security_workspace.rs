@@ -1282,6 +1282,187 @@ async fn authorized_unknown_handle_returns_not_found_after_policy_allows() {
     server.await.unwrap().unwrap();
 }
 
+/// Permissions a typical agent has on one workspace, and nothing else.
+fn one_workspace_table(principal: Principal, workspace: &str) -> ServiceSecurityConfig {
+    secured_with_table(
+        principal.clone(),
+        vec![
+            service_create_assignment(principal.clone()),
+            assignment(
+                principal,
+                PermissionScope::Workspace(workspace.into()),
+                vec![
+                    permission(SecurityAction::WorkspaceOpen, ResourceSelector::Workspace),
+                    permission(SecurityAction::WorkspaceClose, ResourceSelector::Workspace),
+                    permission(
+                        SecurityAction::WorkspaceInspect,
+                        ResourceSelector::Workspace,
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+fn local_workspace_create_request(id: &str) -> proto::WorkspaceCreateRequest {
+    proto::WorkspaceCreateRequest {
+        mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+        workspace: Some(proto::WorkspaceRef { id: id.into() }),
+        format: proto::DurabilityFormat::Binary as i32,
+    }
+}
+
+fn local_workspace_open_request(id: &str) -> proto::WorkspaceOpenRequest {
+    proto::WorkspaceOpenRequest {
+        snapshot: None,
+        workspace: Some(proto::WorkspaceRef { id: id.into() }),
+        format: proto::DurabilityFormat::Binary as i32,
+    }
+}
+
+#[tokio::test]
+async fn secured_handle_from_before_a_restart_is_reported_as_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = principal("agent");
+    let (mut client, shutdown, server) = start_local_service(
+        root.path(),
+        one_workspace_table(agent.clone(), "restart-memory"),
+    )
+    .await;
+    let before = client
+        .create_workspace(local_workspace_create_request("restart-memory"))
+        .await
+        .unwrap()
+        .into_inner()
+        .handle
+        .unwrap();
+    summary(&mut client, &before).await.unwrap();
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    let audit = BoundedSecurityAuditSink::default_local();
+    let (mut client, shutdown, server) = start_local_service(
+        root.path(),
+        one_workspace_table(agent, "restart-memory").with_audit_sink(Arc::new(audit.clone())),
+    )
+    .await;
+    // The answer is the same before and after this run has issued a handle of its
+    // own. The last id has the form used before handles named their run.
+    let mut current = None;
+    for _ in 0..2 {
+        for id in [
+            before.id.as_str(),
+            "workspace-00112233445566778899aabbccddeeff",
+        ] {
+            let stale = proto::WorkspaceHandle { id: id.into() };
+            let execute_error = summary(&mut client, &stale).await.unwrap_err();
+            let close_error = client
+                .close_workspace(proto::WorkspaceCloseRequest {
+                    handle: Some(stale),
+                })
+                .await
+                .unwrap_err();
+            for error in [execute_error, close_error] {
+                assert_eq!(error.code(), Code::NotFound);
+                // grm-mcp matches this message exactly before it reopens.
+                assert_eq!(error.message(), format!("unknown workspace handle '{id}'"));
+            }
+        }
+        current =
+            Some(opened_handle(&mut client, &local_workspace_open_request("restart-memory")).await);
+    }
+    summary(&mut client, &current.unwrap()).await.unwrap();
+
+    let events = audit.retained_events();
+    let rejected = events
+        .iter()
+        .filter(|event| event.reason == SecurityAuditReason::ScopeRejected)
+        .collect::<Vec<_>>();
+    assert_eq!(rejected.len(), 8);
+    for event in rejected {
+        assert_eq!(event.stage, SecurityAuditStage::Admission);
+        assert_eq!(event.decision, SecurityAuditDecision::Error);
+        assert_eq!(
+            event.authenticated_principal.as_ref().unwrap().issuer,
+            "test-agent"
+        );
+        assert_eq!(
+            event.runtime_outcome,
+            SecurityAuditRuntimeOutcome::NotReached
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| event.decision != SecurityAuditDecision::Deny),
+        "a stale handle is not a denial of access: {events:#?}"
+    );
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn secured_denial_hides_whether_a_current_handle_exists() {
+    // The caller can use its own workspace but has no rights on "other-memory".
+    let root = tempfile::tempdir().unwrap();
+    let agent = principal("agent");
+    let (mut client, shutdown, server) =
+        start_local_service(root.path(), one_workspace_table(agent, "own-memory")).await;
+    let mut created = Vec::new();
+    for id in ["own-memory", "other-memory"] {
+        created.push(
+            client
+                .create_workspace(local_workspace_create_request(id))
+                .await
+                .unwrap()
+                .into_inner()
+                .handle
+                .unwrap(),
+        );
+    }
+    let [own, inaccessible] = created.try_into().unwrap();
+    // Same form and same run as a real handle, but never issued.
+    let mut guessed = inaccessible.clone();
+    let last = guessed.id.pop().unwrap();
+    guessed.id.push(if last == '0' { '1' } else { '0' });
+
+    for handle in [inaccessible, guessed] {
+        let execute_error = summary(&mut client, &handle).await.unwrap_err();
+        let close_error = client
+            .close_workspace(proto::WorkspaceCloseRequest {
+                handle: Some(handle),
+            })
+            .await
+            .unwrap_err();
+        for error in [execute_error, close_error] {
+            assert_eq!(error.code(), Code::PermissionDenied);
+            assert_eq!(error.message(), "authorization denied");
+        }
+    }
+    summary(&mut client, &own).await.unwrap();
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unauthenticated_caller_learns_nothing_from_a_handle_of_another_run() {
+    let (mut client, shutdown, server) = start_service(ServiceSecurityConfig::secured()).await;
+    let error = summary(
+        &mut client,
+        &proto::WorkspaceHandle {
+            id: "workspace-00112233445566778899aabbccddeeff".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Unauthenticated);
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn denied_request_does_not_execute_or_mutate_graph_state() {
     let security = secured_with_policy(Arc::new(DenyActionPolicy(SecurityAction::NodeCreate)));

@@ -930,6 +930,19 @@ pub struct LocalWorkspaceSnapshotRequest {
     pub path: PathBuf,
 }
 
+const WORKSPACE_HANDLE_PREFIX: &str = "workspace-";
+
+fn random_hex<const BYTES: usize>() -> WorkspaceServiceResult<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; BYTES];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| {
+        WorkspaceServiceError::Runtime(grm_rs::GrmError::Backend(
+            "could not allocate workspace handle".into(),
+        ))
+    })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 #[derive(Default)]
 pub struct InProcessWorkspaceService {
     next_workspace_ref_id: u64,
@@ -944,6 +957,8 @@ pub struct InProcessWorkspaceService {
     keyed_writes: BTreeMap<String, VecDeque<KeyedWrite>>,
     local_snapshots: BTreeMap<String, LocalWorkspaceSnapshot>,
     local_workspace_root: Option<PathBuf>,
+    // Starts every handle this service run issues. Chosen with the first handle.
+    handle_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1279,22 +1294,33 @@ impl InProcessWorkspaceService {
     }
 
     fn next_workspace_handle(&mut self) -> WorkspaceServiceResult<WorkspaceHandle> {
-        use ring::rand::{SecureRandom, SystemRandom};
-        let mut bytes = [0u8; 16];
-        SystemRandom::new().fill(&mut bytes).map_err(|_| {
-            WorkspaceServiceError::Runtime(grm_rs::GrmError::Backend(
-                "could not allocate workspace handle".into(),
-            ))
-        })?;
+        let run_id = match &self.handle_run_id {
+            Some(run_id) => run_id.clone(),
+            None => self.handle_run_id.insert(random_hex::<8>()?).clone(),
+        };
         Ok(WorkspaceHandle {
-            id: format!(
-                "workspace-{}",
-                bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
+            id: format!("{WORKSPACE_HANDLE_PREFIX}{run_id}{}", random_hex::<16>()?),
         })
+    }
+
+    /// Whether a well-formed handle was issued by another run of the service,
+    /// usually the one before a restart.
+    ///
+    /// This looks only at the handle's own text, never at the handles in use. So
+    /// the answer can be given before authorization without revealing whether a
+    /// handle of this run exists.
+    fn is_handle_from_another_run(&self, handle: &WorkspaceHandle) -> bool {
+        handle
+            .id
+            .strip_prefix(WORKSPACE_HANDLE_PREFIX)
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && !self
+                        .handle_run_id
+                        .as_ref()
+                        .is_some_and(|run_id| id.starts_with(run_id))
+            })
     }
 
     fn next_workspace_ref(&mut self) -> WorkspaceRef {
@@ -3714,6 +3740,25 @@ fn audit_status_error(
     status
 }
 
+/// Tells an authenticated caller that a handle from before a restart is unknown, so
+/// its client can reopen the workspace, which is authorized as usual. Such a handle
+/// has no workspace to authorize against, so workspace-scoped permissions would
+/// otherwise deny it even to callers with access.
+fn reject_handle_from_another_run(
+    service: &GrpcWorkspaceService,
+    audit: &SecurityAuditRequest,
+    handle: WorkspaceHandle,
+) -> Status {
+    audit_status_error(
+        service,
+        audit,
+        SecurityAuditStage::Admission,
+        SecurityAuditDecision::Error,
+        SecurityAuditReason::ScopeRejected,
+        workspace_status(WorkspaceServiceError::UnknownWorkspaceHandle { handle }),
+    )
+}
+
 fn audit_authorization_decision(
     service: &GrpcWorkspaceService,
     request: &SecurityAuditRequest,
@@ -4222,6 +4267,9 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.operations = audit_operations(&operations).map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Admission, error)
         })?;
+        if service.is_handle_from_another_run(&request.handle) {
+            return Err(reject_handle_from_another_run(self, &audit, request.handle));
+        }
         let decision = self
             .authorize(
                 &policy,
@@ -4356,6 +4404,9 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         audit.operations = audit_operations(&operations).map_err(|error| {
             audit_security_error(self, &audit, SecurityAuditStage::Admission, error)
         })?;
+        if service.is_handle_from_another_run(&request.handle) {
+            return Err(reject_handle_from_another_run(self, &audit, request.handle));
+        }
         let decision = self
             .authorize(
                 &policy,

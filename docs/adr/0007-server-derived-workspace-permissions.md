@@ -118,6 +118,30 @@ only after authorization so denied callers cannot distinguish inaccessible
 from missing workspaces. Execute and close resolve their stable workspace scope
 from the managed handle and reauthorize on every RPC.
 
+A managed handle also identifies the service run that issued it. After
+authentication and before authorization, execute and close report a handle from
+another run as unknown, because it has no workspace to authorize against and the
+client must reopen. This is decided from the handle's text alone, so it reveals
+only that the current run did not issue the handle, never whether a handle of
+the current run exists.
+
+This is the only response given before authorization, and it is accepted on these
+terms (decided 2026-12-17):
+
+- it is given only to authenticated callers; an unauthenticated caller is
+  rejected first, as for every request;
+- nothing runs: the caller must reopen the workspace, and reopening is
+  authorized as usual;
+- a handle issued by the current run is still authorized first, and a denied
+  caller gets the same permission-denied response for existing and missing
+  handles;
+- the run ID is only a label telling runs apart, not a secret, and grants
+  nothing;
+- each such response is audited as an admission error with reason
+  `ScopeRejected`, so monitoring must watch those as well as denials; and
+- the rule must be reviewed before any multi-user or hosted deployment, where
+  telling callers that a restart happened may matter.
+
 Batch authorization requires permission for `BatchApply` and for every
 contained operation. Query, explain, profile, and traversal authorization
 requires permission for the wrapper action and all server-derived underlying
@@ -193,7 +217,9 @@ Public gRPC service integration tests must prove:
 - missing permission, missing policy, unsupported classification, load failure,
   and evaluation failure deny before effects;
 - asserted actor metadata and authentication method cannot grant permission;
-- denied execute and close operations do not disclose handle existence; and
+- denied execute and close operations do not disclose whether a handle of the
+  current service run exists, and a handle from another run is reported as unknown
+  only to authenticated callers; and
 - authorized operations still pass through runtime validation and durability
   checks.
 
