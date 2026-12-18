@@ -429,7 +429,7 @@ Implemented and tested controls currently include:
 - public service tests proving actor assertions and mTLS peer identity do not
   independently authorize access, and denied requests do not mutate state;
 - public service tests proving denied execute and close requests do not reveal
-  whether a workspace handle exists;
+  whether a workspace handle of the current service run exists;
 - server-authenticated TLS;
 - optional mutual TLS requiring a certificate signed by the configured client
   CA;
