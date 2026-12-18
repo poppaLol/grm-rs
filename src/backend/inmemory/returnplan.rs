@@ -56,10 +56,10 @@ impl ReturnPlan {
             }
             ReturnPlan::Rel { var } => {
                 for b in bindings {
-                    if let Some(rel) = b.rels.get(var) {
-                        if seen.insert(*rel) {
-                            out.push(*rel);
-                        }
+                    if let Some(rel) = b.rels.get(var)
+                        && seen.insert(*rel)
+                    {
+                        out.push(*rel);
                     }
                 }
             }

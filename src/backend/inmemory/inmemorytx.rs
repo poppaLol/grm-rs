@@ -119,10 +119,10 @@ fn select_bindings_for_return(q: &GraphQuery, bindings: Vec<Binding>) -> Vec<Bin
                     ReturnKind::Rel => b.rels.get(&ret_var).copied(),
                 };
 
-                if let Some(id) = id_opt {
-                    if seen.insert(id) {
-                        out.push(b);
-                    }
+                if let Some(id) = id_opt
+                    && seen.insert(id)
+                {
+                    out.push(b);
                 }
 
                 (seen, out)
@@ -709,12 +709,11 @@ impl InMemoryTx {
         let mut bindings = Vec::new();
 
         if let Some(id) = root_nm.id_filter {
-            if let Some(node) = tx.visible_node(id) {
-                if labels_match(&node.labels, root_nm.labels)
-                    && stored_node_matches_filters(&node, &root_nm.property_filters)
-                {
-                    bindings.push(Binding::new_root(root_nm.var, node.id));
-                }
+            if let Some(node) = tx.visible_node(id)
+                && labels_match(&node.labels, root_nm.labels)
+                && stored_node_matches_filters(&node, &root_nm.property_filters)
+            {
+                bindings.push(Binding::new_root(root_nm.var, node.id));
             }
         } else {
             for node in tx.visible_nodes_matching(root_nm.labels, &root_nm.property_filters) {

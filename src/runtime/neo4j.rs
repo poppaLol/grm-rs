@@ -1338,18 +1338,18 @@ impl BatchSummary {
             .or_default()
             .entry(applied.model.clone())
             .or_default() += 1;
-        if self.detailed {
-            if let Some(id) = applied.id {
-                let mut value = json!({
-                    "op": applied.op,
-                    "model": applied.model,
-                    "id": id,
-                });
-                if let Some(local_ref) = applied.local_ref {
-                    value["ref"] = json!(local_ref);
-                }
-                self.ids.push(value);
+        if self.detailed
+            && let Some(id) = applied.id
+        {
+            let mut value = json!({
+                "op": applied.op,
+                "model": applied.model,
+                "id": id,
+            });
+            if let Some(local_ref) = applied.local_ref {
+                value["ref"] = json!(local_ref);
             }
+            self.ids.push(value);
         }
     }
 
