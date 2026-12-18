@@ -268,7 +268,8 @@ turns:
 - The structure does not depend on the signature algorithm. The prototype
   supports Ed25519, ML-DSA-65 (FIPS 204), and a hybrid that requires both to
   verify. Each signature adds 64 bytes with Ed25519 and 3.4 KB with the
-  hybrid.
+  hybrid. The GRM crate adds ECDSA P-384 (see "Choice of signature
+  schemes").
 
 In GRM, the service builds each session's chain from the attribution records
 it commits, so the chain is a signed view of what reached the workspace, not a
@@ -298,7 +299,12 @@ against it confirmed the problems behind changes 1, 2 and 5.
    altered, removed, reordered, or spliced in. GRM writes are committed as they
    happen, and an agent can crash or abandon a session; that must not look
    like tampering. The records of an open session keep their phase-1
-   assurance. Only `invalid` is an alarm.
+   assurance. Only `invalid` is an alarm. As a consequence, removing the
+   closing turn of a sealed session leaves an intact chain that reports as
+   `open`: never as sealed, but not as tampered either. The `session-seal`
+   attestation is therefore stored apart from the chain, and a verifier that
+   holds it checks that the chain ends in the closing turn it names, so a
+   removed seal fails.
 3. Every agent turn declares, inside its signed body, how it is attested:
    `none`, `service-receipt`, or `delegated`, with the key fingerprint for the
    last two. The declaration is in the body, and the signature travels beside
@@ -354,17 +360,57 @@ A machine can take part in two ways, and neither stands in for a person:
   same rule as change 3, and the starting hash names the device. This shows
   where the work happened and exposes agent credentials used from another
   machine. It does not show who acted, because an agent on the same machine
-  can use a device key that needs no presence. A device key that needs Touch
-  ID for each use is a presence key and can serve as the human key instead.
+  can use a device key that needs no presence. A Secure Enclave key that
+  needs Touch ID for each use is evidence of presence, but Secure Enclave keys
+  are P-256 only, so one is not used as the human key (see "Choice of
+  signature schemes").
 - As the closer of a session with no human in it, such as a CI job or a
   scheduled agent. Under section 1 that machine is a named service. Its seal
   names the service principal in the starting hash and raises the session's
   records to `service-attested`, never `human-approved`.
 
-Secure Enclave keys are P-256 only, and YubiKey PIV supports Ed25519 only from
-firmware 5.7, so hardware keys need an ECDSA P-256 backend beside the
-prototype's Ed25519 and ML-DSA ones. The backends are pluggable, so this is an
-addition, not a change to the structure.
+#### Choice of signature schemes
+
+Each key's identifier includes its scheme, so the choice can change without
+changing the record's structure. Human and service keys use a hybrid of ECDSA
+P-384 and ML-DSA-65 (FIPS 204), and a hybrid signature counts only if both
+halves verify. Agent keys may use Ed25519 alone while they are short-lived.
+
+This is caution, not a response to a known attack:
+
+- On 2 December 2026, the Office of the National Cyber Director, NSA and CISA
+  said in a [joint statement](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities)
+  that American AI companies had disclosed discoveries affecting the
+  security of some cryptography in use. They assessed that this is not an
+  immediate and widespread threat, and named no algorithm. NSA's advisory of
+  the same day, as reported, asks operators of national security systems to
+  move off every elliptic curve except P-384 and P-521. That includes P-256
+  and Curve25519, which Ed25519 uses.
+- On 5 December 2026, [Anthropic and OpenAI](https://www.anthropic.com/news/joint-statement-cryptography)
+  said their researchers had found weaknesses in the underlying mathematics
+  of some cryptography, that these are not an immediate threat to the public,
+  and that NIST's post-quantum standards are not affected.
+- Chrome stops trusting P-256 certificate authorities in the public web PKI
+  from 15 March 2027 ([Google](https://blog.google/security/keeping-https-connections-safe-in-chrome/)).
+
+ML-DSA-65 is the half those statements vouch for. P-384 is the classical
+curve NSA still accepts, and the one YubiKey PIV can hold. Because no affected
+algorithm has been named, P-384 is a best guess, not a guarantee; the hybrid
+keeps a record sound while either half holds.
+
+ECDSA signatures are malleable: if `(r, s)` is valid, so is `(r, n - s)`.
+Anyone could turn a seal into a second valid seal with a different hash, so
+signers return the low-s form and verifiers accept only that form, as
+Ed25519's strict verification already does.
+
+Hardware tokens limit what a seal proves. As far as we know, YubiKey PIV does
+not sign with ML-DSA. The human's hybrid key is therefore a P-384 key on the
+token, which needs a touch, and an ML-DSA-65 key in software. An outsider who
+holds neither key must break both schemes to forge a seal. An agent on the
+same machine may be able to reach the software half, so against that agent
+the proof of presence rests on P-384 alone until tokens sign with ML-DSA.
+Secure Enclave keys are P-256 only, so they witness which device a turn came
+from but are not used as the human key.
 
 #### What each kind of session proves
 
@@ -491,12 +537,18 @@ Negative:
 10. Is a seal enough for the rules in section 4? For example, should accepting
     a `Decision` still need a `human-approval` of that change, or is it enough
     that the change sits in a sealed session?
-11. Does the attestation prototype become a crate in this repository? It needs
-    Rust 1.89 for ML-DSA, and grm-rs is pinned to 1.88, so a first version
-    could start with Ed25519 only.
+11. Answered: the prototype becomes the `grm-attest` crate, with Ed25519,
+    ECDSA P-384, ML-DSA-65 and hybrid backends, and the workspace moves to
+    Rust 1.89, which ML-DSA needs. The `ml-dsa` crate has not been
+    independently audited.
 12. Are device keys worth adding, and where do they sit in the assurance
     ladder? They show where work happened but not who did it, so they may
     belong in a separate field rather than on the ladder.
-13. Which hardware keys must the first version support? Covering both the
-    Secure Enclave and older YubiKeys needs the ECDSA P-256 backend from the
-    start.
+13. Which hardware keys does the first version support? YubiKey PIV with
+    P-384 is the target. Is ML-DSA-65 enough, or should human and service
+    keys use ML-DSA-87, which NSA's CNSA 2.0 suite names, at about 4.6 KB per
+    signature?
+14. Should the context state each key's scheme, so the verifier can refuse a
+    human or service key that is not a hybrid with ML-DSA? Today the scheme is
+    part of the key's identifier, which is a hash the verifier cannot read
+    back.
