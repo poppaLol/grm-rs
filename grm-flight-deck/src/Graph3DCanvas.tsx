@@ -9,7 +9,8 @@ import { Maximize, PanelRightOpen } from "lucide-react";
 import { buildVisualContainerMap } from "./containerMap";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry } from "./graph3dModel";
-import { buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
+import { buildBandBoxPlan, buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
+import { buildBandView, type BandSettingsOverlay, type BandView } from "./orderedBands";
 import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
 import { coreOfCloud, declutterLabels, distanceToFrame, fitCamera, type LabelCandidate, type Point3 } from "./view3d";
@@ -24,14 +25,17 @@ interface Graph3DCanvasProps {
   visualProjection: FlightDeckVisualProjection | null;
   visualLayoutMode?: string;
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
+  /** Ordered-band settings, used when the layout mode is "bands". */
+  visualBands?: BandSettingsOverlay;
   onOpenDetails?: () => void;
   onDimensionChange: (dimension: RenderDimension) => void;
   /** The app's current selection, so it survives a rebuild and a switch from 2D. */
   selection?: GraphSelection | null;
 }
 
-type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number };
-type ForceLink = Graph3DLink;
+type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number; fx?: number; fy?: number; fz?: number };
+/** arch: drawn as an arch over the boxes (ordered bands), with its own arrowhead. */
+type ForceLink = Graph3DLink & { arch?: boolean };
 type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
 
 const BACKGROUND = "#0a0d0e";
@@ -116,6 +120,7 @@ export default function Graph3DCanvas({
   visualProjection,
   visualLayoutMode,
   visualContainers,
+  visualBands,
   onOpenDetails,
   onDimensionChange,
   selection = null
@@ -147,22 +152,31 @@ export default function Graph3DCanvas({
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const boxGeometriesRef = useRef<{ fill: THREE.BufferGeometry; edges: THREE.BufferGeometry } | null>(null);
   const defaultForcesRef = useRef<DefaultForces | null>(null);
+  // Arch links (ordered bands): their materials, by link id, so selection can recolour them.
+  const archesRef = useRef<ArchSet | null>(null);
+
+  // Ordered bands: the same cut-down snapshot the 2D lanes draw, one box per band.
+  const bandView = useMemo(() => snapshot && graphView === "data" && visualLayoutMode === "bands"
+    ? buildBandView(snapshot, visualBands, visualContainers ?? {})
+    : null, [snapshot, graphView, visualLayoutMode, visualBands, visualContainers]);
 
   const data = useMemo(() => {
     if (!snapshot) return null;
+    if (bandView) return toGraph3DData(buildRenderModel(bandView.snapshot, "data", visualProjection, bandView.containerMap));
     const containerMap = graphView === "data" && visualLayoutMode === "container-map"
       ? buildVisualContainerMap(snapshot, visualContainers ?? {})
       : null;
     return toGraph3DData(buildRenderModel(snapshot, graphView, visualProjection, containerMap));
-  }, [snapshot, graphView, visualProjection, visualLayoutMode, visualContainers]);
+  }, [snapshot, bandView, graphView, visualProjection, visualLayoutMode, visualContainers]);
 
   // Data view: one box per model or workstream, optionally in storeys. Schema view: the
   // model plan, from the snapshot, seeds the cards.
   const workstreamsAvailable = useMemo(() => data !== null && hasWorkstreams(data), [data]);
   const boxPlan = useMemo((): ModelBoxPlan | null => {
     if (!data || graphView !== "data" || layout3d !== "model-boxes") return null;
+    if (bandView) return buildBandBoxPlan(data, bandView, boxLens.floors);
     return buildBoxPlan(data, workstreamsAvailable ? boxLens.grouping : "model", boxLens.floors);
-  }, [data, graphView, layout3d, boxLens, workstreamsAvailable]);
+  }, [data, bandView, graphView, layout3d, boxLens, workstreamsAvailable]);
   const schemaSeeds = useMemo(() => {
     if (!snapshot || graphView !== "schema") return null;
     const plan = planModelBoxes(
@@ -278,7 +292,7 @@ export default function Graph3DCanvas({
           }
           return link.width === 0 ? null : sharedMaterial(extraMaterials, `link:${link.color}:${link.opacity}`, () => new THREE.MeshLambertMaterial({ color: link.color, transparent: true, opacity: link.opacity }));
         })
-        .linkDirectionalArrowLength((link) => isSelectedLink(link) ? Math.max(link.arrowLength, 4) : link.arrowLength)
+        .linkDirectionalArrowLength((link) => link.arch ? 0 : isSelectedLink(link) ? Math.max(link.arrowLength, 4) : link.arrowLength)
         .linkDirectionalArrowColor((link) => isSelectedLink(link) ? SELECTED_EDGE_COLOR : link.color);
     };
     const setSelectedLink = (id: string | null) => {
@@ -286,6 +300,7 @@ export default function Graph3DCanvas({
       selectedLinkRef.current = id;
       element.dataset.selectedLink = id ?? "";
       styleLinks();
+      archesRef.current?.highlight(id);
     };
     styleLinks();
     selectionApiRef.current = { selectNode: setSelected, selectLink: setSelectedLink };
@@ -372,6 +387,8 @@ export default function Graph3DCanvas({
       boxGeometries.fill.dispose();
       boxGeometries.edges.dispose();
       boxGroupRef.current = null;
+      archesRef.current?.dispose();
+      archesRef.current = null;
       element.replaceChildren();
       graphRef.current = null;
     };
@@ -388,8 +405,15 @@ export default function Graph3DCanvas({
     // Carry the app's selection into the rebuilt scene. Node materials and link styles are built
     // from these refs, so setting them before the new data arrives is enough.
     const seeds = boxPlan?.seeds ?? schemaSeeds;
-    const nodes: ForceNode[] = data ? data.nodes.map((node) => ({ ...node, ...seeds?.get(node.id) })) : [];
-    const links: ForceLink[] = data ? data.links.map((link) => ({ ...link })) : [];
+    const pins = boxPlan?.pins;
+    const nodes: ForceNode[] = data ? data.nodes.map((node) => {
+      const pin = pins?.get(node.id);
+      return pin ? { ...node, ...pin, fx: pin.x, fy: pin.y, fz: pin.z } : { ...node, ...seeds?.get(node.id) };
+    }) : [];
+    const drawArches = Boolean(boxPlan?.pins && bandView);
+    const links: ForceLink[] = data ? data.links.map((link) => drawArches && !link.membership && link.render
+      ? { ...link, arch: true, arrowLength: 0, particles: 0 }
+      : { ...link }) : [];
     const { node: selectedNode, linkId: selectedLinkId } = findSelection(selectionRef.current, nodes, links);
     selectedRef.current = selectedNode?.id ?? null;
     selectedNodeRef.current = selectedNode;
@@ -401,6 +425,16 @@ export default function Graph3DCanvas({
       boxGroupRef.current = null;
     }
     applyLayoutForces(graph, boxPlan, defaultForcesRef.current, graphView === "data");
+    // Ordered bands draw links as arches over the boxes; everything else keeps the default lines.
+    archesRef.current?.dispose();
+    archesRef.current = drawArches && boxPlan && bandView ? archSet(boxPlan, bandView, selectedLinkId) : null;
+    const arches = archesRef.current;
+    graph
+      // Banded records hold their place in band order; dragging would pull them out of their box.
+      .enableNodeDrag(!pins)
+      .linkThreeObjectExtend(false)
+      .linkThreeObject(((link: ForceLink) => arches?.objectFor(link) ?? null) as unknown as (link: ForceLink) => THREE.Object3D)
+      .linkPositionUpdate((object, ends, link) => arches?.update(object, ends, link as ForceLink) ?? false);
     element.dataset.boxCount = String(boxPlan?.boxes.length ?? 0);
     (element as HTMLElement & { __flightDeck3dBoxes?: ModelBoxPlan | null }).__flightDeck3dBoxes = boxPlan;
     if (!data) {
@@ -429,7 +463,7 @@ export default function Graph3DCanvas({
     element.dataset.nodeCount = String(data.nodes.length);
     element.dataset.linkCount = String(data.links.filter((link) => !link.membership).length);
     return stopLabels;
-  }, [data, boxPlan, schemaSeeds, graphView]);
+  }, [data, boxPlan, bandView, schemaSeeds, graphView]);
 
   // Follow selection changes made outside the scene, such as clearing it from the panel.
   const selectionKey = selection ? `${selection.kind}:${selection.id}` : "";
@@ -466,11 +500,17 @@ export default function Graph3DCanvas({
         )}
         {graphView === "data" && layout3d === "model-boxes" && (
           <>
+            {bandView ? (
+              <span className="container-map-summary" role="status" title="Set under Design, Ordered Bands">
+                {bandView.plan.bands.length} {bandView.plan.bands.length === 1 ? "band" : "bands"} by {bandView.settings.field}
+              </span>
+            ) : (
             <select className="graph-3d-select" aria-label="Group boxes by" title="What each box holds"
               value={workstreamsAvailable ? boxLens.grouping : "model"} onChange={(event) => updateBoxLens({ grouping: event.target.value as BoxGrouping })}>
               <option value="model">By model</option>
               <option value="workstream" disabled={!workstreamsAvailable}>By workstream</option>
             </select>
+            )}
             <select className="graph-3d-select" aria-label="Floors" title="Stack each box into storeys"
               value={boxLens.floors} onChange={(event) => updateBoxLens({ floors: event.target.value as BoxFloors })}>
               <option value="none">No floors</option>
@@ -687,6 +727,90 @@ type LinkStrength = (link: { source: { id: string }; target: { id: string } }, i
 interface DefaultForces {
   center: unknown;
   linkStrength: unknown;
+}
+
+interface ArchSet {
+  objectFor(link: ForceLink): THREE.Object3D | null;
+  update(object: THREE.Object3D, ends: { start: Point3; end: Point3 }, link: ForceLink): boolean;
+  highlight(id: string | null): void;
+  dispose(): void;
+}
+
+// Height of the lowest arch above the tallest box, and the rise per band an arch spans: longer
+// arches run higher, so shorter ones nest beneath them instead of crossing.
+const ARCH_CLEARANCE = 10;
+const ARCH_STEP = 4;
+const ARCH_MAX_LEVEL = 14;
+
+/**
+ * Links drawn as arches of straight segments: up from the source, across above the boxes, and
+ * down onto the target with an arrowhead, the 3D counterpart of the 2D elbow connectors.
+ */
+function archSet(plan: ModelBoxPlan, view: BandView, selectedId: string | null): ArchSet {
+  const base = Math.max(0, ...plan.boxes.map((box) => box.center.y + box.size.y / 2)) + ARCH_CLEARANCE;
+  const bandIndex = new Map(view.plan.bands.map((band, i) => [band.key, i]));
+  const cone = new THREE.ConeGeometry(1.5, 4.5, 8);
+  cone.rotateX(Math.PI);
+  const parts = new Map<string, { line: THREE.LineBasicMaterial; head: THREE.MeshBasicMaterial; color: string; geometry: THREE.BufferGeometry }>();
+  const nodeId = (end: unknown) => typeof end === "object" && end !== null ? (end as ForceNode).id : String(end);
+  const paint = (id: string, selected: boolean) => {
+    const part = parts.get(id);
+    if (!part) return;
+    const color = selected ? SELECTED_EDGE_COLOR : part.color;
+    part.line.color.set(color);
+    part.head.color.set(color);
+    part.line.opacity = selected ? 1 : 0.75;
+  };
+  let highlighted: string | null = selectedId;
+  return {
+    objectFor(link) {
+      if (!link.arch) return null;
+      const a = bandIndex.get(plan.boxOf.get(nodeId(link.source)) ?? "");
+      const b = bandIndex.get(plan.boxOf.get(nodeId(link.target)) ?? "");
+      const level = a === undefined || b === undefined ? 0 : Math.min(ARCH_MAX_LEVEL, Math.abs(a - b));
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(12), 3));
+      const line = new THREE.LineBasicMaterial({ color: link.color, transparent: true, opacity: 0.75 });
+      const head = new THREE.MeshBasicMaterial({ color: link.color });
+      parts.set(link.id, { line, head, color: link.color, geometry });
+      const group = new THREE.Group();
+      group.add(new THREE.Line(geometry, line));
+      group.add(new THREE.Mesh(cone, head));
+      group.userData.archHeight = base + level * ARCH_STEP;
+      if (link.id === highlighted) paint(link.id, true);
+      return group;
+    },
+    update(object, { start, end }, link) {
+      const height = object.userData.archHeight as number | undefined;
+      if (height === undefined) return false;
+      const [line, head] = object.children as [THREE.Line, THREE.Mesh];
+      const target = typeof link.target === "object" ? link.target as unknown as ForceNode : null;
+      const landing = end.y + (target?.radius ?? 3) + 1;
+      const points = line.geometry.getAttribute("position") as THREE.BufferAttribute;
+      points.setXYZ(0, start.x, start.y, start.z);
+      points.setXYZ(1, start.x, height, start.z);
+      points.setXYZ(2, end.x, height, end.z);
+      points.setXYZ(3, end.x, landing + 3, end.z);
+      points.needsUpdate = true;
+      line.geometry.computeBoundingSphere();
+      head.position.set(end.x, landing + 2.25, end.z);
+      return true;
+    },
+    highlight(id) {
+      if (highlighted) paint(highlighted, false);
+      highlighted = id;
+      if (id) paint(id, true);
+    },
+    dispose() {
+      for (const part of parts.values()) {
+        part.line.dispose();
+        part.head.dispose();
+        part.geometry.dispose();
+      }
+      parts.clear();
+      cone.dispose();
+    }
+  };
 }
 
 function applyLayoutForces(graph: Graph, plan: ModelBoxPlan | null, defaults: DefaultForces | null, gravity: boolean) {

@@ -5,6 +5,7 @@ import { Maximize, PanelRightOpen, RotateCcw } from "lucide-react";
 import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
+import { BAND_COLORS, bandOfRenderNode, buildBandView, CARD_HEIGHT, CARD_WIDTH, layoutBands, type BandSettingsOverlay, type BandView } from "./orderedBands";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
 
@@ -17,6 +18,8 @@ interface GraphCanvasProps {
   visualLayoutMode?: string;
   visualLayoutStyle?: string;
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
+  /** Ordered-band settings, used when the layout mode is "bands". */
+  visualBands?: BandSettingsOverlay;
   onLayoutStyleChange?: (style: string) => void;
   onOpenDetails?: () => void;
   /** When set, the toolbar offers a 2D/3D switch. */
@@ -36,6 +39,7 @@ export function GraphCanvas({
   visualLayoutMode,
   visualLayoutStyle,
   visualContainers,
+  visualBands,
   onLayoutStyleChange,
   onOpenDetails,
   onDimensionChange
@@ -49,9 +53,14 @@ export function GraphCanvas({
   const [layoutModes, setLayoutModes] = useState<Record<GraphView, LayoutMode>>({ data: "force", schema: "grid" });
   const layoutMode = layoutModes[graphView];
   const setLayoutMode = (mode: LayoutMode) => setLayoutModes((modes) => ({ ...modes, [graphView]: mode }));
-  const containerMap = useMemo(() => snapshot && graphView === "data" && visualLayoutMode === "container-map"
-    ? buildVisualContainerMap(snapshot, visualContainers ?? {})
-    : null, [snapshot, graphView, visualLayoutMode, visualContainers]);
+  const bandsWanted = graphView === "data" && visualLayoutMode === "bands";
+  const bandView = useMemo(() => snapshot && bandsWanted
+    ? buildBandView(snapshot, visualBands, visualContainers ?? {})
+    : null, [snapshot, bandsWanted, visualBands, visualContainers]);
+  const containerMap = useMemo(() => bandView ? bandView.containerMap
+    : snapshot && graphView === "data" && visualLayoutMode === "container-map"
+      ? buildVisualContainerMap(snapshot, visualContainers ?? {})
+      : null, [bandView, snapshot, graphView, visualLayoutMode, visualContainers]);
 
   useEffect(() => {
     if (graphView !== "data") return;
@@ -86,7 +95,9 @@ export function GraphCanvas({
       graphRef.current?.destroy();
       const graph = cytoscape({
         container: containerRef.current,
-        elements: graphElements(snapshot, graphView, visualProjection, containerMap),
+        elements: bandView
+          ? bandElements(bandView, visualProjection)
+          : graphElements(snapshot, graphView, visualProjection, containerMap),
         layout: { name: "preset" },
         style: [
           {
@@ -160,6 +171,79 @@ export function GraphCanvas({
             }
           },
           {
+            selector: "node.band-lane",
+            style: {
+              shape: "round-rectangle",
+              width: "data(nodeWidth)",
+              height: "data(nodeHeight)",
+              "background-color": "data(color)",
+              "background-opacity": 0.06,
+              "border-width": 1,
+              "border-color": "data(color)",
+              "border-opacity": 0.35,
+              label: "",
+              events: "no",
+              "z-index-compare": "manual",
+              "z-index": 0
+            }
+          },
+          {
+            selector: "node.band-header",
+            style: {
+              width: 1,
+              height: 1,
+              "background-opacity": 0,
+              "border-width": 0,
+              color: "data(color)",
+              "font-size": "16px",
+              "font-weight": 700,
+              "min-zoomed-font-size": 0,
+              "text-valign": "center",
+              "text-halign": "center",
+              "text-margin-y": 0,
+              "text-max-width": "150px",
+              "text-background-opacity": 0,
+              events: "no",
+              "z-index-compare": "manual",
+              "z-index": 1
+            }
+          },
+          {
+            selector: "node.band-card",
+            style: {
+              shape: "round-rectangle",
+              width: CARD_WIDTH,
+              height: CARD_HEIGHT,
+              // Solid, so links pass behind the cards rather than across their titles.
+              "background-color": "#13232a",
+              "background-opacity": 1,
+              "border-width": 1.5,
+              "border-color": "data(color)",
+              "border-opacity": 0.9,
+              color: "#eef7f8",
+              "font-size": "11px",
+              "line-height": 1.15,
+              "min-zoomed-font-size": 4,
+              "text-valign": "center",
+              "text-halign": "center",
+              "text-margin-y": 0,
+              "text-max-width": `${CARD_WIDTH - 18}px`,
+              "text-background-opacity": 0,
+              "z-index-compare": "manual",
+              "z-index": 10
+            }
+          },
+          {
+            selector: "node.visual-container.band-region",
+            style: {
+              label: "",
+              padding: "0px",
+              "background-opacity": 0.1,
+              "z-index-compare": "manual",
+              "z-index": 5
+            }
+          },
+          {
             selector: "node.schema-model",
             style: {
               shape: "round-rectangle",
@@ -230,6 +314,20 @@ export function GraphCanvas({
             }
           },
           {
+            // Elbow connectors: straight runs with right-angle turns, turning in the gap just
+            // past the source's lane, like the roadmap mock-up. After the base edge rule, which
+            // would otherwise set the curve style back to bezier.
+            selector: "edge.band-link",
+            style: {
+              "curve-style": "taxi",
+              "taxi-direction": "data(taxiDirection)" as unknown as "horizontal",
+              "taxi-turn": 44,
+              "taxi-turn-min-distance": 6,
+              "z-index-compare": "manual",
+              "z-index": 3
+            }
+          },
+          {
             selector: "node:selected",
             style: {
               "overlay-opacity": 0,
@@ -260,6 +358,24 @@ export function GraphCanvas({
         manualPositionsRef.current = { snapshot, graphView, positions };
         setManuallyArranged(true);
       });
+
+      // Ordered bands: a dragged record stays inside its band's lane (a card's children stay in
+      // their record's lane), so moving things about never changes which band they read as in.
+      if (bandView) {
+        const lanes = new Map(layoutBands(bandView).lanes.map((lane) => [lane.key, lane]));
+        graph.on("drag", "node", (event) => {
+          const node = event.target as cytoscape.NodeSingular;
+          if (node.isParent()) return;
+          const lane = lanes.get(bandOfRenderNode(bandView, node.id(), node.data("anchorId")) ?? "");
+          if (!lane) return;
+          const halfWidth = Math.min(node.outerWidth() / 2, lane.width / 2);
+          const halfHeight = Math.min(node.outerHeight() / 2, lane.height / 2);
+          const { x, y } = node.position();
+          const clampedX = Math.min(Math.max(x, lane.x - lane.width / 2 + halfWidth), lane.x + lane.width / 2 - halfWidth);
+          const clampedY = Math.min(Math.max(y, lane.y - lane.height / 2 + halfHeight), lane.y + lane.height / 2 - halfHeight);
+          if (clampedX !== x || clampedY !== y) node.position({ x: clampedX, y: clampedY });
+        });
+      }
 
       const updateReticule = () => updateNodeReticule(graph, reticuleRef.current);
 
@@ -315,9 +431,11 @@ export function GraphCanvas({
           }
         }, remaining);
       });
-      const runLayout = () => graph.layout(containerMap?.regions.length
-        ? containerLayoutOptions(graph, containerMap)
-        : layoutOptions(layoutMode, snapshot, visualProjection, graphView, graph)).run();
+      const runLayout = () => graph.layout(bandView
+        ? { name: "preset", positions: bandPositions(bandView), fit: true, padding: 48, animate: false }
+        : containerMap?.regions.length
+          ? containerLayoutOptions(graph, containerMap)
+          : layoutOptions(layoutMode, snapshot, visualProjection, graphView, graph)).run();
       const manual = manualPositionsRef.current;
       if (manual?.snapshot === snapshot && manual.graphView === graphView) {
         graph.layout({ name: "preset", positions: manual.positions, fit: true, padding: 72 }).run();
@@ -351,7 +469,7 @@ export function GraphCanvas({
       graphRef.current?.destroy();
       graphRef.current = null;
     };
-  }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap]);
+  }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView]);
 
   const fitToView = () => {
     graphRef.current?.fit(undefined, 72);
@@ -366,7 +484,7 @@ export function GraphCanvas({
           <span className="layout-select-row">
           <select
             aria-label="Layout"
-            value={containerMap?.regions.length ? "map" : layoutMode}
+            value={bandView ? "bands" : containerMap?.regions.length ? "map" : layoutMode}
             onChange={(event) => {
               manualPositionsRef.current = null;
               setManuallyArranged(false);
@@ -375,9 +493,10 @@ export function GraphCanvas({
               setLayoutRevision((revision) => revision + 1);
               if (graphView === "data") onLayoutStyleChange?.(event.target.value);
             }}
-            disabled={!snapshot || Boolean(containerMap?.regions.length)}
+            disabled={!snapshot || Boolean(bandView) || Boolean(containerMap?.regions.length)}
           >
-            {Boolean(containerMap?.regions.length) && <option value="map">Container map</option>}
+            {bandView && <option value="bands">Ordered bands</option>}
+            {!bandView && Boolean(containerMap?.regions.length) && <option value="map">Container map</option>}
             <option value="force">Force</option>
             <option value="groups">Groups</option>
             <option value="hierarchy">Hierarchy</option>
@@ -397,7 +516,12 @@ export function GraphCanvas({
           <Maximize size={18} aria-hidden="true" />
         </button>
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
-        {containerMap && (
+        {bandView && (
+          <span className="container-map-summary" role="status">
+            {bandView.plan.bands.length} {bandView.plan.bands.length === 1 ? "band" : "bands"} by {bandView.settings.field}
+          </span>
+        )}
+        {!bandView && containerMap && (
           <span className="container-map-summary" role="status">
             {containerMap.regions.length} {containerMap.regions.length === 1 ? "region" : "regions"} / {containerMap.regions.filter((region) => region.collapsed).length} collapsed
           </span>
@@ -406,6 +530,12 @@ export function GraphCanvas({
       <div ref={reticuleRef} className="selection-reticule" aria-hidden="true"><div className="selection-glow" /></div>
       <div ref={containerRef} className="graph-canvas" />
       {!snapshot && <div className="empty-state">Load a bounded workspace snapshot.</div>}
+      {snapshot && bandsWanted && !bandView && snapshot.nodes.length > 0 && (
+        <div className="empty-state">Choose a band model and an order-by field under Design, Ordered Bands.</div>
+      )}
+      {snapshot && bandView && bandView.plan.bands.length === 0 && (
+        <div className="empty-state">No {bandView.settings.model} records to put in bands.</div>
+      )}
       {snapshot && graphView === "data" && snapshot.nodes.length === 0 && (
         <div className="empty-state">No graph items match the current filter.</div>
       )}
@@ -538,6 +668,64 @@ function cytoscapeElements(model: RenderModel): ElementDefinition[] {
     classes: edge.selfLoop ? "self-loop" : ""
   }));
   return [...nodes, ...edges];
+}
+
+// Ordered bands: lane backgrounds and their headers sit behind the records; banded records
+// are drawn as cards and their container regions frame the card and its children.
+function bandElements(view: BandView, visualProjection: FlightDeckVisualProjection | null): ElementDefinition[] {
+  const layout = layoutBands(view);
+  const columns = view.settings.orientation === "columns";
+  const records = cytoscapeElements(buildRenderModel(view.snapshot, "data", visualProjection, view.containerMap)).map((element) => {
+    if (element.group === "edges" || element.data.source !== undefined) {
+      if (element.classes?.includes("self-loop")) return element;
+      // Across bands, run along the bands' axis first; within a band, along the band.
+      const sameBand = bandOfRenderNode(view, String(element.data.source)) === bandOfRenderNode(view, String(element.data.target));
+      const taxiDirection = columns !== sameBand ? "horizontal" : "vertical";
+      return { ...element, data: { ...element.data, taxiDirection }, classes: `${element.classes ?? ""} band-link`.trim() };
+    }
+    const id = String(element.data.id);
+    if (view.plan.bandOf.has(id) && view.plan.bands.some((band) => band.kind !== "other" && band.key === view.plan.bandOf.get(id))) {
+      // Cards have room for the whole title, so they drop the model prefix and wrap instead.
+      const label = String(element.data.label ?? id);
+      const title = label.includes(": ") ? label.slice(label.indexOf(": ") + 2) : label;
+      return { ...element, data: { ...element.data, displayLabel: title }, classes: `${element.classes ?? ""} band-card`.trim() };
+    }
+    if (element.classes?.includes("visual-container") && !element.classes.includes("collapsed")) {
+      // A card frame follows its record and children; dragging those (each kept in its lane)
+      // moves it, so the frame itself is not grabbed.
+      return { ...element, grabbable: false, classes: `${element.classes} band-region` };
+    }
+    if (element.classes?.includes("collapsed")) {
+      return { ...element, classes: `${element.classes} band-card` };
+    }
+    return element;
+  });
+  const decoration = (id: string, color: string, label: string, width: number, height: number, x: number, y: number, classes: string): ElementDefinition => ({
+    data: {
+      id, label, displayLabel: label, model: "", color, shape: "round-rectangle",
+      roleBorderColor: color, roleBorderOpacity: 0, roleBorderWidth: 0, nodeWidth: width, nodeHeight: height
+    },
+    position: { x, y },
+    classes,
+    selectable: false,
+    grabbable: false,
+    locked: true
+  });
+  const lanes = layout.lanes.flatMap((lane) => [
+    decoration(`band-lane:${lane.key}`, BAND_COLORS[lane.kind], lane.label, lane.width, lane.height, lane.x, lane.y, "band-lane"),
+    decoration(`band-header:${lane.key}`, BAND_COLORS[lane.kind], `${lane.label}\n${lane.caption}`, 1, 1, lane.headerX, lane.headerY, "band-header")
+  ]);
+  return [...lanes, ...records];
+}
+
+function bandPositions(view: BandView): Record<string, cytoscape.Position> {
+  const layout = layoutBands(view);
+  const positions: Record<string, cytoscape.Position> = { ...layout.positions };
+  for (const lane of layout.lanes) {
+    positions[`band-lane:${lane.key}`] = { x: lane.x, y: lane.y };
+    positions[`band-header:${lane.key}`] = { x: lane.headerX, y: lane.headerY };
+  }
+  return positions;
 }
 
 function containerLayoutOptions(graph: Core, map: VisualContainerMap): cytoscape.LayoutOptions {
