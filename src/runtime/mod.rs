@@ -9,6 +9,8 @@ mod ops;
 mod parser;
 mod session;
 mod storage_layout;
+#[doc(hidden)]
+pub mod test_hooks;
 mod value;
 mod workspace;
 mod workspace_lock;

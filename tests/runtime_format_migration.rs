@@ -6,12 +6,15 @@
 //! of the workspace before and after.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use grm_rs::runtime::test_hooks;
 use grm_rs::runtime::{FormatMigrationStop, upgrade_storage_format_until};
 use grm_rs::{
-    Autocommit, DurabilityFormat, DurableOperation, GrmError, MigrationOperator, SessionState,
-    StorageFormat, StoredNode, Workspace, WorkspaceCreateOptions, upgrade_storage_format,
+    Autocommit, CliSession, DurabilityFormat, DurableOperation, GrmError, MigrationOperator,
+    SessionState, StorageFormat, StoredNode, Workspace, WorkspaceCreateOptions,
+    upgrade_storage_format,
 };
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -643,4 +646,227 @@ fn options_must_match_an_existing_workspace() {
     WorkspaceCreateOptions::default()
         .ensure_matches(&StorageFormat::V0)
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// File systems without file locks, simulated.
+
+#[cfg(unix)]
+#[test]
+fn autocommit_runs_unlocked_and_says_so_where_the_file_system_cannot_lock() {
+    let (format, ext) = FORMATS[0];
+    for (name, code) in [
+        ("ENOLCK", libc::ENOLCK),
+        ("ENOSYS", libc::ENOSYS),
+        ("ENOTSUP", libc::ENOTSUP),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = workspace_from_fixture(&dir, "populated", ext);
+        test_hooks::simulate_workspace_lock_error(&path, code);
+
+        let workspace =
+            Workspace::open_autocommit(format, &path).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert!(workspace.running_unlocked().is_some(), "{name}");
+        let warning = workspace.unlocked_warning().unwrap();
+        assert!(
+            warning.starts_with("warning: autocommit on '")
+                && warning.contains("runs without the workspace lock")
+                && !warning.contains('\n'),
+            "{warning}"
+        );
+        // A second session is not kept out: there is no lock to hold.
+        let mut state = SessionState::new();
+        let second = Autocommit::resume(&mut state, format, &path).unwrap();
+        assert!(second.running_unlocked().is_some());
+        drop((workspace, second));
+
+        // The migration, and creation at version 1, refuse to run without it.
+        let opened = workspace_bytes(&path);
+        let err = error_text(upgrade_storage_format(format, &path, &ada()));
+        assert!(err.contains("does not support file locks"), "{name}: {err}");
+        assert_eq!(workspace_bytes(&path), opened);
+        let new = dir.path().join(format!("new.{ext}"));
+        test_hooks::simulate_workspace_lock_error(&new, code);
+        let created =
+            Workspace::create_local(&new, format, WorkspaceCreateOptions::version_1(ada()));
+        assert!(
+            matches!(created, Err(GrmError::FormatMigration(_))),
+            "{name}: {:?}",
+            created.err()
+        );
+        assert!(!new.exists());
+        // Creation at version 0 runs unlocked and says so.
+        let created =
+            Workspace::create_local(&new, format, WorkspaceCreateOptions::default()).unwrap();
+        assert!(created.running_unlocked().is_some());
+
+        test_hooks::clear_workspace_faults(&path);
+        test_hooks::clear_workspace_faults(&new);
+        let locked = Workspace::open_autocommit(format, &path).unwrap();
+        assert_eq!(locked.running_unlocked(), None);
+        assert_eq!(locked.unlocked_warning(), None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn other_lock_errors_refuse_autocommit() {
+    let (format, ext) = FORMATS[1];
+    let dir = tempdir().unwrap();
+    let path = workspace_from_fixture(&dir, "populated", ext);
+    for code in [libc::EINVAL, libc::EIO, libc::EBADF] {
+        test_hooks::simulate_workspace_lock_error(&path, code);
+        let result = Workspace::open_autocommit(format, &path);
+        assert!(matches!(result, Err(GrmError::Backend(_))), "{code}");
+    }
+    test_hooks::simulate_workspace_lock_error(&path, libc::EWOULDBLOCK);
+    assert!(matches!(
+        Workspace::open_autocommit(format, &path),
+        Err(GrmError::WorkspaceInUse(_))
+    ));
+    test_hooks::clear_workspace_faults(&path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_cli_session_warns_when_autocommit_runs_unlocked() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("unlocked.json");
+    test_hooks::simulate_workspace_lock_error(&path, libc::ENOLCK);
+
+    let mut session = CliSession::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
+    session
+        .handle_command(&format!("session.autocommit --json {}", path.display()))
+        .await
+        .unwrap();
+    session
+        .handle_command("session.autocommit status")
+        .await
+        .unwrap();
+    test_hooks::clear_workspace_faults(&path);
+
+    let (_, _, output) = session.into_parts();
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains("warning: autocommit on '")
+            && output.contains("without the workspace lock"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Running without the workspace lock"),
+        "{output}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A CLI create at version 1 that fails part way.
+
+async fn run(session: &mut CliSession<Cursor<Vec<u8>>, Vec<u8>>, command: &str) {
+    session
+        .handle_command(command)
+        .await
+        .unwrap_or_else(|err| panic!("{command}: {err}"));
+}
+
+#[tokio::test]
+async fn a_failed_version_1_create_turns_off_the_autocommit_it_replaced() {
+    for (format, ext) in FORMATS {
+        for (stop, on_disk) in [
+            (FormatMigrationStop::AfterVersion0Checkpoint, 0),
+            (FormatMigrationStop::AfterVersion1Write, 1),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(format!("workspace.{ext}"));
+            let path_arg = path.display();
+            let mut session = CliSession::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
+            run(
+                &mut session,
+                "model.define User userId name:string:required",
+            )
+            .await;
+            run(&mut session, "node.create User name=Ada").await;
+            run(
+                &mut session,
+                &format!("session.autocommit --{ext} {path_arg}"),
+            )
+            .await;
+            run(&mut session, "node.create User name=Bea").await;
+            assert!(log_of(&path).exists(), "the change is in the version-0 log");
+
+            test_hooks::fail_workspace_create_after(&path, stop);
+            let err = session
+                .handle_command(&format!(
+                    "session.autocommit --{ext} {path_arg} --format-version 1 --operator ada"
+                ))
+                .await
+                .unwrap_err()
+                .to_string();
+            test_hooks::clear_workspace_faults(&path);
+            assert!(err.contains("has been turned off"), "{err}");
+            assert!(
+                err.contains(&format!("load, in storage format version {on_disk}")),
+                "{err}"
+            );
+
+            // Autocommit is off, so a further change stays in memory and the
+            // files still load, with the two saved nodes.
+            run(&mut session, "node.create User name=Cy").await;
+            assert!(!log_of(&path).exists(), "{stop:?}: nothing was appended");
+            let reloaded = Workspace::load(format, &path).unwrap();
+            assert_eq!(reloaded.state().storage_format().version(), on_disk);
+            assert_eq!(reloaded.state().runtime_summary().node_count, 2);
+
+            // The session reloads the files and can autocommit to them again.
+            run(&mut session, &format!("session.load --{ext} {path_arg}")).await;
+            run(
+                &mut session,
+                &format!("session.autocommit --{ext} {path_arg}"),
+            )
+            .await;
+            run(&mut session, "node.create User name=Dee").await;
+            let reopened = Workspace::open_autocommit(format, &path);
+            assert!(matches!(reopened, Err(GrmError::WorkspaceInUse(_))));
+            run(&mut session, "session.autocommit off").await;
+            let reopened = Workspace::open_autocommit(format, &path).unwrap();
+            assert_eq!(reopened.state().storage_format().version(), on_disk);
+            assert_eq!(reopened.state().runtime_summary().node_count, 3);
+
+            let (_, _, output) = session.into_parts();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains("Autocommit disabled."), "{output}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_create_refused_before_writing_keeps_the_previous_autocommit() {
+    let (format, ext) = FORMATS[0];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(format!("workspace.{ext}"));
+    let path_arg = path.display();
+    let mut session = CliSession::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
+    run(
+        &mut session,
+        "model.define User userId name:string:required",
+    )
+    .await;
+    run(
+        &mut session,
+        &format!("session.autocommit --{ext} {path_arg}"),
+    )
+    .await;
+
+    for options in ["--format-version 1", "--format-version 2 --operator ada"] {
+        let err = session
+            .handle_command(&format!("session.autocommit --{ext} {path_arg} {options}"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("turned off"), "{err}");
+    }
+
+    run(&mut session, "node.create User name=Ada").await;
+    let reloaded = Workspace::load(format, &path).unwrap();
+    assert_eq!(reloaded.state().runtime_summary().node_count, 1);
+    assert_eq!(reloaded.state().storage_format(), &StorageFormat::V0);
 }

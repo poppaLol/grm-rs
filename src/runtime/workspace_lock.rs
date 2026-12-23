@@ -58,7 +58,13 @@ impl WorkspaceLock {
                     path.display()
                 ))
             })?;
-        match file.try_lock() {
+        let attempt = match super::test_hooks::simulated_lock_error(workspace) {
+            // As the standard library reports them.
+            Some(err) if err.kind() == io::ErrorKind::WouldBlock => Err(TryLockError::WouldBlock),
+            Some(err) => Err(TryLockError::Error(err)),
+            None => file.try_lock(),
+        };
+        match attempt {
             Ok(()) => Ok(LockAttempt::Locked(Self {
                 _file: file,
                 path: std::fs::canonicalize(&path).unwrap_or(path),
@@ -69,7 +75,7 @@ impl WorkspaceLock {
                 workspace.display(),
                 path.display()
             ))),
-            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {
+            Err(TryLockError::Error(err)) if means_no_file_locks(&err) => {
                 Ok(LockAttempt::Unsupported(err))
             }
             Err(TryLockError::Error(err)) => Err(GrmError::Backend(format!(
@@ -96,5 +102,93 @@ impl WorkspaceLock {
     pub(crate) fn covers(&self, workspace: &Path) -> bool {
         let path = lock_path(workspace);
         std::fs::canonicalize(&path).unwrap_or(path) == self.path
+    }
+}
+
+/// Whether a failed lock attempt means that the file system cannot lock files
+/// at all, rather than that the lock could not be taken this time.
+///
+/// Only errors that say so are counted; any other error is a real failure, and
+/// autocommit refuses the workspace rather than run unlocked on a guess.
+///
+/// - `ErrorKind::Unsupported`: the standard library's own fallback on platforms
+///   without `flock`, `ENOSYS` (a file system with no lock operation, such as
+///   some FUSE file systems), `EOPNOTSUPP`, and Windows'
+///   `ERROR_CALL_NOT_IMPLEMENTED`.
+/// - `ENOLCK`: NFS without a lock daemon, which cannot grant any lock.
+/// - `ENOTSUP`: the file system does not lock this kind of file. On Linux it is
+///   `EOPNOTSUPP` and already counted; on Apple platforms it is a separate code.
+/// - Windows `ERROR_NOT_SUPPORTED`: a redirector that does not support locking.
+///
+/// `EINVAL` is not counted. Linux `flock` returns it for an invalid operation,
+/// which the standard library's fixed `LOCK_EX | LOCK_NB` never is, and Apple
+/// and BSD `flock` return it when the descriptor is not a plain file, which the
+/// lock file always is unless something else was put at its path. Neither says
+/// the file system cannot lock, so it stays an error. A `WouldBlock` failure
+/// never reaches this function: it means the workspace is in use.
+fn means_no_file_locks(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        code == libc::ENOLCK || code == libc::ENOTSUP
+    }
+    #[cfg(windows)]
+    {
+        // `ERROR_NOT_SUPPORTED` from `winerror.h`.
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        code == ERROR_NOT_SUPPORTED
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_errors_mean_no_file_locks() {
+        assert!(means_no_file_locks(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(!means_no_file_locks(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!means_no_file_locks(&io::Error::other("no code")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lock_errors_are_classified() {
+        let raw = io::Error::from_raw_os_error;
+        // The file system cannot lock files.
+        assert!(means_no_file_locks(&raw(libc::ENOLCK)));
+        assert!(means_no_file_locks(&raw(libc::ENOSYS)));
+        assert!(means_no_file_locks(&raw(libc::ENOTSUP)));
+        assert!(means_no_file_locks(&raw(libc::EOPNOTSUPP)));
+        // Real failures.
+        assert!(!means_no_file_locks(&raw(libc::EINVAL)));
+        assert!(!means_no_file_locks(&raw(libc::EBADF)));
+        assert!(!means_no_file_locks(&raw(libc::EIO)));
+        assert!(!means_no_file_locks(&raw(libc::EACCES)));
+        assert!(!means_no_file_locks(&raw(libc::EWOULDBLOCK)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_errors_are_classified() {
+        let raw = io::Error::from_raw_os_error;
+        assert!(means_no_file_locks(&raw(50))); // ERROR_NOT_SUPPORTED
+        assert!(means_no_file_locks(&raw(120))); // ERROR_CALL_NOT_IMPLEMENTED
+        assert!(!means_no_file_locks(&raw(33))); // ERROR_LOCK_VIOLATION
+        assert!(!means_no_file_locks(&raw(1))); // ERROR_INVALID_FUNCTION
     }
 }

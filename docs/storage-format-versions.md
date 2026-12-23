@@ -200,8 +200,38 @@ no stale lock. It is advisory: it keeps out other GRM runtimes, not other
 programs, and it is not a lease or a multi-writer protocol.
 
 On a file system that does not support file locks, autocommit runs without the
-lock, as before, and logs a warning; the format migration, and creation at
-version 1, refuse to run there.
+lock, as before; the format migration, and creation at version 1, refuse to run
+there. "Does not support file locks" means the lock attempt failed with an
+unsupported-operation error (`ENOSYS`, `EOPNOTSUPP` or `ENOTSUP`), with
+`ENOLCK` (NFS without a lock daemon), or on Windows with `ERROR_NOT_SUPPORTED`
+or `ERROR_CALL_NOT_IMPLEMENTED`. Any other lock error, `EINVAL` included, is
+treated as a real failure and autocommit refuses the workspace.
+
+Running unlocked is never silent. `Autocommit::running_unlocked` and
+`Workspace::running_unlocked` give the reason, and each surface shows one
+warning line, "warning: autocommit on '<path>' runs without the workspace
+lock, ...", when it opens or creates the workspace:
+
+| Surface | Where the warning appears |
+| --- | --- |
+| gRPC service (`grm-local-workspace-server`) | stderr, as `workspace '<id>': warning: ...`, on each create or open |
+| CLI, local session | the session's output, like its other warnings, when autocommit is enabled; `session.autocommit status` repeats it |
+| MCP, local | stderr, as `grm-mcp: warning: ...`, at startup |
+| Python `Session` | a Python `RuntimeWarning` from the constructor |
+
+The runtime also passes the same line to `log::warn!` for programs that install
+a logger.
+
+## Saving over a newer-format workspace
+
+A plain save (`session.save`, Python `save_json`/`save_binary`, MCP `grm_save`,
+`SessionState::save_workspace`, `Workspace::save`) never moves a workspace back
+to an older format. Before it writes, it reads the header of the file at the
+target path, and if that header declares a newer storage format version than
+the session's, the save is refused with a storage format error that names the
+file and both versions, and nothing is written. Saving to a new path, over a
+file in the same or an older format, or over a file with no header this runtime
+recognizes behaves as before. Plain saves take no workspace lock.
 
 ## What the tests cover
 
@@ -211,8 +241,12 @@ version 1, refuse to run there.
 - `tests/runtime_format_migration.rs`: upgrade with a non-empty log, the backup
   of an empty workspace, a failed backup leaving the workspace bytes unchanged,
   preflight refusals, the migration log lines, an unfinished run being reported,
-  each crash point of apply, writes after the upgrade, the lock, and creation at
-  versions 0, 1 and 2.
+  each crash point of apply, writes after the upgrade, the lock (including a
+  file system without locks, simulated), and creation at versions 0, 1 and 2,
+  including a CLI create that fails after the version-1 write.
+- `tests/runtime_storage_format.rs` also covers a plain save refused over a
+  newer-format workspace, and allowed over the same or an older format, a new
+  path, or a file without a header.
 - Surface tests: the gRPC service (`grm-service-api/tests/proto_contract.rs`,
   `security_workspace.rs`), the CLI (`grm-cli/tests/cli_workspace_format.rs`),
   MCP (`grm-mcp/tests/stdio.rs`) and Python (`tests/python_bindings_smoke.py`,

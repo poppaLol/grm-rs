@@ -1026,6 +1026,7 @@ dependencies = [
  "chrono",
  "criterion",
  "grm-rs-macros",
+ "libc",
  "log",
  "neo4rs",
  "rusqlite",

@@ -26,13 +26,17 @@ pub(crate) const CHECKPOINT_INTERVAL: usize = 8;
 /// for as long as it (or a clone of it) lives. Creating or resuming autocommit on
 /// a workspace that another autocommit or a format migration holds fails with
 /// [`GrmError::WorkspaceInUse`]. On a file system without file locks it runs
-/// unlocked, as before locks existed, and format migrations refuse to run there.
+/// unlocked, as before locks existed, and format migrations refuse to run there;
+/// [`Autocommit::running_unlocked`] says so, and every binary that opens
+/// workspaces warns on stderr (the interactive CLI in its output).
 #[derive(Debug, Clone)]
 pub struct Autocommit {
     format: DurabilityFormat,
     storage_format: StorageFormat,
     path: PathBuf,
     lock: Option<Arc<WorkspaceLock>>,
+    /// Why there is no lock, when the file system cannot lock files.
+    unlocked: Option<String>,
     /// Checkpoint after this many appended records, or only on request.
     checkpoint_interval: Option<usize>,
     pending_entries: usize,
@@ -67,6 +71,16 @@ impl Autocommit {
         previous: Option<&Autocommit>,
     ) -> Result<Self> {
         let lock = lock_workspace(path, previous)?;
+        Self::write_new(state, format, path, lock)
+    }
+
+    /// Write `state` to `path` under `lock`, which the caller has taken.
+    fn write_new(
+        state: &SessionState,
+        format: DurabilityFormat,
+        path: &Path,
+        lock: WorkspaceLockState,
+    ) -> Result<Self> {
         let autocommit = Self::new(format, state.storage_format().clone(), path, lock);
         state.replace_workspace(format, &autocommit.storage_format, &autocommit.path)?;
         Ok(autocommit)
@@ -89,35 +103,61 @@ impl Autocommit {
         options: &WorkspaceCreateOptions,
     ) -> Result<Self> {
         Self::create_with_options_replacing(state, format, path.as_ref(), options, None)
+            .map_err(|failure| failure.error)
     }
 
+    /// [`Autocommit::create_with_options`], reusing the lock of `previous` when it
+    /// is autocommit on the same workspace, which is being replaced.
+    ///
+    /// On error, the failure says whether the files at `path` were changed
+    /// first. `state` is changed only on success.
     pub(crate) fn create_with_options_replacing(
         state: &mut SessionState,
         format: DurabilityFormat,
         path: &Path,
         options: &WorkspaceCreateOptions,
         previous: Option<&Autocommit>,
-    ) -> Result<Self> {
-        let operator = match options.plan(state.storage_format())? {
-            CreatePlan::Write => return Self::create_replacing(state, format, path, previous),
-            CreatePlan::Upgrade(operator) => operator,
+    ) -> std::result::Result<Self, CreateFailure> {
+        let operator = match options.plan(state.storage_format()) {
+            Ok(CreatePlan::Write) => {
+                let lock = lock_workspace(path, previous).map_err(CreateFailure::unchanged)?;
+                return Self::write_new(state, format, path, lock).map_err(CreateFailure::changed);
+            }
+            Ok(CreatePlan::Upgrade(operator)) => operator,
+            Err(err) => return Err(CreateFailure::unchanged(err)),
         };
-        let lock = lock_workspace(path, previous)?.ok_or_else(|| {
-            GrmError::FormatMigration(format!(
-                "cannot create '{}' in storage format version 1: its file system does not                  support the file lock a format migration needs",
+        let lock = lock_workspace(path, previous).map_err(CreateFailure::unchanged)?;
+        let lock = lock.lock.ok_or_else(|| {
+            CreateFailure::unchanged(GrmError::FormatMigration(format!(
+                "cannot create '{}' in storage format version 1: its file system does not \
+                 support the file lock a format migration needs",
                 path.display()
-            ))
+            )))
         })?;
-        state.replace_workspace(format, &StorageFormat::V0, path)?;
-        format_migration::run_locked(format, path, operator, &lock, None)?;
-        let mut migrated = SessionState::new();
-        migrated.recover_durable(format, path)?;
-        *state = migrated;
+        let upgraded = (|| {
+            state.replace_workspace(format, &StorageFormat::V0, path)?;
+            let stop = super::test_hooks::create_stop(path);
+            let report = format_migration::run_locked(format, path, operator, &lock, stop)?;
+            if let Some(stop) = stop {
+                return Err(GrmError::FormatMigration(format!(
+                    "migration {} of '{}' stopped at {stop:?} by an injected test fault",
+                    report.migration_id,
+                    path.display()
+                )));
+            }
+            let mut migrated = SessionState::new();
+            migrated.recover_durable(format, path)?;
+            Ok(migrated)
+        })();
+        *state = upgraded.map_err(CreateFailure::changed)?;
         Ok(Self::new(
             format,
             state.storage_format().clone(),
             path,
-            Some(lock),
+            WorkspaceLockState {
+                lock: Some(lock),
+                unlocked: None,
+            },
         ))
     }
 
@@ -139,13 +179,14 @@ impl Autocommit {
         format: DurabilityFormat,
         storage_format: StorageFormat,
         path: &Path,
-        lock: Option<Arc<WorkspaceLock>>,
+        lock: WorkspaceLockState,
     ) -> Self {
         Self {
             format,
             storage_format,
             path: path.to_path_buf(),
-            lock,
+            lock: lock.lock,
+            unlocked: lock.unlocked,
             checkpoint_interval: None,
             pending_entries: 0,
             log_len: 0,
@@ -172,6 +213,34 @@ impl Autocommit {
     /// The workspace's storage format, which every save writes.
     pub fn storage_format(&self) -> &StorageFormat {
         &self.storage_format
+    }
+
+    /// Why this autocommit runs without the workspace lock, when the file system
+    /// cannot lock files: another GRM process could then write the workspace at
+    /// the same time, and format migrations refuse to run on it. `None` when it
+    /// holds the lock.
+    pub fn running_unlocked(&self) -> Option<&str> {
+        self.unlocked.as_deref()
+    }
+
+    /// The one-line warning every binary shows when this autocommit runs without
+    /// the workspace lock, or `None` when it holds the lock.
+    pub fn unlocked_warning(&self) -> Option<String> {
+        self.unlocked
+            .as_deref()
+            .map(|reason| unlocked_warning(&self.path, reason))
+    }
+
+    /// Whether this autocommit saves to the workspace at `path`.
+    pub(crate) fn targets(&self, path: &Path) -> bool {
+        match &self.lock {
+            Some(lock) => lock.covers(path),
+            None => {
+                let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+                self.path == path
+                    || canonical(&self.path).is_some_and(|own| canonical(path) == Some(own))
+            }
+        }
     }
 
     /// Whether the last save failed and the session has not been reloaded since.
@@ -335,26 +404,70 @@ impl Autocommit {
     }
 }
 
+/// Why creating a workspace failed, and whether its files were changed first.
+#[derive(Debug)]
+pub(crate) struct CreateFailure {
+    pub(crate) error: GrmError,
+    /// Whether anything at the path was written before the failure. When it
+    /// was, an autocommit that was saving there no longer matches the files.
+    pub(crate) files_changed: bool,
+}
+
+impl CreateFailure {
+    fn unchanged(error: GrmError) -> Self {
+        Self {
+            error,
+            files_changed: false,
+        }
+    }
+
+    fn changed(error: GrmError) -> Self {
+        Self {
+            error,
+            files_changed: true,
+        }
+    }
+}
+
+/// The workspace lock an autocommit holds, or why it holds none.
+struct WorkspaceLockState {
+    lock: Option<Arc<WorkspaceLock>>,
+    unlocked: Option<String>,
+}
+
+fn unlocked_warning(path: &Path, reason: &str) -> String {
+    format!(
+        "warning: autocommit on '{}' runs without the workspace lock, because its file system \
+         does not support file locks ({reason}); another GRM process could write it at the same \
+         time, and format migrations refuse to run on it",
+        path.display()
+    )
+}
+
 /// The lock for autocommit on `path`: `previous`'s, when it is autocommit on the
-/// same workspace, or a new one. `None` when the file system has no file locks.
-fn lock_workspace(
-    path: &Path,
-    previous: Option<&Autocommit>,
-) -> Result<Option<Arc<WorkspaceLock>>> {
+/// same workspace, or a new one. No lock when the file system has no file locks.
+fn lock_workspace(path: &Path, previous: Option<&Autocommit>) -> Result<WorkspaceLockState> {
     if let Some(lock) = previous
         .and_then(|previous| previous.lock.as_ref())
         .filter(|lock| lock.covers(path))
     {
-        return Ok(Some(Arc::clone(lock)));
+        return Ok(WorkspaceLockState {
+            lock: Some(Arc::clone(lock)),
+            unlocked: None,
+        });
     }
     match WorkspaceLock::try_acquire(path)? {
-        LockAttempt::Locked(lock) => Ok(Some(Arc::new(lock))),
+        LockAttempt::Locked(lock) => Ok(WorkspaceLockState {
+            lock: Some(Arc::new(lock)),
+            unlocked: None,
+        }),
         LockAttempt::Unsupported(err) => {
-            log::warn!(
-                "autocommit on '{}' runs without the workspace lock: {err}",
-                path.display()
-            );
-            Ok(None)
+            let reason = err.to_string();
+            log::warn!("{}", unlocked_warning(path, &reason));
+            Ok(WorkspaceLockState {
+                lock: None,
+                unlocked: Some(reason),
+            })
         }
     }
 }

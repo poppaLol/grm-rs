@@ -676,8 +676,18 @@ impl SessionState {
 
     /// Save this session to `path` in the session's storage format, replacing the
     /// backup and clearing the append log.
+    ///
+    /// A save never moves a workspace back to an older storage format: when
+    /// `path` holds a checkpoint whose header declares a newer format version
+    /// than the session's, the save is refused with
+    /// [`GrmError::StorageFormat`](crate::GrmError::StorageFormat) and nothing is
+    /// written. Only the header is read. A new path, a file in the same or an
+    /// older format, and a file with no header this runtime recognizes are saved
+    /// over as before. The check takes no workspace lock.
     pub fn save_workspace(&self, format: DurabilityFormat, path: impl AsRef<Path>) -> Result<()> {
-        self.save_workspace_in(format, &self.storage_format, path.as_ref())
+        let path = path.as_ref();
+        refuse_newer_format_target(&self.storage_format, path)?;
+        self.save_workspace_in(format, &self.storage_format, path)
     }
 
     /// Save this session to `path` in `storage`, which the caller owns, such as an
@@ -4397,6 +4407,13 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                     if let Some(error) = target.checkpoint_error() {
                         writeln!(self.writer, "Last checkpoint failed: {error}")?;
                     }
+                    if let Some(reason) = target.running_unlocked() {
+                        writeln!(
+                            self.writer,
+                            "Running without the workspace lock: the file system does not \
+                             support file locks ({reason})."
+                        )?;
+                    }
                 } else {
                     writeln!(self.writer, "Autocommit is disabled.")?;
                 }
@@ -5338,7 +5355,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .with_checkpoint_interval(CHECKPOINT_INTERVAL),
         );
         self.clear_transaction_ops();
-        Ok(())
+        self.write_unlocked_warning()
     }
 
     /// Enable autocommit in the storage format version `options` asks for. For
@@ -5355,16 +5372,52 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 "session.autocommit --format-version cannot run inside a transaction".into(),
             ));
         }
-        self.autocommit = Some(
-            Autocommit::create_with_options_replacing(
-                &mut self.state,
-                format.durability_format(),
-                &path,
-                options,
-                self.autocommit.as_ref(),
-            )?
-            .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+        let created = Autocommit::create_with_options_replacing(
+            &mut self.state,
+            format.durability_format(),
+            &path,
+            options,
+            self.autocommit.as_ref(),
         );
+        match created {
+            Ok(autocommit) => {
+                self.autocommit = Some(autocommit.with_checkpoint_interval(CHECKPOINT_INTERVAL));
+                self.write_unlocked_warning()
+            }
+            Err(failure)
+                if failure.files_changed
+                    && self
+                        .autocommit
+                        .as_ref()
+                        .is_some_and(|previous| previous.targets(&path)) =>
+            {
+                // The previous autocommit saved to the files the create rewrote,
+                // in their old format and with their old log; another save from it
+                // could leave a workspace that no longer loads.
+                self.autocommit = None;
+                Err(crate::GrmError::FormatMigration(format!(
+                    "{}. Autocommit on '{}' has been turned off, because it was saving to the \
+                     files this command rewrote; {}. The session in memory is unchanged; load \
+                     the workspace again with session.load, or enable autocommit again",
+                    failure.error,
+                    path.display(),
+                    describe_workspace_files(format.durability_format(), &path)
+                )))
+            }
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    /// Warn in the session's output when autocommit runs without the workspace
+    /// lock.
+    fn write_unlocked_warning(&mut self) -> Result<()> {
+        if let Some(warning) = self
+            .autocommit
+            .as_ref()
+            .and_then(Autocommit::unlocked_warning)
+        {
+            writeln!(self.writer, "{warning}")?;
+        }
         Ok(())
     }
 
@@ -5762,6 +5815,47 @@ fn read_workspace(format: DurabilityFormat, path: &Path) -> Result<(LoadedWorksp
     };
     replay_session_log(path, &mut loaded)?;
     Ok((loaded, source))
+}
+
+/// Refuse a plain save of content in `own` over a checkpoint at `path` whose
+/// header declares a newer storage format version.
+fn refuse_newer_format_target(own: &StorageFormat, path: &Path) -> Result<()> {
+    use std::io::Read as _;
+    let Ok(file) = fs::File::open(path) else {
+        return Ok(());
+    };
+    let mut prefix = Vec::new();
+    if file
+        .take(storage_layout::FORMAT_PROBE_LEN)
+        .read_to_end(&mut prefix)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let own = own.version();
+    match storage_layout::declared_format_version(&prefix) {
+        Some(target) if target > own => Err(crate::GrmError::StorageFormat(format!(
+            "'{}' is a storage format version {target} workspace, newer than this session's \
+             format version {own}; saving over it would move it back to version {own}, so \
+             nothing was written. Save to another path, or load the workspace and save from \
+             that session",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// What the files of the workspace at `path` hold, for an error after they may
+/// have been rewritten.
+fn describe_workspace_files(format: DurabilityFormat, path: &Path) -> String {
+    match read_workspace(format, path) {
+        Ok((loaded, _)) => format!(
+            "the files at '{}' load, in storage format version {}",
+            path.display(),
+            loaded.format.version()
+        ),
+        Err(err) => format!("the files at '{}' do not load: {err}", path.display()),
+    }
 }
 
 /// The storage format of one checkpoint file, read without its append log and

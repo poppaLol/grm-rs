@@ -22,7 +22,7 @@ use grm_rs::{
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule};
 use serde_json::{json, Value};
@@ -61,6 +61,7 @@ impl PySession {
     #[new]
     #[pyo3(signature = (*, autocommit=false, autocommit_path=None, autocommit_format="json", format_version=None, operator=None))]
     fn new(
+        py: Python<'_>,
         autocommit: bool,
         autocommit_path: Option<String>,
         autocommit_format: &str,
@@ -101,6 +102,9 @@ impl PySession {
             }),
             None => None,
         };
+        if let Some(warning) = autocommit.as_ref().and_then(Autocommit::unlocked_warning) {
+            PyErr::warn_bound(py, &py.get_type_bound::<PyRuntimeWarning>(), &warning, 1)?;
+        }
         Ok(Self { state, autocommit })
     }
 

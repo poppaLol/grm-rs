@@ -88,6 +88,10 @@ impl GrmMcpServer {
             }
             None => None,
         };
+        // Stdout carries the MCP protocol, so the warning goes to stderr.
+        if let Some(warning) = autocommit.as_ref().and_then(Autocommit::unlocked_warning) {
+            eprintln!("grm-mcp: {warning}");
+        }
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),

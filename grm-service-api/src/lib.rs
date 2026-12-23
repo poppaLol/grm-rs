@@ -1081,6 +1081,9 @@ impl InProcessWorkspaceService {
                 };
                 let workspace =
                     grm_rs::Workspace::create_local(&path, request.format.into(), options)?;
+                if let Some(warning) = workspace.unlocked_warning() {
+                    eprintln!("workspace '{}': {warning}", workspace_ref.id);
+                }
                 let handle = self.next_workspace_handle()?;
                 self.workspaces.insert(handle.id.clone(), workspace);
                 self.workspace_handles
@@ -1122,10 +1125,11 @@ impl InProcessWorkspaceService {
                         workspace: Some(workspace_ref),
                     });
                 }
-                (
-                    grm_rs::Workspace::open_autocommit(request.format.into(), path)?,
-                    Some(workspace_ref),
-                )
+                let workspace = grm_rs::Workspace::open_autocommit(request.format.into(), path)?;
+                if let Some(warning) = workspace.unlocked_warning() {
+                    eprintln!("workspace '{}': {warning}", workspace_ref.id);
+                }
+                (workspace, Some(workspace_ref))
             }
             (None, Some(snapshot_handle)) => {
                 let snapshot = self
