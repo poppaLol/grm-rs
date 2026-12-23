@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grm_service_api::{
@@ -21,10 +22,19 @@ fn event(
 ) -> SecurityAuditEvent {
     let (event_id, service_sequence) = store.allocate_event_identity().unwrap();
     SecurityAuditEvent {
-        schema_version: SECURITY_AUDIT_SCHEMA_VERSION,
         event_id,
-        request_id,
         service_sequence,
+        ..unnumbered_event(request_id, stage)
+    }
+}
+
+/// An event without an identity, for `append_with_next_identity` to number.
+fn unnumbered_event(request_id: u64, stage: SecurityAuditStage) -> SecurityAuditEvent {
+    SecurityAuditEvent {
+        schema_version: SECURITY_AUDIT_SCHEMA_VERSION,
+        event_id: 0,
+        request_id,
+        service_sequence: 0,
         timestamp: SystemTime::now(),
         service_identity: "grm-local-workspace-service".into(),
         mode: SecurityAuditMode::Mandatory,
@@ -1091,4 +1101,411 @@ fn recovery_log_or_metadata_sync_failure_remains_degraded() {
         assert_eq!(store.health(), SecurityAuditSinkHealth::Degraded);
         assert_eq!(store.retained_events(), retained);
     }
+}
+
+/// The `(event_id, service_sequence)` of each complete record, in log order.
+fn log_identities(log: &std::path::Path) -> Vec<(u64, u64)> {
+    fs::read(log)
+        .unwrap()
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+            (
+                value["event"]["event_id"].as_u64().unwrap(),
+                value["event"]["service_sequence"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn rewrite_log_records(log: &std::path::Path, mutate: impl Fn(usize, &mut serde_json::Value)) {
+    let mut bytes = Vec::new();
+    for (index, line) in fs::read(log)
+        .unwrap()
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let mut value: serde_json::Value = serde_json::from_slice(line).unwrap();
+        mutate(index, &mut value);
+        bytes.extend(serde_json::to_vec(&value).unwrap());
+        bytes.push(b'\n');
+    }
+    fs::write(log, bytes).unwrap();
+}
+
+/// The order in which twenty records with consecutive identities reach the log in
+/// `out_of_order_store`: three adjacent pairs swapped, and one record that lands five
+/// records late, the way two requests that take identities and then append can
+/// interleave.
+const WRITE_ORDER: [usize; 20] = [
+    0, 1, 3, 2, 4, 6, 5, 7, 8, 10, 9, 11, 13, 14, 15, 16, 17, 12, 18, 19,
+];
+/// Records in `WRITE_ORDER` that follow a record with a higher event id.
+const WRITTEN_OUT_OF_ORDER: usize = 4;
+
+/// A store whose log holds `WRITE_ORDER`, written through the store's own `append`
+/// as the service did before it took the identity and wrote under one lock.
+fn out_of_order_store() -> (tempfile::TempDir, std::path::PathBuf, Vec<u64>) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    let events: Vec<_> = (0..WRITE_ORDER.len())
+        .map(|_| event(&store, request_id, SecurityAuditStage::Attempt))
+        .collect();
+    let mut ids: Vec<u64> = events.iter().map(|event| event.event_id).collect();
+    for index in WRITE_ORDER {
+        store.append(events[index].clone()).unwrap();
+    }
+    let log = store.audit_directory().join("security-audit.log");
+    drop(store);
+    let written: Vec<u64> = log_identities(&log).iter().map(|(id, _)| *id).collect();
+    assert_ne!(written, ids, "the log must start out of order");
+    ids.sort_unstable();
+    (temp, log, ids)
+}
+
+fn assert_open_refused(temp: &tempfile::TempDir, case: &str) {
+    assert!(
+        matches!(
+            DurableSecurityAuditStore::open_default(temp.path()),
+            Err(SecurityAuditStoreOpenError::InconsistentStore)
+        ),
+        "{case}"
+    );
+}
+
+#[test]
+fn a_log_with_records_out_of_id_order_opens_with_them_in_id_order() {
+    let (temp, log, ids) = out_of_order_store();
+    let before = fs::read(&log).unwrap();
+    let store = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    let retained: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(retained, ids, "every record is kept, in event id order");
+    let sequences: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.service_sequence)
+        .collect();
+    assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(store.recovery().out_of_order_records, WRITTEN_OUT_OF_ORDER);
+    assert!(!store.recovery().ignored_torn_final_record);
+    assert_eq!(
+        fs::read(&log).unwrap(),
+        before,
+        "opening does not rewrite the log just to reorder it"
+    );
+
+    // New records go after the recovered ones and the store reopens again.
+    let request_id = store.allocate_request_id().unwrap();
+    store
+        .append_with_next_identity(
+            unnumbered_event(request_id, SecurityAuditStage::Attempt),
+            true,
+        )
+        .unwrap();
+    let newest = store.retained_events().last().unwrap().event_id;
+    assert!(newest > *ids.last().unwrap());
+    drop(store);
+    let reopened = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert_eq!(reopened.retained_events().len(), ids.len() + 1);
+    assert_eq!(reopened.retained_events().last().unwrap().event_id, newest);
+}
+
+#[test]
+fn a_torn_final_record_after_out_of_order_records_is_still_ignored() {
+    let (temp, log, ids) = out_of_order_store();
+    OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"{torn")
+        .unwrap();
+    let store = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert!(store.recovery().ignored_torn_final_record);
+    let retained: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(retained, ids);
+    // Repairing the tail rewrites the log, and it is written in event id order.
+    let written: Vec<u64> = log_identities(&log).iter().map(|(id, _)| *id).collect();
+    assert_eq!(written, ids);
+}
+
+#[test]
+fn compaction_writes_out_of_order_records_back_in_id_order() {
+    let (temp, log, ids) = out_of_order_store();
+    // A lower count limit makes opening drop the oldest records and rewrite the log.
+    let store =
+        DurableSecurityAuditStore::open(temp.path(), 15, 64 * 1024, Duration::from_secs(3600))
+            .unwrap();
+    let kept = &ids[ids.len() - 15..];
+    let retained: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(retained, kept, "retention drops the lowest event ids");
+    let written = log_identities(&log);
+    assert_eq!(written.iter().map(|(id, _)| *id).collect::<Vec<_>>(), kept);
+    assert!(written.windows(2).all(|pair| pair[0].1 < pair[1].1));
+    drop(store);
+    let reopened =
+        DurableSecurityAuditStore::open(temp.path(), 15, 64 * 1024, Duration::from_secs(3600))
+            .unwrap();
+    assert_eq!(reopened.recovery().out_of_order_records, 0);
+}
+
+#[test]
+fn out_of_order_logs_still_refuse_duplicates_reused_sequences_and_foreign_records() {
+    // Two records with the same event id.
+    let (temp, log, ids) = out_of_order_store();
+    rewrite_log_records(&log, |index, value| {
+        if index == 5 {
+            value["event"]["event_id"] = ids[0].into();
+        }
+    });
+    assert_open_refused(&temp, "duplicate event id");
+
+    // Two records with the same service sequence.
+    let (temp, log, _) = out_of_order_store();
+    let first_sequence = log_identities(&log)[0].1;
+    rewrite_log_records(&log, |index, value| {
+        if index == 7 {
+            value["event"]["service_sequence"] = first_sequence.into();
+        }
+    });
+    assert_open_refused(&temp, "duplicate service sequence");
+
+    // Service sequence falls while event id rises: ordering by event id leaves the
+    // sequences out of order, which is refused.
+    let (temp, log, _) = out_of_order_store();
+    let identities = log_identities(&log);
+    let (low, high) = (identities[0].1, identities[1].1);
+    rewrite_log_records(&log, |index, value| match index {
+        0 => value["event"]["service_sequence"] = high.into(),
+        1 => value["event"]["service_sequence"] = low.into(),
+        _ => {}
+    });
+    assert_open_refused(&temp, "sequence falls as event id rises");
+
+    // A record above the reserved event id range.
+    let (temp, log, _) = out_of_order_store();
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(log.parent().unwrap().join("store-metadata")).unwrap())
+            .unwrap();
+    let reserved = metadata["reserved_event_id"].as_u64().unwrap();
+    rewrite_log_records(&log, |index, value| {
+        if index == 2 {
+            value["event"]["event_id"] = (reserved + 1).into();
+            value["event"]["service_sequence"] = (reserved + 1).into();
+        }
+    });
+    assert_open_refused(&temp, "record above the reserved range");
+
+    // A record from another store generation.
+    let (temp, log, _) = out_of_order_store();
+    rewrite_log_records(&log, |index, value| {
+        if index == 3 {
+            value["store_generation_id"] = "ffffffffffffffffffffffffffffffff".into();
+        }
+    });
+    assert_open_refused(&temp, "foreign store generation");
+}
+
+#[test]
+fn recovery_probe_accepts_records_out_of_id_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        64,
+        64 * 1024,
+        Duration::from_secs(3600),
+        hooks.clone(),
+    )
+    .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    let events: Vec<_> = (0..WRITE_ORDER.len())
+        .map(|_| event(&store, request_id, SecurityAuditStage::Attempt))
+        .collect();
+    let mut ids: Vec<u64> = events.iter().map(|event| event.event_id).collect();
+    ids.sort_unstable();
+    for index in WRITE_ORDER {
+        store.append(events[index].clone()).unwrap();
+    }
+    hooks.fail_next(AuditStoreFailurePoint::AuditLogWrite);
+    assert!(
+        store
+            .append(event(&store, request_id, SecurityAuditStage::Runtime))
+            .is_err()
+    );
+    assert_eq!(store.health(), SecurityAuditSinkHealth::Degraded);
+    assert_eq!(
+        store.try_recover().unwrap(),
+        SecurityAuditSinkHealth::Healthy
+    );
+    let retained: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(retained, ids);
+
+    // And again with a torn tail, which the probe repairs by rewriting in id order.
+    let log = store.audit_directory().join("security-audit.log");
+    OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"{torn")
+        .unwrap();
+    assert_eq!(
+        store.try_recover().unwrap(),
+        SecurityAuditSinkHealth::Healthy
+    );
+    let written: Vec<u64> = log_identities(&log).iter().map(|(id, _)| *id).collect();
+    assert_eq!(written, ids);
+}
+
+#[test]
+fn recovery_probe_still_refuses_duplicate_event_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let hooks = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        64,
+        64 * 1024,
+        Duration::from_secs(3600),
+        hooks.clone(),
+    )
+    .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    let first = event(&store, request_id, SecurityAuditStage::Attempt);
+    store.append(first.clone()).unwrap();
+    store
+        .append(event(
+            &store,
+            request_id,
+            SecurityAuditStage::Authentication,
+        ))
+        .unwrap();
+    let retained = store.retained_events();
+    let log = store.audit_directory().join("security-audit.log");
+    rewrite_log_records(&log, |index, value| {
+        if index == 1 {
+            value["event"]["event_id"] = first.event_id.into();
+        }
+    });
+    hooks.fail_next(AuditStoreFailurePoint::AuditLogWrite);
+    let _ = store.append(event(&store, request_id, SecurityAuditStage::Runtime));
+    assert!(store.try_recover().is_err());
+    assert_eq!(store.health(), SecurityAuditSinkHealth::Degraded);
+    assert_eq!(store.retained_events(), retained);
+}
+
+#[test]
+fn records_from_concurrent_writers_reach_the_log_in_id_order() {
+    const THREADS: usize = 8;
+    const RECORDS: usize = 40;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(DurableSecurityAuditStore::open_default(temp.path()).unwrap());
+    let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+    let writers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let request_id = store.allocate_request_id().unwrap();
+                for record in 0..RECORDS {
+                    // Like a request: mostly unsynced, with a durable record now and then.
+                    let durable = record % 4 == 3;
+                    store
+                        .append_with_next_identity(
+                            unnumbered_event(request_id, SecurityAuditStage::Runtime),
+                            durable,
+                        )
+                        .unwrap();
+                }
+                store.sync().unwrap();
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let log = store.audit_directory().join("security-audit.log");
+    let in_memory: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    // Every writer has finished, so this releases the store.
+    drop(store);
+
+    let written = log_identities(&log);
+    assert_eq!(written.len(), THREADS * RECORDS);
+    assert!(
+        written
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1),
+        "event ids and service sequences rise strictly through the log"
+    );
+    assert_eq!(
+        written.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        in_memory
+    );
+    let reopened = DurableSecurityAuditStore::open_default(temp.path()).unwrap();
+    assert_eq!(reopened.retained_events().len(), THREADS * RECORDS);
+    assert_eq!(reopened.recovery().out_of_order_records, 0);
+}
+
+#[test]
+fn numbering_and_writing_in_one_step_still_waits_for_the_disk_twice_per_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let instrumentation = AuditStoreInstrumentation::default();
+    let store = DurableSecurityAuditStore::open_with_instrumentation(
+        temp.path(),
+        32,
+        64 * 1024,
+        Duration::from_secs(3600),
+        instrumentation.clone(),
+    )
+    .unwrap();
+    let request_id = store.allocate_request_id().unwrap();
+    for stage in [
+        SecurityAuditStage::Attempt,
+        SecurityAuditStage::Authentication,
+        SecurityAuditStage::Authorization,
+        SecurityAuditStage::Admission,
+        SecurityAuditStage::Runtime,
+        SecurityAuditStage::Durability,
+        SecurityAuditStage::Delivery,
+    ] {
+        let durable = matches!(
+            stage,
+            SecurityAuditStage::Admission | SecurityAuditStage::Delivery
+        );
+        store
+            .append_with_next_identity(unnumbered_event(request_id, stage), durable)
+            .unwrap();
+    }
+    let stats = instrumentation.stats();
+    assert_eq!(stats.audit_log_writes, 7);
+    assert_eq!(stats.audit_log_syncs, 2);
+    let ids: Vec<u64> = store
+        .retained_events()
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(ids.iter().all(|id| *id != 0));
 }

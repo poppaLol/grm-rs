@@ -186,6 +186,13 @@ only after the event is durable, and are saved with the next range or recovery. 
 per counter at a reservation boundary, but reopening starts above the durable
 range ceiling and cannot duplicate identity within one generation.
 
+Each record is numbered and written under one lock, so the log holds records in
+event ID order. A log written by an earlier version can hold a record after one
+with a higher event ID, where two requests wrote at once; recovery orders records
+by event ID before validating them, and still refuses a repeated event ID or
+service sequence, a service sequence that falls as event ID rises, and a record
+above the reserved ranges.
+
 Best-effort profiles do not turn audit identity-allocation failure into an
 application failure. If durable request or event identity allocation fails,
 that request switches permanently to process-local-only correlation and makes
