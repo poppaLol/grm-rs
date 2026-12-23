@@ -6,6 +6,9 @@ WORKDIR /src
 
 COPY . .
 
+# Recorded in workspace storage format headers, e.g. --build-arg GRM_BUILD_REVISION=sha-ab144de.
+ARG GRM_BUILD_REVISION
+
 RUN cargo build --release \
     -p grm-service-api --bin grm-local-workspace-server \
     -p grm-service-api --bin grm-cert-fingerprint \

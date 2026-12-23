@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{GrmError, Result};
 
-use super::{DurabilityFormat, DurableOperation, SessionState, durability};
+use super::{DurabilityFormat, DurableOperation, SessionState, StorageFormat, durability};
 
 /// Number of appended records after which the interactive session and
 /// `Workspace` replace the append log with a checkpoint.
@@ -14,9 +14,14 @@ pub(crate) const CHECKPOINT_INTERVAL: usize = 8;
 /// save the same way. The owner applies a change to its `SessionState`, passes the
 /// resulting operations to `append`, and calls `recover` before it next uses the
 /// state. That keeps a change that was not saved from being read or built on.
+///
+/// The workspace keeps its storage format: the format of the session it was
+/// created from, or of the file it was resumed from. Every checkpoint and log
+/// record is written in that format, whatever is loaded into the session.
 #[derive(Debug, Clone)]
 pub struct Autocommit {
     format: DurabilityFormat,
+    storage_format: StorageFormat,
     path: PathBuf,
     /// Checkpoint after this many appended records, or only on request.
     checkpoint_interval: Option<usize>,
@@ -38,8 +43,8 @@ impl Autocommit {
         format: DurabilityFormat,
         path: impl AsRef<Path>,
     ) -> Result<Self> {
-        let autocommit = Self::new(format, path.as_ref());
-        state.replace_workspace(format, &autocommit.path)?;
+        let autocommit = Self::new(format, state.storage_format().clone(), path.as_ref());
+        state.replace_workspace(format, &autocommit.storage_format, &autocommit.path)?;
         Ok(autocommit)
     }
 
@@ -49,15 +54,17 @@ impl Autocommit {
         format: DurabilityFormat,
         path: impl AsRef<Path>,
     ) -> Result<Self> {
-        let mut autocommit = Self::new(format, path.as_ref());
-        state.recover_durable(format, &autocommit.path)?;
+        let path = path.as_ref();
+        state.recover_durable(format, path)?;
+        let mut autocommit = Self::new(format, state.storage_format().clone(), path);
         autocommit.log_len = autocommit.complete_log_len()?;
         Ok(autocommit)
     }
 
-    fn new(format: DurabilityFormat, path: &Path) -> Self {
+    fn new(format: DurabilityFormat, storage_format: StorageFormat, path: &Path) -> Self {
         Self {
             format,
+            storage_format,
             path: path.to_path_buf(),
             checkpoint_interval: None,
             pending_entries: 0,
@@ -80,6 +87,11 @@ impl Autocommit {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The workspace's storage format, which every save writes.
+    pub fn storage_format(&self) -> &StorageFormat {
+        &self.storage_format
     }
 
     /// Whether the last save failed and the session has not been reloaded since.
@@ -122,8 +134,26 @@ impl Autocommit {
     /// Save all of `state`, for a change that has no durable operations, such as
     /// loading another file. On error, `state` must be passed to `recover` before it
     /// is used again.
-    pub fn save_all(&mut self, state: &SessionState) -> Result<()> {
-        let written = state.replace_workspace(self.format, &self.path);
+    ///
+    /// The workspace keeps its storage format, and `state` takes it on. Content
+    /// loaded from a file in an older format is written in the workspace's format,
+    /// which stores everything the older one can. Content loaded from a file in a
+    /// newer format is refused, because the workspace's format may not be able to
+    /// store it, and writing it there would silently move it back to that format.
+    pub fn save_all(&mut self, state: &mut SessionState) -> Result<()> {
+        let loaded = state.storage_format().version();
+        let workspace = self.storage_format.version();
+        if loaded > workspace {
+            self.save_failed = true;
+            return Err(GrmError::StorageFormat(format!(
+                "content in storage format version {loaded} cannot be loaded into '{}', \
+                 a format version {workspace} workspace; the workspace is unchanged and \
+                 will be reloaded before the next operation",
+                self.path.display()
+            )));
+        }
+        state.set_storage_format(self.storage_format.clone());
+        let written = state.replace_workspace(self.format, &self.storage_format, &self.path);
         self.checkpoint_written(&written);
         written.map_err(|err| self.save_failure(err))?;
         self.save_failed = false;
@@ -163,6 +193,13 @@ impl Autocommit {
         saved
             .recover_durable(self.format, &self.path)
             .map_err(|err| reload_error(&err))?;
+        if saved.storage_format() != &self.storage_format {
+            return Err(reload_error(&format!(
+                "it is now in storage format version {}, but this workspace writes version {}",
+                saved.storage_format().version(),
+                self.storage_format.version()
+            )));
+        }
         *state = saved;
         self.save_failed = false;
         Ok(true)
@@ -182,7 +219,7 @@ impl Autocommit {
         // Saving the session to this same path elsewhere clears the log.
         self.log_len = self.complete_log_len()?;
         for op in ops {
-            state.append_durable_operation(&self.path, op)?;
+            state.append_durable_operation_in(&self.storage_format, &self.path, op)?;
         }
         self.complete_log_len()
     }
@@ -193,7 +230,7 @@ impl Autocommit {
     }
 
     fn write_checkpoint(&mut self, state: &SessionState) -> Result<()> {
-        let written = state.checkpoint_durable(self.format, &self.path);
+        let written = state.save_workspace_in(self.format, &self.storage_format, &self.path);
         self.checkpoint_written(&written);
         written
     }

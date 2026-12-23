@@ -5,16 +5,16 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bincode::Options;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
+use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
 use super::{DurabilityFormat, DurableOperation};
 use crate::backend::{
-    AccessPath, BinaryPersistedGraphStore, ExecutionPlan, GraphStore, PersistedGraphStore,
-    PlanStep, PlanStepKind, PlannerStepMetadata, ProfileStepMetrics, system_index_catalog,
+    AccessPath, ExecutionPlan, GraphStore, PlanStep, PlanStepKind, PlannerStepMetadata,
+    ProfileStepMetrics, system_index_catalog,
 };
 use crate::dsl::{
     CompareOp, Direction, GraphQuery, HopMatch, MatchClause, NodeMatch, Return, ReturnKind, VarGen,
@@ -41,29 +41,26 @@ use crate::{
     RuntimeRelModel, RuntimeValueType, SessionModelCatalog, StoredNode, StoredRel,
 };
 
-const MAX_BINARY_SESSION_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BINARY_SESSION_FILE_BYTES: u64 = storage_layout::MAX_BINARY_CHECKPOINT_BYTES;
 
 pub struct SessionState {
     client: GraphClient<InMemoryBackend>,
     catalog: SessionModelCatalog,
+    /// The format this session was loaded in, which every save writes again.
+    storage_format: StorageFormat,
+}
+
+/// A workspace read from disk, not yet installed in a session.
+struct LoadedWorkspace {
+    store: GraphStore,
+    catalog: SessionModelCatalog,
+    format: StorageFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadSource {
     Primary,
     Backup,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedSession {
-    graph: PersistedGraphStore,
-    catalog: SessionModelCatalog,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BinaryPersistedSession {
-    graph: BinaryPersistedGraphStore,
-    catalog: SessionModelCatalog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,7 +342,14 @@ impl SessionState {
         Self {
             client: GraphClient::new(InMemoryBackend::new()),
             catalog: SessionModelCatalog::new(),
+            storage_format: StorageFormat::V0,
         }
+    }
+
+    /// The storage format this session's saves write: the format it was loaded
+    /// in, or version 0 for a new session.
+    pub fn storage_format(&self) -> &StorageFormat {
+        &self.storage_format
     }
 
     pub fn client(&self) -> &GraphClient<InMemoryBackend> {
@@ -359,6 +363,7 @@ impl SessionState {
             .backend()
             .replace_store(self.client.backend().snapshot_store());
         snapshot.catalog = self.catalog.clone();
+        snapshot.storage_format = self.storage_format.clone();
         snapshot
     }
 
@@ -367,6 +372,7 @@ impl SessionState {
             .backend()
             .replace_store(snapshot.client.backend().snapshot_store());
         self.catalog = snapshot.catalog;
+        self.storage_format = snapshot.storage_format;
     }
 
     /// Execute the structured runtime request slice intended for future service callers.
@@ -548,13 +554,6 @@ impl SessionState {
         &self.catalog
     }
 
-    fn persisted_session(&self) -> PersistedSession {
-        PersistedSession {
-            graph: self.client.backend().snapshot_store().to_persisted(),
-            catalog: self.catalog.clone(),
-        }
-    }
-
     fn interchange_document(&self) -> InterchangeDocument {
         let store = self.client.backend().snapshot_store();
         let node_models = self.catalog.list_node_models();
@@ -638,11 +637,15 @@ impl SessionState {
             .unwrap_or_else(|| rel.rel_type.clone())
     }
 
-    fn apply_persisted_session(&mut self, persisted: PersistedSession) {
-        self.client
-            .backend()
-            .replace_store(GraphStore::from_persisted(persisted.graph));
-        self.catalog = persisted.catalog;
+    fn install_workspace(&mut self, loaded: LoadedWorkspace) {
+        let LoadedWorkspace {
+            store,
+            catalog,
+            format,
+        } = loaded;
+        self.client.backend().replace_store(store);
+        self.catalog = catalog;
+        self.storage_format = format;
     }
 
     fn is_empty_for_import(&self) -> bool {
@@ -658,11 +661,28 @@ impl SessionState {
         self.save_workspace(format, path)
     }
 
+    /// Save this session to `path` in the session's storage format, replacing the
+    /// backup and clearing the append log.
     pub fn save_workspace(&self, format: DurabilityFormat, path: impl AsRef<Path>) -> Result<()> {
-        match format {
-            DurabilityFormat::Json => self.save_to_json(path),
-            DurabilityFormat::Binary => self.save_to_binary(path),
-        }
+        self.save_workspace_in(format, &self.storage_format, path.as_ref())
+    }
+
+    /// Save this session to `path` in `storage`, which the caller owns, such as an
+    /// autocommit workspace's format.
+    pub(crate) fn save_workspace_in(
+        &self,
+        format: DurabilityFormat,
+        storage: &StorageFormat,
+        path: &Path,
+    ) -> Result<()> {
+        use crate::error::GrmError::SaveAborted;
+        let bytes = self.encode_checkpoint(format, storage)?;
+        write_file_atomically_with_backup(path, &bytes).map_err(|_| match format {
+            DurabilityFormat::Json => SaveAborted("failed to write JSON session file"),
+            DurabilityFormat::Binary => SaveAborted("failed to write binary session file"),
+        })?;
+        durability::clear_log(path).map_err(|_| SaveAborted("failed to clear session log file"))?;
+        Ok(())
     }
 
     pub fn recover_durable(
@@ -673,6 +693,8 @@ impl SessionState {
         self.load_workspace(format, path)
     }
 
+    /// Load the workspace at `path`, replaying its append log. The session then
+    /// saves in the format the workspace was stored in.
     pub fn load_workspace(
         &mut self,
         format: DurabilityFormat,
@@ -686,10 +708,9 @@ impl SessionState {
         format: DurabilityFormat,
         path: impl AsRef<Path>,
     ) -> Result<LoadSource> {
-        match format {
-            DurabilityFormat::Json => self.load_from_json_with_source(path),
-            DurabilityFormat::Binary => self.load_from_binary_with_source(path),
-        }
+        let (loaded, source) = read_workspace(format, path.as_ref())?;
+        self.install_workspace(loaded);
+        Ok(source)
     }
 
     pub fn append_durable_operation(
@@ -697,28 +718,34 @@ impl SessionState {
         path: impl AsRef<Path>,
         entry: &DurableOperation,
     ) -> Result<()> {
-        let path = path.as_ref();
-        durability::append_operation(path, entry).map_err(|err| {
-            crate::GrmError::Backend(format!(
-                "failed to append durable operation for '{}': {}",
-                path.display(),
-                err
-            ))
-        })
+        append_durable_operation_in(&self.storage_format, path.as_ref(), entry)
     }
 
-    /// Save this session over whatever `path` holds, where the append log belongs to
-    /// the content being replaced.
+    /// Append `entry` to the log at `path` in `storage`, which the caller owns,
+    /// such as an autocommit workspace's format.
+    pub(crate) fn append_durable_operation_in(
+        &self,
+        storage: &StorageFormat,
+        path: &Path,
+        entry: &DurableOperation,
+    ) -> Result<()> {
+        append_durable_operation_in(storage, path, entry)
+    }
+
+    /// Save this session over whatever `path` holds, in `storage`, where the
+    /// append log belongs to the content being replaced.
     ///
     /// The log is cleared as soon as the new file is in place. `save_workspace` writes
     /// the backup before that, and if it fails the old log would be replayed over the
     /// new content. For the same reason an old backup is not kept.
-    pub(crate) fn replace_workspace(&self, format: DurabilityFormat, path: &Path) -> Result<()> {
+    pub(crate) fn replace_workspace(
+        &self,
+        format: DurabilityFormat,
+        storage: &StorageFormat,
+        path: &Path,
+    ) -> Result<()> {
         use crate::error::GrmError::SaveAborted;
-        let bytes = match format {
-            DurabilityFormat::Json => self.session_json()?.into_bytes(),
-            DurabilityFormat::Binary => self.session_binary()?,
-        };
+        let bytes = self.encode_checkpoint(format, storage)?;
         write_file_atomically(path, &bytes)
             .map_err(|_| SaveAborted("failed to write session file"))?;
         durability::clear_log(path).map_err(|_| SaveAborted("failed to clear session log file"))?;
@@ -729,20 +756,32 @@ impl SessionState {
         })
     }
 
-    fn session_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(&self.persisted_session())
-            .map_err(|_| crate::error::GrmError::SaveAborted("failed to serialize session as JSON"))
+    /// Adopt `format` as this session's storage format, for content loaded into a
+    /// workspace that keeps its own format.
+    pub(crate) fn set_storage_format(&mut self, format: StorageFormat) {
+        self.storage_format = format;
+    }
+
+    /// Serialize a checkpoint of this session, reading the graph in place.
+    fn encode_checkpoint(
+        &self,
+        format: DurabilityFormat,
+        storage: &StorageFormat,
+    ) -> Result<Vec<u8>> {
+        let store = self.client.backend().store.lock().unwrap();
+        match format {
+            DurabilityFormat::Json => {
+                storage_layout::encode_json_checkpoint(storage, &store, &self.catalog)
+                    .map(String::into_bytes)
+            }
+            DurabilityFormat::Binary => {
+                storage_layout::encode_binary_checkpoint(storage, &store, &self.catalog)
+            }
+        }
     }
 
     pub fn save_to_json(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let json = self.session_json()?;
-        write_file_atomically_with_backup(path, json.as_bytes()).map_err(|_| {
-            crate::error::GrmError::SaveAborted("failed to write JSON session file")
-        })?;
-        durability::clear_log(path)
-            .map_err(|_| crate::error::GrmError::SaveAborted("failed to clear session log file"))?;
-        Ok(())
+        self.save_workspace(DurabilityFormat::Json, path)
     }
 
     pub fn export_to_json(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -862,67 +901,16 @@ impl SessionState {
         Ok(())
     }
 
-    fn session_binary(&self) -> Result<Vec<u8>> {
-        let persisted = BinaryPersistedSession {
-            graph: self
-                .client
-                .backend()
-                .snapshot_store()
-                .to_binary_persisted()?,
-            catalog: self.catalog.clone(),
-        };
-        bincode::serialize(&persisted).map_err(|_| {
-            crate::error::GrmError::SaveAborted("failed to serialize session as binary")
-        })
-    }
-
     pub fn save_to_binary(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let bytes = self.session_binary()?;
-        write_file_atomically_with_backup(path, &bytes).map_err(|_| {
-            crate::error::GrmError::SaveAborted("failed to write binary session file")
-        })?;
-        durability::clear_log(path)
-            .map_err(|_| crate::error::GrmError::SaveAborted("failed to clear session log file"))?;
-        Ok(())
+        self.save_workspace(DurabilityFormat::Binary, path)
     }
 
     pub fn load_from_json(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        self.load_from_json_with_source(path).map(|_| ())
-    }
-
-    fn load_from_json_with_source(&mut self, path: impl AsRef<Path>) -> Result<LoadSource> {
-        let path = path.as_ref();
-        let json = fs::read_to_string(path)
-            .map_err(|_| crate::error::GrmError::LoadAborted("failed to read JSON session file"))?;
-        match serde_json::from_str::<PersistedSession>(&json) {
-            Ok(persisted) => {
-                self.apply_persisted_session(persisted);
-                self.apply_session_log(path)?;
-                Ok(LoadSource::Primary)
-            }
-            Err(_) => self.load_json_backup(path),
-        }
+        self.load_workspace(DurabilityFormat::Json, path)
     }
 
     pub fn load_from_binary(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        self.load_from_binary_with_source(path).map(|_| ())
-    }
-
-    fn load_from_binary_with_source(&mut self, path: impl AsRef<Path>) -> Result<LoadSource> {
-        let path = path.as_ref();
-        let bytes = read_limited_binary_session_file(path, MAX_BINARY_SESSION_FILE_BYTES)?;
-        match deserialize_limited_binary_session(&bytes) {
-            Ok(persisted) => {
-                self.client
-                    .backend()
-                    .replace_store(GraphStore::from_binary_persisted(persisted.graph)?);
-                self.catalog = persisted.catalog;
-                self.apply_session_log(path)?;
-                Ok(LoadSource::Primary)
-            }
-            Err(_) => self.load_binary_backup(path),
-        }
+        self.load_workspace(DurabilityFormat::Binary, path)
     }
 
     pub fn register_model(&mut self, model: RuntimeNodeModel) -> Result<()> {
@@ -5253,7 +5241,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     /// Save the whole session, after a change that has no durable operations.
     fn save_all_autocommit(&mut self) -> Result<()> {
         if let Some(autocommit) = &mut self.autocommit {
-            autocommit.save_all(&self.state)?;
+            autocommit.save_all(&mut self.state)?;
             self.clear_transaction_ops();
         }
         Ok(())
@@ -5641,53 +5629,111 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 }
 
-impl SessionState {
-    fn apply_session_log(&mut self, path: &Path) -> Result<()> {
-        let entries = durability::read_operations(path)?;
-        if entries.is_empty() {
-            return Ok(());
+fn append_durable_operation_in(
+    storage: &StorageFormat,
+    path: &Path,
+    entry: &DurableOperation,
+) -> Result<()> {
+    durability::append_operation(path, entry, storage).map_err(|err| {
+        crate::GrmError::Backend(format!(
+            "failed to append durable operation for '{}': {}",
+            path.display(),
+            err
+        ))
+    })
+}
+
+/// Read the workspace at `path`: its checkpoint, or the backup when the
+/// checkpoint is damaged, with the append log replayed on top. Nothing is
+/// installed until all of it has been read.
+///
+/// A file in a storage format this runtime does not read is refused outright.
+/// The backup is not tried, because it holds the same bytes.
+fn read_workspace(format: DurabilityFormat, path: &Path) -> Result<(LoadedWorkspace, LoadSource)> {
+    let (mut loaded, source) = match read_checkpoint(format, path, false) {
+        Ok(loaded) => (loaded, LoadSource::Primary),
+        Err(CheckpointReadError::Fatal(err)) => return Err(err),
+        Err(CheckpointReadError::Damaged(_)) => {
+            let loaded =
+                read_checkpoint(format, &backup_path(path), true).map_err(|err| match err {
+                    CheckpointReadError::Fatal(err) | CheckpointReadError::Damaged(err) => err,
+                })?;
+            (loaded, LoadSource::Backup)
         }
+    };
+    replay_session_log(path, &mut loaded)?;
+    Ok((loaded, source))
+}
 
-        let mut store = self.client.backend().snapshot_store();
-        let mut catalog = self.catalog.clone();
-        for entry in &entries {
-            apply_session_log_entry(&mut store, &mut catalog, entry).map_err(|_| {
-                crate::error::GrmError::LoadAborted("failed to apply session log file")
+enum CheckpointReadError {
+    /// Loading stops here: the file could not be read at all, was refused for its
+    /// format version, or held a value that does not decode.
+    Fatal(crate::GrmError),
+    /// The file did not parse: the backup may be tried.
+    Damaged(crate::GrmError),
+}
+
+/// Read one checkpoint file, with the same errors loading has always given.
+fn read_checkpoint(
+    format: DurabilityFormat,
+    path: &Path,
+    is_backup: bool,
+) -> std::result::Result<LoadedWorkspace, CheckpointReadError> {
+    use crate::error::GrmError::LoadAborted;
+    use CheckpointReadError::{Damaged, Fatal};
+    let classify = |error: DecodeError, damaged: crate::GrmError| match error {
+        DecodeError::UnsupportedVersion(version) => Fatal(unsupported_version_error(path, version)),
+        DecodeError::Corrupt => Damaged(damaged),
+    };
+    match format {
+        DurabilityFormat::Json => {
+            let json = fs::read_to_string(path).map_err(|_| {
+                Fatal(LoadAborted(if is_backup {
+                    "failed to deserialize JSON session file"
+                } else {
+                    "failed to read JSON session file"
+                }))
             })?;
+            let (format, session) =
+                storage_layout::decode_json_checkpoint(&json).map_err(|err| {
+                    classify(err, LoadAborted("failed to deserialize JSON session file"))
+                })?;
+            let (store, catalog) = session.into_live();
+            Ok(LoadedWorkspace {
+                store,
+                catalog,
+                format,
+            })
         }
-
-        self.client.backend().replace_store(store);
-        self.catalog = catalog;
-        Ok(())
+        DurabilityFormat::Binary => {
+            let bytes = read_limited_binary_session_file(path, MAX_BINARY_SESSION_FILE_BYTES)
+                .map_err(Fatal)?;
+            let (format, session) =
+                storage_layout::decode_binary_checkpoint(&bytes).map_err(|err| {
+                    classify(
+                        err,
+                        LoadAborted("failed to deserialize binary session file"),
+                    )
+                })?;
+            let (store, catalog) = session.into_live().map_err(Fatal)?;
+            Ok(LoadedWorkspace {
+                store,
+                catalog,
+                format,
+            })
+        }
     }
+}
 
-    fn load_json_backup(&mut self, path: &Path) -> Result<LoadSource> {
-        let backup = backup_path(path);
-        let json = fs::read_to_string(&backup).map_err(|_| {
-            crate::error::GrmError::LoadAborted("failed to deserialize JSON session file")
-        })?;
-        let persisted: PersistedSession = serde_json::from_str(&json).map_err(|_| {
-            crate::error::GrmError::LoadAborted("failed to deserialize JSON session file")
-        })?;
-        self.apply_persisted_session(persisted);
-        self.apply_session_log(path)?;
-        Ok(LoadSource::Backup)
+/// Replay the append log beside `path` onto `loaded`, whose format the log must
+/// match.
+fn replay_session_log(path: &Path, loaded: &mut LoadedWorkspace) -> Result<()> {
+    let entries = durability::read_operations(path, &loaded.format)?;
+    for entry in &entries {
+        apply_session_log_entry(&mut loaded.store, &mut loaded.catalog, entry)
+            .map_err(|_| crate::error::GrmError::LoadAborted("failed to apply session log file"))?;
     }
-
-    fn load_binary_backup(&mut self, path: &Path) -> Result<LoadSource> {
-        let backup = backup_path(path);
-        let bytes = read_limited_binary_session_file(&backup, MAX_BINARY_SESSION_FILE_BYTES)?;
-        let persisted: BinaryPersistedSession = deserialize_limited_binary_session(&bytes)
-            .map_err(|_| {
-                crate::error::GrmError::LoadAborted("failed to deserialize binary session file")
-            })?;
-        self.client
-            .backend()
-            .replace_store(GraphStore::from_binary_persisted(persisted.graph)?);
-        self.catalog = persisted.catalog;
-        self.apply_session_log(path)?;
-        Ok(LoadSource::Backup)
-    }
+    Ok(())
 }
 
 fn read_limited_binary_session_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
@@ -5701,15 +5747,6 @@ fn read_limited_binary_session_file(path: &Path, max_bytes: u64) -> Result<Vec<u
     }
     fs::read(path)
         .map_err(|_| crate::error::GrmError::LoadAborted("failed to read binary session file"))
-}
-
-fn deserialize_limited_binary_session(
-    bytes: &[u8],
-) -> std::result::Result<BinaryPersistedSession, bincode::Error> {
-    bincode::options()
-        .with_fixint_encoding()
-        .with_limit(MAX_BINARY_SESSION_FILE_BYTES)
-        .deserialize(bytes)
 }
 
 fn apply_session_log_entry(
@@ -5782,19 +5819,13 @@ mod tests {
     #[test]
     fn limited_binary_session_deserialize_rejects_trailing_bytes() {
         let session = SessionState::new();
-        let persisted = BinaryPersistedSession {
-            graph: session
-                .client
-                .backend()
-                .snapshot_store()
-                .to_binary_persisted()
-                .unwrap(),
-            catalog: session.catalog.clone(),
-        };
-        let mut bytes = bincode::serialize(&persisted).unwrap();
+        let mut bytes = session
+            .encode_checkpoint(DurabilityFormat::Binary, &StorageFormat::V0)
+            .unwrap();
+        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_ok());
         bytes.extend_from_slice(b"trailing junk");
 
-        assert!(deserialize_limited_binary_session(&bytes).is_err());
+        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_err());
     }
 }
 
