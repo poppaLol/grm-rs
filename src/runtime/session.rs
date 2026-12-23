@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
-use super::format_migration::StorageCounts;
+use super::format_migration::{MigrationOperator, StorageCounts, WorkspaceCreateOptions};
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
 use super::{DurabilityFormat, DurableOperation};
 use crate::backend::{
@@ -3654,6 +3654,10 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         writeln!(self.writer, "  session.compact")?;
         writeln!(self.writer, "  session.autocommit --json <path>")?;
         writeln!(self.writer, "  session.autocommit --bin <path>")?;
+        writeln!(
+            self.writer,
+            "  session.autocommit --json|--bin <path> --format-version 0|1 [--operator <name>]"
+        )?;
         writeln!(self.writer, "  session.autocommit status")?;
         writeln!(self.writer, "  session.autocommit off")?;
         writeln!(self.writer, "  session.describe")?;
@@ -4401,25 +4405,37 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 self.disable_autocommit();
                 writeln!(self.writer, "Autocommit disabled.")?;
             }
-            [flag, path] => {
-                let format = SessionFileFormat::from_flag(flag).ok_or_else(|| {
-                    crate::GrmError::Constraint(
-                        "usage: session.autocommit --json <path> | session.autocommit --bin <path> | session.autocommit status | session.autocommit off".into(),
-                    )
-                })?;
-                self.enable_autocommit(format, PathBuf::from(path))?;
+            [flag, path, options @ ..] => {
+                let format = SessionFileFormat::from_flag(flag)
+                    .ok_or_else(|| crate::GrmError::Constraint(AUTOCOMMIT_USAGE.into()))?;
+                let create_options = parse_autocommit_create_options(options)?;
+                let path = PathBuf::from(path);
+                match &create_options {
+                    None => self.enable_autocommit(format, path.clone())?,
+                    Some(options) => {
+                        self.enable_autocommit_with_options(format, path.clone(), options)?
+                    }
+                }
                 writeln!(
                     self.writer,
                     "Autocommit enabled: {} {}",
                     format.flag(),
-                    path
+                    path.display()
                 )?;
+                if let StorageFormat::V1 { migration } = self.state.storage_format()
+                    && create_options.is_some()
+                {
+                    writeln!(
+                        self.writer,
+                        "Storage format version 1{}.",
+                        migration
+                            .as_ref()
+                            .map(|id| format!(" (migration {id}, recorded beside the workspace)"))
+                            .unwrap_or_default()
+                    )?;
+                }
             }
-            _ => {
-                return Err(crate::GrmError::Constraint(
-                    "usage: session.autocommit --json <path> | session.autocommit --bin <path> | session.autocommit status | session.autocommit off".into(),
-                ))
-            }
+            _ => return Err(crate::GrmError::Constraint(AUTOCOMMIT_USAGE.into())),
         }
 
         Ok(())
@@ -5325,6 +5341,33 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         Ok(())
     }
 
+    /// Enable autocommit in the storage format version `options` asks for. For
+    /// version 1 this runs the recorded 0-to-1 format migration first.
+    fn enable_autocommit_with_options(
+        &mut self,
+        format: SessionFileFormat,
+        path: PathBuf,
+        options: &WorkspaceCreateOptions,
+    ) -> Result<()> {
+        self.recover_failed_save()?;
+        if self.script_tx.is_some() {
+            return Err(crate::GrmError::Constraint(
+                "session.autocommit --format-version cannot run inside a transaction".into(),
+            ));
+        }
+        self.autocommit = Some(
+            Autocommit::create_with_options_replacing(
+                &mut self.state,
+                format.durability_format(),
+                &path,
+                options,
+                self.autocommit.as_ref(),
+            )?
+            .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+        );
+        Ok(())
+    }
+
     fn persist_autocommit_entry(&mut self, entry: DurableOperation) -> Result<()> {
         if let Some(tx) = &mut self.script_tx {
             tx.durable_ops.push(entry);
@@ -5645,6 +5688,44 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
         Ok(Some(line))
     }
+}
+
+const AUTOCOMMIT_USAGE: &str = "usage: session.autocommit --json <path> | session.autocommit --bin <path> | session.autocommit --json|--bin <path> --format-version 0|1 [--operator <name>] | session.autocommit status | session.autocommit off";
+
+/// Parse `--format-version <n>` and `--operator <name>` after
+/// `session.autocommit --json|--bin <path>`. `None` when neither is given: the
+/// workspace is then written in the session's own format.
+fn parse_autocommit_create_options(args: &[&str]) -> Result<Option<WorkspaceCreateOptions>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let usage = || crate::GrmError::Constraint(AUTOCOMMIT_USAGE.into());
+    let mut format_version = None;
+    let mut operator = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(usage)?;
+        match *flag {
+            "--format-version" if format_version.is_none() => {
+                format_version = Some(value.parse::<u32>().map_err(|_| {
+                    crate::GrmError::Constraint(format!(
+                        "--format-version expects 0 or 1, not '{value}'"
+                    ))
+                })?);
+            }
+            "--operator" if operator.is_none() => {
+                operator = Some(MigrationOperator::claimed(*value));
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let format_version = format_version.ok_or_else(|| {
+        crate::GrmError::Constraint("--operator requires --format-version".into())
+    })?;
+    Ok(Some(WorkspaceCreateOptions {
+        format_version,
+        operator,
+    }))
 }
 
 fn append_durable_operation_in(

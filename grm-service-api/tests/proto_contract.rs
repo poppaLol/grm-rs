@@ -28,6 +28,7 @@ fn workspace_handles_do_not_alias_across_service_instances() {
         mode: svc::WorkspaceCreateMode::InMemory,
         workspace: None,
         format: svc::DurabilityFormat::Binary,
+        format_version: 0,
     };
     let mut original = svc::InProcessWorkspaceService::new();
     let old_handle = original.create_workspace(request.clone()).unwrap().handle;
@@ -448,6 +449,7 @@ async fn in_process_workspace_service_executes_generated_requests_against_handle
                 mode: proto::WorkspaceCreateMode::InMemory as i32,
                 workspace: None,
                 format: proto::DurabilityFormat::Json as i32,
+                format_version: 0,
             }
             .try_into()
             .unwrap(),
@@ -570,6 +572,7 @@ async fn in_process_workspace_service_reopens_closed_loop_snapshot_by_handle() {
             mode: svc::WorkspaceCreateMode::InMemory,
             workspace: None,
             format: svc::DurabilityFormat::Json,
+            format_version: 0,
         })
         .unwrap();
 
@@ -735,6 +738,7 @@ async fn generated_grpc_client_executes_workspace_requests_over_local_transport(
             mode: proto::WorkspaceCreateMode::InMemory as i32,
             workspace: None,
             format: proto::DurabilityFormat::Json as i32,
+            format_version: 0,
         })
         .await
         .unwrap()
@@ -976,6 +980,7 @@ async fn generated_grpc_create_rejects_existing_workspace_without_replacing_it()
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace.clone()),
             format: proto::DurabilityFormat::Binary as i32,
+            format_version: 0,
         })
         .await
         .unwrap()
@@ -1016,6 +1021,7 @@ async fn generated_grpc_create_rejects_existing_workspace_without_replacing_it()
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace.clone()),
             format: proto::DurabilityFormat::Json as i32,
+            format_version: 0,
         })
         .await
         .unwrap_err();
@@ -1433,6 +1439,7 @@ async fn generated_grpc_client_reopens_binary_autocommitted_workspace_without_ma
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace.clone()),
             format: proto::DurabilityFormat::Binary as i32,
+            format_version: 0,
         })
         .await
         .unwrap()
@@ -2223,6 +2230,211 @@ fn proto_property_map<const N: usize>(
             })
             .collect(),
     }
+}
+
+fn local_create(id: &str, format_version: u32) -> proto::WorkspaceCreateRequest {
+    proto::WorkspaceCreateRequest {
+        mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+        workspace: Some(proto::WorkspaceRef { id: id.into() }),
+        format: proto::DurabilityFormat::Binary as i32,
+        format_version,
+    }
+}
+
+fn migration_records(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut log = path.as_os_str().to_owned();
+    log.push(".migrations.jsonl");
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn generated_grpc_create_chooses_the_storage_format_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
+        temp.path(),
+        svc::ServiceSecurityConfig::anonymous_local(),
+    )
+    .into_server();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let mut client = proto::grm_service_client::GrmServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // Version 0, the proto3 default: today's format, no migration.
+    client
+        .create_workspace(local_create("plain", 0))
+        .await
+        .unwrap();
+    let plain = temp.path().join("plain.bin");
+    assert_eq!(
+        grm_rs::Workspace::load(grm_rs::DurabilityFormat::Binary, &plain)
+            .unwrap()
+            .storage_format(),
+        &grm_rs::StorageFormat::V0
+    );
+    assert!(!temp.path().join("plain.bin.migrations.jsonl").exists());
+    assert!(!temp.path().join("plain.bin.format-backups").exists());
+
+    // Version 1: created at version 0, migrated in-process before it is served.
+    let handle = client
+        .create_workspace(local_create("versioned", 1))
+        .await
+        .unwrap()
+        .into_inner()
+        .handle
+        .unwrap();
+    let versioned = temp.path().join("versioned.bin");
+    let records = migration_records(&versioned);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["status"], "verified");
+    assert_eq!(records[1]["name"], "storage-format-0-to-1");
+    assert_eq!(records[1]["operatorSource"], "unauthenticated");
+    let migration = records[1]["migrationId"].as_str().unwrap().to_string();
+    let expected = grm_rs::StorageFormat::V1 {
+        migration: Some(migration.clone()),
+    };
+    assert_eq!(
+        grm_rs::Workspace::load(grm_rs::DurabilityFormat::Binary, &versioned)
+            .unwrap()
+            .storage_format(),
+        &expected
+    );
+    assert!(
+        temp.path()
+            .join("versioned.bin.format-backups")
+            .join(&migration)
+            .join("versioned.bin")
+            .exists()
+    );
+    // It serves writes, which stay version 1.
+    execute_workspace_proto(
+        &mut client,
+        &handle,
+        proto::runtime_request::Request::DefineNode(define_node_proto(
+            "User",
+            "userId",
+            [("name", proto::FieldValueType::String, true)],
+        )),
+    )
+    .await;
+    client
+        .close_workspace(proto::WorkspaceCloseRequest {
+            handle: Some(handle),
+        })
+        .await
+        .unwrap();
+    let reopened = client
+        .open_workspace(proto::WorkspaceOpenRequest {
+            workspace: Some(proto::WorkspaceRef {
+                id: "versioned".into(),
+            }),
+            snapshot: None,
+            format: proto::DurabilityFormat::Binary as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .handle
+        .unwrap();
+    client
+        .close_workspace(proto::WorkspaceCloseRequest {
+            handle: Some(reopened),
+        })
+        .await
+        .unwrap();
+    let loaded = grm_rs::Workspace::load(grm_rs::DurabilityFormat::Binary, &versioned).unwrap();
+    assert_eq!(loaded.storage_format(), &expected);
+    assert_eq!(loaded.state().model_list().len(), 1);
+
+    // The migration log alone is enough for create to refuse the name.
+    for leftover in ["versioned.bin", "versioned.bin.bak", "versioned.bin.log"] {
+        let _ = fs::remove_file(temp.path().join(leftover));
+    }
+    let error = client
+        .create_workspace(local_create("versioned", 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::AlreadyExists);
+
+    // Version 2 does not exist.
+    let error = client
+        .create_workspace(local_create("future", 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("storage format version 2"),
+        "{}",
+        error.message()
+    );
+    assert!(!temp.path().join("future.bin").exists());
+
+    // An in-memory workspace has no storage format.
+    for format_version in [1, 2] {
+        let error = client
+            .create_workspace(proto::WorkspaceCreateRequest {
+                mode: proto::WorkspaceCreateMode::InMemory as i32,
+                workspace: None,
+                format: proto::DurabilityFormat::Binary as i32,
+                format_version,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    client
+        .create_workspace(proto::WorkspaceCreateRequest {
+            mode: proto::WorkspaceCreateMode::InMemory as i32,
+            workspace: None,
+            format: proto::DurabilityFormat::Binary as i32,
+            format_version: 0,
+        })
+        .await
+        .unwrap();
+
+    // A client-asserted actor is recorded as claimed, not verified.
+    let mut request = tonic::Request::new(local_create("asserted", 1));
+    request
+        .metadata_mut()
+        .insert(svc::GRM_ACTOR_ID_METADATA, "agent-7".parse().unwrap());
+    client.create_workspace(request).await.unwrap();
+    let records = migration_records(&temp.path().join("asserted.bin"));
+    assert_eq!(records[1]["operator"], "agent-7");
+    assert_eq!(records[1]["operatorSource"], "claimed");
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+fn workspace_create_format_version_is_an_additive_proto3_field() {
+    let workspace = read_proto("grm/service/v1/workspace.proto");
+    let body = message_body(&workspace, "WorkspaceCreateRequest");
+    assert!(body.contains("uint32 format_version = 4;"), "{body}");
+    // The default decodes to version 0, as old clients send it.
+    let decoded: svc::WorkspaceCreateRequest = proto::WorkspaceCreateRequest {
+        mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+        workspace: None,
+        format: proto::DurabilityFormat::Binary as i32,
+        ..Default::default()
+    }
+    .try_into()
+    .unwrap();
+    assert_eq!(decoded.format_version, 0);
 }
 
 #[tokio::test]

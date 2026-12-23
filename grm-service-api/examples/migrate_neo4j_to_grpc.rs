@@ -134,6 +134,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
                 workspace: Some(workspace),
                 format: options.format as i32,
+                format_version: 0,
             })
             .await?
             .into_inner()

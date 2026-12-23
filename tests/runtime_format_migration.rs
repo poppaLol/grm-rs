@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use grm_rs::runtime::{FormatMigrationStop, upgrade_storage_format_until};
 use grm_rs::{
     Autocommit, DurabilityFormat, DurableOperation, GrmError, MigrationOperator, SessionState,
-    StorageFormat, StoredNode, Workspace, upgrade_storage_format,
+    StorageFormat, StoredNode, Workspace, WorkspaceCreateOptions, upgrade_storage_format,
 };
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -506,6 +506,97 @@ fn enabling_autocommit_again_on_the_same_workspace_keeps_its_lock() {
 }
 
 #[test]
+fn creating_at_version_1_runs_the_recorded_migration() {
+    for (format, ext) in FORMATS {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(format!("new.{ext}"));
+
+        let workspace = Workspace::create_local(
+            &path,
+            format,
+            WorkspaceCreateOptions::version_1(MigrationOperator::claimed("ada")),
+        )
+        .unwrap();
+
+        let StorageFormat::V1 {
+            migration: Some(migration),
+        } = workspace.storage_format().clone()
+        else {
+            panic!("expected version 1");
+        };
+        assert_eq!(workspace.state().storage_format(), &v1(&migration));
+        let records = records(&path);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["status"], "verified");
+        assert_eq!(records[1]["migrationId"], migration.as_str());
+        assert_eq!(records[1]["counts"]["nodes"], 0);
+        let backup = backups_of(&path)
+            .join(&migration)
+            .join(format!("new.{ext}"));
+        assert_eq!(storage_format(format, &backup), StorageFormat::V0);
+        drop(workspace);
+        assert_eq!(storage_format(format, &path), v1(&migration));
+    }
+}
+
+#[test]
+fn creating_at_version_0_writes_no_record_and_no_backup() {
+    for (format, ext) in FORMATS {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(format!("new.{ext}"));
+
+        let workspace =
+            Workspace::create_local(&path, format, WorkspaceCreateOptions::default()).unwrap();
+
+        assert_eq!(workspace.storage_format(), &StorageFormat::V0);
+        assert!(!migrations_of(&path).exists());
+        assert!(!backups_of(&path).exists());
+        // Byte-identical to a workspace created without options.
+        let plain = dir.path().join(format!("plain.{ext}"));
+        Workspace::new().enable_autocommit(format, &plain).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&plain).unwrap());
+    }
+}
+
+#[test]
+fn unsupported_creation_options_are_refused() {
+    let (format, ext) = FORMATS[0];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(format!("new.{ext}"));
+
+    let err = error_text(Workspace::create_local(
+        &path,
+        format,
+        WorkspaceCreateOptions {
+            format_version: 2,
+            operator: Some(ada()),
+        },
+    ));
+    assert!(
+        err.contains("storage format version 2 cannot be created"),
+        "{err}"
+    );
+
+    let err = error_text(Workspace::create_local(
+        &path,
+        format,
+        WorkspaceCreateOptions {
+            format_version: 1,
+            operator: None,
+        },
+    ));
+    assert!(err.contains("needs an operator"), "{err}");
+
+    let err = error_text(Workspace::create_local(
+        &path,
+        format,
+        WorkspaceCreateOptions::version_1(MigrationOperator::claimed(" ")),
+    ));
+    assert!(err.contains("operator must be a non-empty name"), "{err}");
+    assert!(!path.exists(), "nothing was written");
+}
+
+#[test]
 fn an_unusable_operator_name_is_refused_before_anything_runs() {
     let (format, ext) = FORMATS[0];
     let dir = tempdir().unwrap();
@@ -541,4 +632,15 @@ fn an_operator_source_is_recorded_as_given() {
     assert_eq!(record["operator"], "agent-7");
     assert_eq!(record["operatorSource"], "mtls-certificate");
     assert_eq!(record["operatorIssuer"], "grm-local-ca");
+}
+
+#[test]
+fn options_must_match_an_existing_workspace() {
+    let options = WorkspaceCreateOptions::version_1(ada());
+    options.ensure_matches(&v1("m")).unwrap();
+    let err = error_text(options.ensure_matches(&StorageFormat::V0));
+    assert!(err.contains("upgrade-format"), "{err}");
+    WorkspaceCreateOptions::default()
+        .ensure_matches(&StorageFormat::V0)
+        .unwrap();
 }

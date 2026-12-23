@@ -28,7 +28,8 @@ pub use catalog::{
 pub use durability::DurableOperation;
 pub use format_migration::{
     FORMAT_0_TO_1_PLAN, FormatMigrationReport, FormatMigrationStop, MigrationOperator,
-    OperatorSource, StorageCounts, upgrade_storage_format, upgrade_storage_format_until,
+    OperatorSource, StorageCounts, WorkspaceCreateOptions, upgrade_storage_format,
+    upgrade_storage_format_until,
 };
 #[cfg(feature = "neo4j")]
 pub use neo4j::{

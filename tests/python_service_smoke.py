@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import subprocess
@@ -160,6 +161,21 @@ def main() -> None:
             )
             assert len(reopened.node_find("User", {"name": "Ada"})) == 1
             assert (root / "python-service-smoke.bin").exists()
+
+            # Creating at storage format version 1 runs the recorded migration
+            # in the service before the workspace is served.
+            versioned = ServiceSession(
+                endpoint=endpoint,
+                workspace_ref="python-service-versioned",
+                mode="create",
+                format_version=1,
+            )
+            versioned.model_create("Note", "noteId", [])
+            log = root / "python-service-versioned.bin.migrations.jsonl"
+            statuses = [
+                json.loads(line)["status"] for line in log.read_text().splitlines()
+            ]
+            assert statuses == ["started", "verified"]
         finally:
             server.terminate()
             try:

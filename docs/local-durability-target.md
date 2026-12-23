@@ -40,6 +40,13 @@ to a file under the server-configured workspace root:
 - JSON workspace: `<workspace-ref>.json`
 - append log: `<workspace-file>.log`
 - backup checkpoint: `<workspace-file>.bak`
+- advisory lock file: `<workspace-file>.lock`
+- format migration log: `<workspace-file>.migrations.jsonl`
+- format migration backups: `<workspace-file>.format-backups/<migration id>/`
+
+Workspace files are in storage format version 0 (no header, the default) or
+version 1 (a header in front of the same layout), and a workspace keeps its
+version. See [Workspace Storage Format Versions](storage-format-versions.md).
 
 Binary persistence is the default for checked service-backed clients and adapter
 modes. JSON workspace persistence remains an explicit opt-in for debugging,
@@ -52,14 +59,16 @@ service-backed workspaces.
 
 `CreateWorkspace` in local autocommit mode creates a fresh in-memory workspace,
 maps the workspace ref to the local workspace file, enables autocommit, and
-immediately writes a checkpoint. Creating with an existing workspace ref is
-rejected if either persistence format or its append-log/backup companion state
-already exists. Use `OpenWorkspace` to resume an existing workspace. Create is
+immediately writes a checkpoint. With `format_version = 1` it then runs the
+recorded 0-to-1 format migration in-process, before the workspace is served.
+Creating with an existing workspace ref is rejected if either persistence format
+or its append-log, backup or migration-log companion state already exists. Use `OpenWorkspace` to resume an existing workspace. Create is
 not an attach, reset, merge, or multi-writer operation.
 
-`OpenWorkspace` with a workspace ref loads the checkpoint file, replays any
-complete append-log records after that checkpoint, and then re-enables
-autocommit for future `ExecuteWorkspace` writes.
+`OpenWorkspace` with a workspace ref takes the workspace lock, loads the
+checkpoint file, replays any complete append-log records after that checkpoint,
+and then re-enables autocommit for future `ExecuteWorkspace` writes. Opening
+keeps the workspace's storage format version.
 
 Reopen behavior is covered by current service-backed smoke tests for the checked
 operation subset: schema definition/listing, schema-aware node and edge CRUD,
@@ -138,9 +147,17 @@ the key. Over MCP, the batch tools accept a key in gRPC mode only.
 ## Concurrency
 
 The current implementation uses a single in-process mutex around the local gRPC
-workspace service. That serializes requests inside one service process, but it
-is not a cross-process lock, lease, transaction manager, or distributed
-coordination mechanism.
+workspace service. That serializes requests inside one service process.
+
+Every autocommit session, the service's included, also holds an exclusive
+advisory lock on `<workspace-file>.lock` while it has the workspace open, and
+the format migration takes the same lock. A second autocommit session or a
+migration on a workspace that is in use, from this process or another, is
+refused with "workspace in use". The lock is the operating system's whole-file
+lock, released when the process ends. It keeps out other GRM runtimes, not
+other programs, and it is not a lease, transaction manager, or distributed
+coordination mechanism. On a file system without file locks, autocommit runs
+unlocked, as before, and format migrations refuse to run.
 
 ## Guaranteed Today
 
@@ -152,6 +169,11 @@ Within the target class above, GRM currently supports:
 - checkpoint plus append-log recovery for complete durable operation records
 - backup-file fallback when the primary checkpoint cannot be deserialized
 - ignoring a truncated final append-log record during recovery
+- an advisory lock that refuses a second autocommit session or a format
+  migration on a workspace that is open
+- storage format versions 0 and 1, with the 0-to-1 format migration taking a
+  backup first and leaving a workspace that opens with the same data at every
+  tested stopping point
 - persistence of current durable source-of-truth state covered by durable
   operations: runtime schema definitions, node CRUD, edge CRUD, and typed batch
   graph operations
@@ -172,8 +194,9 @@ overstated as broader product guarantees:
   fencing.
 - Docker Compose persistence depends on the `grm-workspaces` volume. Removing
   the volume removes local workspace files.
-- The in-process service mutex serializes one running service instance; it does
-  not protect against another process writing the same workspace file.
+- The in-process service mutex serializes one running service instance. The
+  workspace lock keeps out other GRM runtimes, but not other programs writing
+  the same workspace file, and not GRM runtimes from before the lock existed.
 
 ## Not Supported Yet
 
@@ -183,7 +206,7 @@ The current local durability target does not include:
 - RBAC or per-operation authorization, quotas, audit, production certificate
   lifecycle, or service lifecycle management
 - multi-writer coordination
-- cross-process file locking or leases
+- leases, or locking beyond the advisory workspace lock
 - distributed consensus, replication, failover, or clustering
 - network/shared-filesystem durability claims
 - a final GRM workspace envelope format
@@ -214,6 +237,7 @@ That work is the next improvement path. It is not current behavior.
 ## Related Docs
 
 - [Durability Testing Note](durability-testing.md)
+- [Workspace Storage Format Versions](storage-format-versions.md)
 - [GRM gRPC Docker Quick Start](grpc-quickstart.md)
 - [GRM gRPC Docker Service](grpc-docker-service.md)
 - [Service Boundary Design Spike](service-boundary-design.md)

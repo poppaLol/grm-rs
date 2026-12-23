@@ -22,6 +22,14 @@ message WorkspaceCreateRequest {
   WorkspaceCreateMode mode = 1;
   WorkspaceRef workspace = 2;
   DurabilityFormat format = 3;
+  // Storage format version of the new workspace: 0 (the default, today's
+  // format) or 1. Version 1 needs WORKSPACE_CREATE_MODE_LOCAL_AUTOCOMMIT. The
+  // service creates the workspace at version 0 and runs the recorded 0-to-1
+  // format migration in-process, with its backup and migration record, before
+  // the workspace is served. The record names the authenticated principal as
+  // the operator. Workspace create permission is enough. Any other version is
+  // refused.
+  uint32 format_version = 4;
 }
 
 enum WorkspaceCreateMode {

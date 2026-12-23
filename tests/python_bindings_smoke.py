@@ -700,7 +700,99 @@ def check_failed_autocommit_save(autocommit_format: str) -> None:
         assert names(open_session()) == ["Alice", "Bob"]
 
 
+def check_storage_format_version_option(autocommit_format: str) -> None:
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "versioned"
+        session = Session(
+            autocommit=True,
+            autocommit_path=str(path),
+            autocommit_format=autocommit_format,
+            format_version=1,
+            operator="ada",
+        )
+        assert session.storage_format_version == 1
+        session.model_create(
+            "User", "userId", [{"name": "name", "type": "string", "required": True}]
+        )
+        session.node_create("User", {"name": "Alice"})
+        records = [
+            json.loads(line)
+            for line in Path(f"{path}.migrations.jsonl").read_text().splitlines()
+        ]
+        assert [record["status"] for record in records] == ["started", "verified"]
+        assert records[1]["operator"] == "ada"
+        assert records[1]["operatorSource"] == "claimed"
+        assert Path(f"{path}.format-backups", records[1]["migrationId"]).is_dir()
+        del session
+
+        # Reopening with the same version resumes it; another version is refused.
+        reopened = Session(
+            autocommit=True,
+            autocommit_path=str(path),
+            autocommit_format=autocommit_format,
+            format_version=1,
+        )
+        assert reopened.storage_format_version == 1
+        assert len(reopened.node_find("User", {"name": "Alice"})) == 1
+        del reopened
+        try:
+            Session(
+                autocommit=True,
+                autocommit_path=str(path),
+                autocommit_format=autocommit_format,
+                format_version=0,
+            )
+        except GrmError as exc:
+            assert "already exists in storage format version 1" in str(exc)
+        else:
+            raise AssertionError("expected a format version mismatch to be refused")
+
+        # The default stays version 0, with no migration record.
+        plain = Path(tmpdir) / "plain"
+        plain_session = Session(
+            autocommit=True,
+            autocommit_path=str(plain),
+            autocommit_format=autocommit_format,
+        )
+        assert plain_session.storage_format_version == 0
+        assert not Path(f"{plain}.migrations.jsonl").exists()
+        del plain_session
+
+        for kwargs in (
+            {"autocommit": True, "autocommit_path": str(Path(tmpdir) / "no-operator"), "format_version": 1},
+            {"autocommit": True, "autocommit_path": str(Path(tmpdir) / "future"), "format_version": 2, "operator": "ada"},
+        ):
+            try:
+                Session(autocommit_format=autocommit_format, **kwargs)
+            except GrmError:
+                pass
+            else:
+                raise AssertionError(f"expected {kwargs} to be refused")
+        for kwargs in ({"format_version": 1, "operator": "ada"}, {"operator": "ada"}):
+            try:
+                Session(**kwargs)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError(f"expected {kwargs} to be refused")
+
+    # A service session can only choose a version when it creates the workspace.
+    try:
+        ServiceSession(
+            endpoint="http://127.0.0.1:9",
+            workspace_ref="never-opened",
+            mode="open",
+            format_version=1,
+        )
+    except GrmError as exc:
+        assert "only be chosen when creating" in str(exc)
+    else:
+        raise AssertionError("expected open mode to refuse a format version")
+
+
 if __name__ == "__main__":
     main()
     check_failed_autocommit_save("json")
     check_failed_autocommit_save("binary")
+    check_storage_format_version_option("json")
+    check_storage_format_version_option("binary")

@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::Result;
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
+use super::format_migration::WorkspaceCreateOptions;
 use super::{DurabilityFormat, RuntimeDispatchOutcome, RuntimeRequest, SessionState};
 
 /// Runtime-level graph workspace.
@@ -69,6 +70,26 @@ impl Workspace {
             .with_checkpoint_interval(CHECKPOINT_INTERVAL),
         );
         Ok(())
+    }
+
+    /// Create a new, empty local workspace at `path` with autocommit on, in the
+    /// storage format version `options` asks for (version 0 by default).
+    ///
+    /// Version 1 creates the workspace at version 0 and immediately runs the
+    /// recorded 0-to-1 format migration on it, backup and migration log
+    /// included, before this returns. Whatever is at `path` is replaced.
+    pub fn create_local(
+        path: impl AsRef<Path>,
+        format: DurabilityFormat,
+        options: WorkspaceCreateOptions,
+    ) -> Result<Self> {
+        let mut state = SessionState::new();
+        let autocommit = Autocommit::create_with_options(&mut state, format, path, &options)?
+            .with_checkpoint_interval(CHECKPOINT_INTERVAL);
+        Ok(Self {
+            state,
+            autocommit: Some(autocommit),
+        })
     }
 
     /// The storage format this workspace saves in.

@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use grm_rs::{DurabilityFormat, GrmError, Result as GrmResult};
+use grm_rs::{
+    DurabilityFormat, GrmError, MigrationOperator, Result as GrmResult, WorkspaceCreateOptions,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
@@ -11,6 +13,9 @@ pub struct StartupOptions {
     pub load_bin: Option<PathBuf>,
     pub import_json: Option<PathBuf>,
     pub autocommit: Option<AutocommitTarget>,
+    /// The storage format version to create the autocommit workspace in, from
+    /// `--format-version` and `--operator`. `None` keeps the content's format.
+    pub create: Option<WorkspaceCreateOptions>,
     pub export_json: Option<PathBuf>,
 }
 
@@ -56,6 +61,8 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut options = StartupOptions::default();
+    let mut format_version = None;
+    let mut operator = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -167,6 +174,15 @@ where
                     path: next_path(&mut args, &arg)?,
                 });
             }
+            "--format-version" => {
+                let value = next_value(&mut args, &arg)?;
+                format_version = Some(value.parse::<u32>().map_err(|_| {
+                    GrmError::Constraint(format!("--format-version expects 0 or 1, not '{value}'"))
+                })?);
+            }
+            "--operator" => {
+                operator = Some(MigrationOperator::claimed(next_value(&mut args, &arg)?));
+            }
             "--help" | "-h" => {
                 return Err(GrmError::Constraint(usage().to_string()));
             }
@@ -178,11 +194,23 @@ where
             }
         }
     }
+    options.create = match (format_version, operator) {
+        (Some(format_version), operator) => Some(WorkspaceCreateOptions {
+            format_version,
+            operator,
+        }),
+        (None, Some(_)) => {
+            return Err(GrmError::Constraint(
+                "--operator requires --format-version".into(),
+            ));
+        }
+        (None, None) => None,
+    };
     Ok(options)
 }
 
 pub fn usage() -> &'static str {
-    "Usage: grm-mcp [--read-only] [--transport stdio|http] [--http-bind <host:port>] [--http-path <path>] [--http-allowed-host <host-or-host:port>] [--load-json <path>] [--load-bin <path>] [--import-json <path>] [--export-json <path>] [--autocommit-json <path>] [--autocommit-bin <path>]"
+    "Usage: grm-mcp [--read-only] [--transport stdio|http] [--http-bind <host:port>] [--http-path <path>] [--http-allowed-host <host-or-host:port>] [--load-json <path>] [--load-bin <path>] [--import-json <path>] [--export-json <path>] [--autocommit-json <path>] [--autocommit-bin <path>] [--format-version 0|1 [--operator <name>]]"
 }
 
 fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> GrmResult<PathBuf> {

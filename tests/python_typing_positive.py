@@ -90,6 +90,19 @@ service = ServiceSession(
     endpoint="http://127.0.0.1:50051",
     workspace_ref="typing-only",
 )
+versioned = Session(
+    autocommit=True,
+    autocommit_path="typing-only.json",
+    format_version=1,
+    operator="ada",
+)
+storage_format_version: int = versioned.storage_format_version
+versioned_service = ServiceSession(
+    endpoint="http://127.0.0.1:50051",
+    workspace_ref="typing-only",
+    mode="create",
+    format_version=1,
+)
 use_workspace(embedded)
 use_workspace(service)
 use_portable(service)
