@@ -32,6 +32,9 @@ log = "0.4.29"
 neo4rs = { version = "0.8", optional = true }
 uuid = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.5"
 rusqlite = { version = "0.32", features = ["bundled"] }

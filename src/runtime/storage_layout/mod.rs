@@ -175,6 +175,44 @@ fn read_json_header(raw: &RawValue) -> std::result::Result<StorageFormat, Decode
     })
 }
 
+/// How many leading bytes of a checkpoint [`declared_format_version`] needs: a
+/// binary header's version, or a JSON checkpoint's `grmFormat` object, which
+/// this runtime writes first and keeps small.
+pub(crate) const FORMAT_PROBE_LEN: u64 = 64 * 1024;
+
+/// The storage format version the first bytes of a checkpoint declare in a
+/// header, read from the header alone: `None` when they start with no header
+/// this runtime recognizes, as a version-0 checkpoint does.
+///
+/// It reads either checkpoint kind, whichever the bytes are, so that it also
+/// sees a binary workspace about to be overwritten by a JSON save. It is only a
+/// probe: it does not check the rest of the file, and a damaged or foreign file
+/// reads as `None`.
+pub(crate) fn declared_format_version(prefix: &[u8]) -> Option<u32> {
+    if has_binary_magic(prefix) {
+        let version = prefix.get(BINARY_MAGIC.len()..BINARY_MAGIC.len() + 4)?;
+        return Some(u32::from_le_bytes(version.try_into().expect("4 bytes")));
+    }
+    // The prefix may end inside a character; the header comes well before that.
+    let text = match std::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(err) => std::str::from_utf8(&prefix[..err.valid_up_to()]).expect("valid prefix"),
+    };
+    let header = text
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("\"grmFormat\"")?
+        .trim_start()
+        .strip_prefix(':')?;
+    // The first value is the header object; what follows it does not matter.
+    let probe = serde_json::Deserializer::from_str(header)
+        .into_iter::<VersionProbe>()
+        .next()?
+        .ok()?;
+    Some(probe.version)
+}
+
 // ---------------------------------------------------------------------------
 // Binary checkpoints.
 
@@ -430,5 +468,62 @@ mod tests {
         let mut almost = BINARY_MAGIC;
         almost[7] = 0x88;
         assert!(!has_binary_magic(&almost));
+    }
+
+    fn checkpoint(format: &StorageFormat, json: bool) -> Vec<u8> {
+        let store = GraphStore::default();
+        let catalog = SessionModelCatalog::default();
+        if json {
+            encode_json_checkpoint(format, &store, &catalog)
+                .unwrap()
+                .into_bytes()
+        } else {
+            encode_binary_checkpoint(format, &store, &catalog).unwrap()
+        }
+    }
+
+    #[test]
+    fn declared_format_version_reads_the_header_alone() {
+        let v1 = StorageFormat::V1 {
+            migration: Some("m".into()),
+        };
+        for json in [true, false] {
+            assert_eq!(
+                declared_format_version(&checkpoint(&StorageFormat::V0, json)),
+                None
+            );
+            let bytes = checkpoint(&v1, json);
+            assert_eq!(declared_format_version(&bytes), Some(1));
+            // The header is enough: the payload is not read.
+            let header_end = if json {
+                bytes.iter().position(|b| *b == b'}').unwrap() + 1
+            } else {
+                BINARY_PREFIX_LEN
+            };
+            assert_eq!(declared_format_version(&bytes[..header_end]), Some(1));
+        }
+    }
+
+    #[test]
+    fn declared_format_version_reports_newer_versions_and_ignores_the_rest() {
+        let mut binary = BINARY_MAGIC.to_vec();
+        binary.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(declared_format_version(&binary), Some(7));
+        assert_eq!(declared_format_version(&BINARY_MAGIC), None);
+        assert_eq!(
+            declared_format_version(
+                b"{ \"grmFormat\" : {\"version\": 2, \"later\": true}, \"x\": ["
+            ),
+            Some(2)
+        );
+        // A header that is cut off, or not first, or not a header.
+        assert_eq!(declared_format_version(b"{\"grmFormat\": {\"vers"), None);
+        assert_eq!(
+            declared_format_version(b"{\"graph\": {}, \"grmFormat\": {\"version\": 1}}"),
+            None
+        );
+        assert_eq!(declared_format_version(b"{\"grmFormat\": 1}"), None);
+        assert_eq!(declared_format_version(b""), None);
+        assert_eq!(declared_format_version(&[0xff, 0xfe, 0x00]), None);
     }
 }

@@ -131,6 +131,46 @@ fn upgrade_format_moves_a_workspace_to_version_1_and_refuses_a_second_run() {
 }
 
 #[test]
+fn session_save_refuses_to_move_a_version_1_workspace_back_to_version_0() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("memory.json");
+    seed(&path);
+    let path_arg = path.to_str().unwrap();
+    let upgraded = grm(
+        &[
+            "workspace",
+            "upgrade-format",
+            "--json",
+            path_arg,
+            "--operator",
+            "ada",
+        ],
+        &[],
+        "",
+    );
+    assert!(upgraded.status.success(), "{}", text(&upgraded.stderr));
+    let before = std::fs::read(&path).unwrap();
+
+    // A fresh session is version 0.
+    let output = grm(
+        &["session"],
+        &[],
+        &format!(
+            "model.define Note noteId text:string:required\nsession.save --json {path_arg}\nsession.exit\n"
+        ),
+    );
+
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("is a storage format version 1 workspace")
+            && stdout.contains("nothing was written"),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(storage_format(DurabilityFormat::Json, &path).version(), 1);
+}
+
+#[test]
 fn upgrade_format_requires_an_operator_and_a_target() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("memory.bin");

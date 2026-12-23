@@ -155,6 +155,22 @@ impl Workspace {
             .and_then(Autocommit::checkpoint_error)
     }
 
+    /// Why autocommit runs without the workspace lock, when the file system
+    /// cannot lock files. `None` when it holds the lock or autocommit is off.
+    pub fn running_unlocked(&self) -> Option<&str> {
+        self.autocommit
+            .as_ref()
+            .and_then(Autocommit::running_unlocked)
+    }
+
+    /// The one-line warning to show when autocommit runs without the workspace
+    /// lock; see [`Autocommit::unlocked_warning`].
+    pub fn unlocked_warning(&self) -> Option<String> {
+        self.autocommit
+            .as_ref()
+            .and_then(Autocommit::unlocked_warning)
+    }
+
     /// Reload the workspace from its durable files if the last save failed, and
     /// return whether it did.
     ///

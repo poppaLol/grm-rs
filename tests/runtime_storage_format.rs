@@ -758,3 +758,146 @@ fn an_older_format_file_loads_into_a_newer_format_workspace_in_its_format() {
         assert_eq!(node_count(reopened.state()), 3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plain saves never move a workspace back to an older format.
+
+/// The checkpoint, .bak and .log at `path`, as bytes (None when absent).
+fn files_at(path: &Path) -> [Option<Vec<u8>>; 3] {
+    [path.to_path_buf(), backup_of(path), log_of(path)].map(|file| fs::read(file).ok())
+}
+
+#[test]
+fn a_plain_save_is_refused_over_a_newer_format_workspace() {
+    for (format, ext) in FORMATS {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join(format!("v1.{ext}"));
+        fs::write(
+            &target,
+            checkpoint_v1(ext, 1, MIGRATION, &fixture(&format!("populated.{ext}"))),
+        )
+        .unwrap();
+        let before = files_at(&target);
+
+        // A version-0 session, through each plain-save entry point, in either
+        // file kind: a JSON save over a binary workspace is refused too.
+        let session = SessionState::new();
+        for (save_format, _) in FORMATS {
+            let err = error_text(session.save_workspace(save_format, &target));
+            assert!(
+                err.contains("storage format version 1 workspace")
+                    && err.contains("nothing was written"),
+                "{err}"
+            );
+        }
+        assert!(matches!(
+            session.save_to_json(&target),
+            Err(grm_rs::GrmError::StorageFormat(_))
+        ));
+        assert!(session.save_to_binary(&target).is_err());
+        assert!(Workspace::new().save(format, &target).is_err());
+        assert!(session.checkpoint_durable(format, &target).is_err());
+
+        assert_eq!(files_at(&target), before);
+        assert_eq!(
+            Workspace::load(format, &target)
+                .unwrap()
+                .state()
+                .storage_format(),
+            &v1()
+        );
+    }
+}
+
+#[test]
+fn a_plain_save_is_refused_over_an_unknown_newer_format() {
+    for (format, ext) in FORMATS {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join(format!("v7.{ext}"));
+        fs::write(
+            &target,
+            checkpoint_v1(ext, 7, MIGRATION, &fixture(&format!("populated.{ext}"))),
+        )
+        .unwrap();
+        let before = files_at(&target);
+
+        let loaded_v1 = Workspace::open(format, copy_v1(&dir, ext)).unwrap();
+        let err = error_text(loaded_v1.save(format, &target));
+        assert!(err.contains("storage format version 7 workspace"), "{err}");
+        assert_eq!(files_at(&target), before);
+    }
+}
+
+/// A version-1 copy of the populated fixture in `dir`.
+fn copy_v1(dir: &TempDir, ext: &str) -> PathBuf {
+    let path = dir.path().join(format!("source-v1.{ext}"));
+    fs::write(
+        &path,
+        checkpoint_v1(ext, 1, MIGRATION, &fixture(&format!("populated.{ext}"))),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_plain_save_still_writes_over_the_same_or_an_older_format_a_new_path_and_unknown_files() {
+    for (format, ext) in FORMATS {
+        let dir = tempdir().unwrap();
+        let expected_v0 = fixture(&format!("populated.after-open.{ext}"));
+        let v0_session =
+            Workspace::open(format, fixture_path(&format!("populated.{ext}"))).unwrap();
+        let v1_session = Workspace::open(format, copy_v1(&dir, ext)).unwrap();
+        let empty_v0 = |name: &str| {
+            let path = dir.path().join(format!("{name}.{ext}"));
+            fs::copy(fixture_path(&format!("empty.{ext}")), &path).unwrap();
+            path
+        };
+
+        // The same format: version 0 over version 0, version 1 over version 1.
+        let v0_target = empty_v0("v0-target");
+        v0_session.save(format, &v0_target).unwrap();
+        assert_eq!(fs::read(&v0_target).unwrap(), expected_v0);
+        let v1_target = dir.path().join(format!("v1-target.{ext}"));
+        let empty_payload = fixture(&format!("empty.{ext}"));
+        fs::write(&v1_target, checkpoint_v1(ext, 1, "older", &empty_payload)).unwrap();
+        v1_session.save(format, &v1_target).unwrap();
+        let reloaded = Workspace::load(format, &v1_target).unwrap();
+        assert_eq!(reloaded.state().storage_format(), &v1());
+        assert_eq!(node_count(reloaded.state()), node_count(v1_session.state()));
+
+        // An older format: version 1 over version 0 writes version 1.
+        let older = empty_v0("older");
+        v1_session.save(format, &older).unwrap();
+        let reloaded = Workspace::load(format, &older).unwrap();
+        assert_eq!(reloaded.state().storage_format(), &v1());
+
+        // A new path, and a file with no header this runtime recognizes.
+        let new_path = dir.path().join(format!("new.{ext}"));
+        v0_session.save(format, &new_path).unwrap();
+        assert_eq!(fs::read(&new_path).unwrap(), expected_v0);
+        let unknown = dir.path().join(format!("unknown.{ext}"));
+        fs::write(&unknown, b"not a checkpoint").unwrap();
+        v0_session.save(format, &unknown).unwrap();
+        assert_eq!(fs::read(&unknown).unwrap(), expected_v0);
+    }
+}
+
+#[tokio::test]
+async fn cli_session_save_over_a_newer_format_workspace_is_refused() {
+    let dir = tempdir().unwrap();
+    let target = copy_v1(&dir, "json");
+    let before = files_at(&target);
+
+    let mut session = CliSession::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
+    session
+        .handle_command("model.define User userId name:string:required")
+        .await
+        .unwrap();
+    let err = session
+        .handle_command(&format!("session.save --json {}", target.display()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing was written"), "{err}");
+    assert_eq!(files_at(&target), before);
+}
