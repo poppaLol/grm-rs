@@ -148,6 +148,10 @@ pub struct SecurityAuditStoreRecovery {
     pub store_generation_id: String,
     pub retained_records: usize,
     pub ignored_torn_final_record: bool,
+    /// Records that the log holds after a record with a higher event id. They are
+    /// retained in event id order, and the log is written in that order when it is
+    /// next compacted.
+    pub out_of_order_records: usize,
     pub next_event_id: u64,
     pub next_request_id: u64,
     pub next_service_sequence: u64,
@@ -369,41 +373,16 @@ impl DurableSecurityAuditStore {
             return Err(SecurityAuditStoreOpenError::MalformedMetadata);
         }
         let (records, ignored_torn_final_record) = read_records(&log_path, &metadata)?;
-        let mut events = VecDeque::new();
-        let mut record_bytes = VecDeque::new();
-        let mut retained_bytes = 0usize;
-        let mut max_event = metadata.accepted_event_id;
-        let mut max_request = metadata.accepted_request_id;
-        let mut max_sequence = metadata.accepted_service_sequence;
-        let mut previous_event = 0;
-        let mut previous_sequence = 0;
-        let mut future_dated_records = 0usize;
-        for (event, bytes) in records {
-            if validate_event_for_recovery(&event, bytes, max_bytes)? {
-                future_dated_records = future_dated_records.saturating_add(1);
-            }
-            if event.event_id <= previous_event || event.service_sequence <= previous_sequence {
-                return Err(SecurityAuditStoreOpenError::InconsistentStore);
-            }
-            previous_event = event.event_id;
-            previous_sequence = event.service_sequence;
-            max_event = max_event.max(event.event_id);
-            max_request = max_request.max(event.request_id);
-            max_sequence = max_sequence.max(event.service_sequence);
-            retained_bytes = retained_bytes
-                .checked_add(bytes)
-                .ok_or(SecurityAuditStoreOpenError::InconsistentStore)?;
-            events.push_back(event);
-            record_bytes.push_back(bytes);
-        }
+        let RecoveredRecords {
+            events,
+            record_bytes,
+            retained_bytes,
+            future_dated_records,
+            out_of_order_records,
+            ..
+        } = recover_records(records, &metadata, max_bytes)?;
         let recovered_record_count = events.len();
         let recovered_retained_bytes = retained_bytes;
-        if max_event > metadata.reserved_event_id
-            || max_request > metadata.reserved_request_id
-            || max_sequence > metadata.reserved_service_sequence
-        {
-            return Err(SecurityAuditStoreOpenError::InconsistentStore);
-        }
         for value in [
             metadata.reserved_event_id,
             metadata.reserved_request_id,
@@ -445,6 +424,7 @@ impl DurableSecurityAuditStore {
             store_generation_id: state.metadata.store_generation_id.clone(),
             retained_records: state.events.len(),
             ignored_torn_final_record,
+            out_of_order_records,
             next_event_id: state.metadata.reserved_event_id + 1,
             next_request_id: state.metadata.reserved_request_id + 1,
             next_service_sequence: state.metadata.reserved_service_sequence + 1,
@@ -578,6 +558,52 @@ impl DurableSecurityAuditStore {
         Ok(())
     }
 
+    /// Issue the next event id and service sequence, reserving a new range first when
+    /// the current one is used up.
+    fn next_event_identity(
+        &self,
+        state: &mut StoreState,
+    ) -> Result<(u64, u64), SecurityAuditSinkError> {
+        if state.next_event_id > state.metadata.reserved_event_id
+            || state.next_service_sequence > state.metadata.reserved_service_sequence
+        {
+            let previous_event_reserved = state.metadata.reserved_event_id;
+            let previous_sequence_reserved = state.metadata.reserved_service_sequence;
+            state.metadata.reserved_event_id = state
+                .metadata
+                .reserved_event_id
+                .checked_add(COUNTER_RESERVATION_RANGE)
+                .ok_or(SecurityAuditSinkError::Unavailable)?;
+            state.metadata.reserved_service_sequence = state
+                .metadata
+                .reserved_service_sequence
+                .checked_add(COUNTER_RESERVATION_RANGE)
+                .ok_or(SecurityAuditSinkError::Unavailable)?;
+            if replace_metadata(
+                &self.metadata_path,
+                &self.audit_dir,
+                &state.metadata,
+                &self.instrumentation,
+            )
+            .is_err()
+            {
+                state.metadata.reserved_event_id = previous_event_reserved;
+                state.metadata.reserved_service_sequence = previous_sequence_reserved;
+                state.degraded = true;
+                return Err(SecurityAuditSinkError::Unavailable);
+            }
+        }
+        let event_id = state.next_event_id;
+        let sequence = state.next_service_sequence;
+        state.next_event_id = event_id
+            .checked_add(1)
+            .ok_or(SecurityAuditSinkError::Unavailable)?;
+        state.next_service_sequence = sequence
+            .checked_add(1)
+            .ok_or(SecurityAuditSinkError::Unavailable)?;
+        Ok((event_id, sequence))
+    }
+
     fn compact_if_pruned(&self) -> Result<(), SecurityAuditStoreOpenError> {
         let state = self
             .state
@@ -632,48 +658,25 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
     }
 
     fn allocate_event_identity(&self) -> Result<(u64, u64), SecurityAuditSinkError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SecurityAuditSinkError::Unavailable)?;
-        if state.next_event_id > state.metadata.reserved_event_id
-            || state.next_service_sequence > state.metadata.reserved_service_sequence
-        {
-            let previous_event_reserved = state.metadata.reserved_event_id;
-            let previous_sequence_reserved = state.metadata.reserved_service_sequence;
-            state.metadata.reserved_event_id = state
-                .metadata
-                .reserved_event_id
-                .checked_add(COUNTER_RESERVATION_RANGE)
-                .ok_or(SecurityAuditSinkError::Unavailable)?;
-            state.metadata.reserved_service_sequence = state
-                .metadata
-                .reserved_service_sequence
-                .checked_add(COUNTER_RESERVATION_RANGE)
-                .ok_or(SecurityAuditSinkError::Unavailable)?;
-            if replace_metadata(
-                &self.metadata_path,
-                &self.audit_dir,
-                &state.metadata,
-                &self.instrumentation,
-            )
-            .is_err()
-            {
-                state.metadata.reserved_event_id = previous_event_reserved;
-                state.metadata.reserved_service_sequence = previous_sequence_reserved;
-                state.degraded = true;
-                return Err(SecurityAuditSinkError::Unavailable);
-            }
+        self.next_event_identity(&mut *self.lock()?)
+    }
+
+    /// Takes the identity and writes the record under one hold of the store lock, so
+    /// the log holds records in event id order however many requests write at once.
+    fn append_with_next_identity(
+        &self,
+        mut event: SecurityAuditEvent,
+        durable: bool,
+    ) -> Result<(), SecurityAuditSinkError> {
+        let mut state = self.lock()?;
+        let (event_id, service_sequence) = self.next_event_identity(&mut state)?;
+        event.event_id = event_id;
+        event.service_sequence = service_sequence;
+        self.write(&mut state, event)?;
+        if durable {
+            self.sync_log(&mut state)?;
         }
-        let event_id = state.next_event_id;
-        let sequence = state.next_service_sequence;
-        state.next_event_id = event_id
-            .checked_add(1)
-            .ok_or(SecurityAuditSinkError::Unavailable)?;
-        state.next_service_sequence = sequence
-            .checked_add(1)
-            .ok_or(SecurityAuditSinkError::Unavailable)?;
-        Ok((event_id, sequence))
+        Ok(())
     }
 
     fn append(&self, event: SecurityAuditEvent) -> Result<(), SecurityAuditSinkError> {
@@ -737,39 +740,16 @@ impl SecurityAuditSink for DurableSecurityAuditStore {
                 .ok_or(SecurityAuditStoreOpenError::CounterExhausted)?;
             let (records, torn) = read_records(&self.log_path, &metadata)?;
             let recovered_count = records.len();
-            let mut events = VecDeque::new();
-            let mut record_bytes = VecDeque::new();
-            let mut retained_bytes = 0usize;
-            let mut previous_event = 0u64;
-            let mut previous_sequence = 0u64;
-            let mut maximum_event = metadata.accepted_event_id;
-            let mut maximum_request = metadata.accepted_request_id;
-            let mut maximum_sequence = metadata.accepted_service_sequence;
-            let mut future_dated_records = 0usize;
-            for (event, bytes) in records {
-                if validate_event_for_recovery(&event, bytes, self.max_bytes)? {
-                    future_dated_records = future_dated_records.saturating_add(1);
-                }
-                if event.event_id <= previous_event || event.service_sequence <= previous_sequence {
-                    return Err(SecurityAuditStoreOpenError::InconsistentStore);
-                }
-                previous_event = event.event_id;
-                previous_sequence = event.service_sequence;
-                maximum_event = maximum_event.max(event.event_id);
-                maximum_request = maximum_request.max(event.request_id);
-                maximum_sequence = maximum_sequence.max(event.service_sequence);
-                retained_bytes = retained_bytes
-                    .checked_add(bytes)
-                    .ok_or(SecurityAuditStoreOpenError::InconsistentStore)?;
-                events.push_back(event);
-                record_bytes.push_back(bytes);
-            }
-            if maximum_event > metadata.reserved_event_id
-                || maximum_request > metadata.reserved_request_id
-                || maximum_sequence > metadata.reserved_service_sequence
-            {
-                return Err(SecurityAuditStoreOpenError::InconsistentStore);
-            }
+            let RecoveredRecords {
+                events,
+                record_bytes,
+                retained_bytes,
+                maximum_event,
+                maximum_request,
+                maximum_sequence,
+                future_dated_records,
+                ..
+            } = recover_records(records, &metadata, self.max_bytes)?;
             let recovered_bytes = retained_bytes;
             let mut candidate = StoreState {
                 metadata,
@@ -1037,6 +1017,83 @@ fn read_records(
         records.push((record.event, line.len() + 1));
     }
     Ok((records, torn))
+}
+
+/// The complete records of a log, validated and in event id order.
+struct RecoveredRecords {
+    events: VecDeque<SecurityAuditEvent>,
+    record_bytes: VecDeque<usize>,
+    retained_bytes: usize,
+    maximum_event: u64,
+    maximum_request: u64,
+    maximum_sequence: u64,
+    future_dated_records: usize,
+    out_of_order_records: usize,
+}
+
+/// Validate the complete records read from a log and put them in event id order.
+///
+/// The store writes records in event id order, but a log written before it took the
+/// identity and wrote the record under one lock can hold a record after one with a
+/// higher id, when two requests wrote at once. Ordering first lets such a log open
+/// with every record kept. Event ids and service sequences must still be unique, and
+/// service sequence must rise with event id. No record may be above the reserved
+/// ranges.
+fn recover_records(
+    mut records: Vec<(SecurityAuditEvent, usize)>,
+    metadata: &StoreMetadata,
+    max_bytes: usize,
+) -> Result<RecoveredRecords, SecurityAuditStoreOpenError> {
+    let mut out_of_order_records = 0usize;
+    let mut highest_so_far = 0u64;
+    for (event, _) in &records {
+        if event.event_id < highest_so_far {
+            out_of_order_records += 1;
+        }
+        highest_so_far = highest_so_far.max(event.event_id);
+    }
+    if out_of_order_records > 0 {
+        // Stable, so records with the same id stay as written and are refused below.
+        records.sort_by_key(|(event, _)| event.event_id);
+    }
+    let mut recovered = RecoveredRecords {
+        events: VecDeque::with_capacity(records.len()),
+        record_bytes: VecDeque::with_capacity(records.len()),
+        retained_bytes: 0,
+        maximum_event: metadata.accepted_event_id,
+        maximum_request: metadata.accepted_request_id,
+        maximum_sequence: metadata.accepted_service_sequence,
+        future_dated_records: 0,
+        out_of_order_records,
+    };
+    let mut previous_event = 0u64;
+    let mut previous_sequence = 0u64;
+    for (event, bytes) in records {
+        if validate_event_for_recovery(&event, bytes, max_bytes)? {
+            recovered.future_dated_records = recovered.future_dated_records.saturating_add(1);
+        }
+        if event.event_id <= previous_event || event.service_sequence <= previous_sequence {
+            return Err(SecurityAuditStoreOpenError::InconsistentStore);
+        }
+        previous_event = event.event_id;
+        previous_sequence = event.service_sequence;
+        recovered.maximum_event = recovered.maximum_event.max(event.event_id);
+        recovered.maximum_request = recovered.maximum_request.max(event.request_id);
+        recovered.maximum_sequence = recovered.maximum_sequence.max(event.service_sequence);
+        recovered.retained_bytes = recovered
+            .retained_bytes
+            .checked_add(bytes)
+            .ok_or(SecurityAuditStoreOpenError::InconsistentStore)?;
+        recovered.events.push_back(event);
+        recovered.record_bytes.push_back(bytes);
+    }
+    if recovered.maximum_event > metadata.reserved_event_id
+        || recovered.maximum_request > metadata.reserved_request_id
+        || recovered.maximum_sequence > metadata.reserved_service_sequence
+    {
+        return Err(SecurityAuditStoreOpenError::InconsistentStore);
+    }
+    Ok(recovered)
 }
 
 fn validate_event_for_recovery(

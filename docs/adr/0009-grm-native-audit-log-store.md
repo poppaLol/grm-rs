@@ -143,6 +143,16 @@ higher of the two. Recovery validates ordering, starts above the durable range
 ceilings even when compaction removed older records, detects exhaustion, and
 continues service sequence strictly above recovered history.
 
+The store issues a record's event ID and service sequence and writes the record
+under one lock (`append_with_next_identity`), so records reach the log in event ID
+order however many requests write at once. Earlier versions issued the identity
+and appended in two steps, and two concurrent requests could write a record after
+one with a higher ID. Recovery therefore orders complete records by event ID
+before validating them: every event ID and service sequence must be unique,
+service sequence must rise with event ID, and the generation, reserved-range and
+size checks are unchanged. The records are kept as written; the next compaction
+writes them in event ID order.
+
 For a seven-stage request starting with empty reservation ranges, the original
 per-identifier design required 22 metadata replacements: one request-ID
 reservation, fourteen separate event/sequence reservations, and seven accepted

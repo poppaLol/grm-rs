@@ -1789,6 +1789,31 @@ pub trait SecurityAuditSink: Send + Sync {
         Ok((0, 0))
     }
 
+    /// Give `event` the next event id and service sequence and accept it, through
+    /// `append` when `durable` and `append_unsynced` otherwise. A durable sink does
+    /// both under one lock, so its log holds records in event id order even when
+    /// requests write at once; taking an identity and appending as two calls lets
+    /// another request's record land in between. A sink that issues no identities
+    /// (zeros) keeps the ids already in `event`.
+    fn append_with_next_identity(
+        &self,
+        mut event: SecurityAuditEvent,
+        durable: bool,
+    ) -> Result<(), SecurityAuditSinkError> {
+        let (event_id, service_sequence) = self.allocate_event_identity()?;
+        if event_id != 0 {
+            event.event_id = event_id;
+        }
+        if service_sequence != 0 {
+            event.service_sequence = service_sequence;
+        }
+        if durable {
+            self.append(event)
+        } else {
+            self.append_unsynced(event)
+        }
+    }
+
     fn health(&self) -> SecurityAuditSinkHealth {
         SecurityAuditSinkHealth::Healthy
     }
@@ -3140,12 +3165,11 @@ impl SecurityPolicyReloader {
     ) -> Result<(), SecurityPolicyReloadError> {
         let result = (|| {
             let request_id = self.audit_sink.allocate_request_id()?;
-            let (event_id, service_sequence) = self.audit_sink.allocate_event_identity()?;
-            self.audit_sink.append(SecurityAuditEvent {
+            let event = SecurityAuditEvent {
                 schema_version: SECURITY_AUDIT_SCHEMA_VERSION,
-                event_id,
+                event_id: 0,
                 request_id,
-                service_sequence,
+                service_sequence: 0,
                 timestamp: SystemTime::now(),
                 service_identity: "grm-local-workspace-service".into(),
                 mode: self.audit_mode,
@@ -3164,7 +3188,8 @@ impl SecurityPolicyReloader {
                 runtime_outcome: SecurityAuditRuntimeOutcome::NotReached,
                 durability_outcome: SecurityAuditDurabilityOutcome::NotApplicable,
                 delivery_outcome: SecurityAuditDeliveryOutcome::NotReached,
-            })
+            };
+            self.audit_sink.append_with_next_identity(event, true)
         })();
         match result {
             Ok(()) => Ok(()),
@@ -3594,32 +3619,15 @@ impl GrpcWorkspaceService {
         if !request.authoritative_persistence.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (event_id, sequence) = match self.security.audit_sink.allocate_event_identity() {
-            Ok(identity) => identity,
-            Err(_) if request.mode == SecurityAuditMode::BestEffort => {
-                self.record_best_effort_audit_failure();
-                request
-                    .authoritative_persistence
-                    .store(false, Ordering::Release);
-                return Ok(());
-            }
-            Err(_) => return Err(SecurityEnforcementError::AuditSinkUnavailable),
-        };
-        event.event_id = if event_id == 0 {
-            self.fallback_audit_event_id.fetch_add(1, Ordering::Relaxed)
-        } else {
-            event_id
-        };
-        event.service_sequence = if sequence == 0 {
-            self.fallback_audit_sequence.fetch_add(1, Ordering::Relaxed)
-        } else {
-            sequence
-        };
-        let recorded = if durable {
-            self.security.audit_sink.append(event)
-        } else {
-            self.security.audit_sink.append_unsynced(event)
-        };
+        // Used only by a sink that issues no identities of its own.
+        event.event_id = self.fallback_audit_event_id.fetch_add(1, Ordering::Relaxed);
+        event.service_sequence = self.fallback_audit_sequence.fetch_add(1, Ordering::Relaxed);
+        // The sink takes the identity and writes the record in one step, so records
+        // reach the log in event id order when requests run at once.
+        let recorded = self
+            .security
+            .audit_sink
+            .append_with_next_identity(event, durable);
         match recorded {
             Ok(()) => {
                 request.unsynced.pending.store(!durable, Ordering::Release);
