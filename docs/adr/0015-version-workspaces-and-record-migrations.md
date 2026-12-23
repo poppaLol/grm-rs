@@ -59,9 +59,9 @@ approach that handles all three, and uses them as its first worked case.
 
 ## Decision
 
-**Versioning is opt-in.** GRM may already hold data that its owners care about
-in workspaces this ADR knows nothing about, not only throwaway analysis
-instances. Today's storage format is therefore kept as format version 0: a
+**Versioning is opt-in, for now.** GRM may already hold data that its owners
+care about in workspaces this ADR knows nothing about, not only throwaway
+analysis instances. Today's storage format is therefore kept as format version 0: a
 supported, unversioned baseline, not a stage on the way to version 1. A
 workspace that never opts in keeps working exactly as it does today, with no
 warnings and no deadline. Opting in is always the owner's explicit act: they
@@ -72,6 +72,14 @@ schema operations behave as they do today. Features that change what is
 stored, starting with the attribution pointers of ADR 0014, are available
 only on versioned workspaces; that is the reason to opt in, not a
 requirement.
+
+Opt-in is the starting point, not a lasting product stance. The format
+version is plumbing, and an owner has little reason to stay on an older
+storage layout: staying means going without newer features and the
+reliability work that needs them. The opt-in rule exists to protect
+rollback, not to offer a choice for its own sake. Making format upgrades
+happen without the owner having to act, while keeping rollback safe, is open
+question 7.
 
 ### 1. Three kinds of change are kept distinct
 
@@ -100,17 +108,19 @@ wrong.
   features that change what is stored.
 
   **New workspaces are created at version 0 by default.** A versioned
-  workspace is an explicit choice when it is created. Changing that default is
-  a separate decision, to be taken once versioning has proven itself on the
-  GRM project memory (section 6).
+  workspace is an explicit choice when it is created. Changing that default,
+  or upgrading existing workspaces automatically, is a separate decision
+  (open question 7), to be taken once versioning has proven itself on the GRM
+  project memory (section 6).
 
   **Versioned formats keep a two-version window.** A runtime on format N
   reads **and writes** formats N and N−1, as well as version 0. When it opens
   a workspace in any format it supports, it serves it normally and keeps
   writing that workspace's format to its checkpoints and WAL segments. For an
   N−1 workspace it reports that an upgrade is available and names the
-  command; for a version-0 workspace it says nothing, because staying
-  unversioned is a valid choice. The format changes only when an upgrade runs
+  command. For a version-0 workspace it does not warn while opt-in is the
+  rule, though it may say which features need a versioned workspace. The
+  format changes only when an upgrade runs
   as a recorded migration (section 4), never as a side effect of opening.
 
   This matters because opening a workspace rewrites its checkpoint. If a newer
@@ -299,7 +309,8 @@ Negative:
    all-or-nothing then?
 5. ~~Should a format upgrade on open be allowed to run automatically in the
    anonymous-local profile, after a backup, to keep local development
-   simple?~~ Settled 2026-12-23: versioning is opt-in. Opening a workspace
+   simple?~~ Settled 2026-12-23: versioning is opt-in for now (see question 7).
+   Opening a workspace
    never changes its format by default, in any profile, and new workspaces
    are created at version 0 unless versioning is chosen. Anonymous-local
    allows an explicit, off-by-default `--upgrade-on-open` option that runs the
@@ -308,3 +319,19 @@ Negative:
 6. Should the bincode checkpoint move to a self-describing or explicitly
    versioned encoding, so that adding a stored field stops being a breaking
    format change?
+7. Should format upgrades later happen without the owner having to act? The
+   leading option follows the pattern some distributed databases use for
+   rolling upgrades (CockroachDB's upgrade finalisation, for example; to be
+   checked before relying on it):
+   1. **Binaries first.** A new runtime can read the new format but keeps
+      writing the old one, so going back is still only a change of runtime.
+   2. **Automatic finalisation.** Once the new runtime has run for an agreed
+      period with no rollback, it runs the format migration on its own: the
+      same plan, backup, and `Migration` record as a manual upgrade.
+   3. **A pin to opt out.** An owner who wants to keep the way back sets a
+      setting that holds the workspace at its current format, and
+      finalisation waits.
+
+   To be decided once the GRM project memory has run on version 1. The same
+   decision covers whether new workspaces should then default to the newest
+   format.
