@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{GrmError, Result};
 
+use super::workspace_lock::{LockAttempt, WorkspaceLock};
 use super::{DurabilityFormat, DurableOperation, SessionState, StorageFormat, durability};
 
 /// Number of appended records after which the interactive session and
@@ -18,11 +20,18 @@ pub(crate) const CHECKPOINT_INTERVAL: usize = 8;
 /// The workspace keeps its storage format: the format of the session it was
 /// created from, or of the file it was resumed from. Every checkpoint and log
 /// record is written in that format, whatever is loaded into the session.
+///
+/// An autocommit holds the workspace's advisory lock, `<workspace file>.lock`,
+/// for as long as it (or a clone of it) lives. Creating or resuming autocommit on
+/// a workspace that another autocommit or a format migration holds fails with
+/// [`GrmError::WorkspaceInUse`]. On a file system without file locks it runs
+/// unlocked, as before locks existed, and format migrations refuse to run there.
 #[derive(Debug, Clone)]
 pub struct Autocommit {
     format: DurabilityFormat,
     storage_format: StorageFormat,
     path: PathBuf,
+    lock: Option<Arc<WorkspaceLock>>,
     /// Checkpoint after this many appended records, or only on request.
     checkpoint_interval: Option<usize>,
     pending_entries: usize,
@@ -38,12 +47,26 @@ pub struct Autocommit {
 
 impl Autocommit {
     /// Start autocommit by writing `state` to `path`, replacing what is there.
+    ///
+    /// The workspace is written in the session's storage format.
     pub fn create(
         state: &SessionState,
         format: DurabilityFormat,
         path: impl AsRef<Path>,
     ) -> Result<Self> {
-        let autocommit = Self::new(format, state.storage_format().clone(), path.as_ref());
+        Self::create_replacing(state, format, path.as_ref(), None)
+    }
+
+    /// [`Autocommit::create`], reusing the lock of `previous` when it is
+    /// autocommit on the same workspace, which is being replaced.
+    pub(crate) fn create_replacing(
+        state: &SessionState,
+        format: DurabilityFormat,
+        path: &Path,
+        previous: Option<&Autocommit>,
+    ) -> Result<Self> {
+        let lock = lock_workspace(path, previous)?;
+        let autocommit = Self::new(format, state.storage_format().clone(), path, lock);
         state.replace_workspace(format, &autocommit.storage_format, &autocommit.path)?;
         Ok(autocommit)
     }
@@ -55,17 +78,24 @@ impl Autocommit {
         path: impl AsRef<Path>,
     ) -> Result<Self> {
         let path = path.as_ref();
+        let lock = lock_workspace(path, None)?;
         state.recover_durable(format, path)?;
-        let mut autocommit = Self::new(format, state.storage_format().clone(), path);
+        let mut autocommit = Self::new(format, state.storage_format().clone(), path, lock);
         autocommit.log_len = autocommit.complete_log_len()?;
         Ok(autocommit)
     }
 
-    fn new(format: DurabilityFormat, storage_format: StorageFormat, path: &Path) -> Self {
+    fn new(
+        format: DurabilityFormat,
+        storage_format: StorageFormat,
+        path: &Path,
+        lock: Option<Arc<WorkspaceLock>>,
+    ) -> Self {
         Self {
             format,
             storage_format,
             path: path.to_path_buf(),
+            lock,
             checkpoint_interval: None,
             pending_entries: 0,
             log_len: 0,
@@ -252,5 +282,29 @@ impl Autocommit {
             "autocommit failed for '{}': {err}. The last saved state will be reloaded before the next operation.",
             self.path.display()
         ))
+    }
+}
+
+/// The lock for autocommit on `path`: `previous`'s, when it is autocommit on the
+/// same workspace, or a new one. `None` when the file system has no file locks.
+fn lock_workspace(
+    path: &Path,
+    previous: Option<&Autocommit>,
+) -> Result<Option<Arc<WorkspaceLock>>> {
+    if let Some(lock) = previous
+        .and_then(|previous| previous.lock.as_ref())
+        .filter(|lock| lock.covers(path))
+    {
+        return Ok(Some(Arc::clone(lock)));
+    }
+    match WorkspaceLock::try_acquire(path)? {
+        LockAttempt::Locked(lock) => Ok(Some(Arc::new(lock))),
+        LockAttempt::Unsupported(err) => {
+            log::warn!(
+                "autocommit on '{}' runs without the workspace lock: {err}",
+                path.display()
+            );
+            Ok(None)
+        }
     }
 }

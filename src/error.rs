@@ -43,6 +43,16 @@ pub enum GrmError {
     /// workspace. Unlike a damaged file, the backup copy is not tried.
     #[error("cannot load from file: {0}")]
     StorageFormat(String),
+
+    /// The local workspace is in use: another autocommit session or format
+    /// migration holds its advisory lock file.
+    #[error("workspace in use: {0}")]
+    WorkspaceInUse(String),
+
+    /// A storage format migration was refused or did not complete. The message
+    /// says which stage stopped it and what state the workspace is in.
+    #[error("storage format migration: {0}")]
+    FormatMigration(String),
 }
 
 pub type Result<T> = std::result::Result<T, GrmError>;

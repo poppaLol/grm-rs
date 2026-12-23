@@ -66,6 +66,27 @@ pub(crate) fn backup_path(path: impl AsRef<Path>) -> PathBuf {
 }
 
 pub(crate) fn log_path(path: impl AsRef<Path>) -> PathBuf {
+    companion_path(path, "log")
+}
+
+/// The advisory lock file of the workspace at `path`. It is never replaced or
+/// removed, unlike the checkpoint, so a lock on it outlives every save.
+pub(crate) fn lock_path(path: impl AsRef<Path>) -> PathBuf {
+    companion_path(path, "lock")
+}
+
+/// The storage format migration log of the workspace at `path`.
+pub(crate) fn migration_log_path(path: impl AsRef<Path>) -> PathBuf {
+    companion_path(path, "migrations.jsonl")
+}
+
+/// The folder that holds the format migration backups of the workspace at `path`.
+pub(crate) fn format_backups_path(path: impl AsRef<Path>) -> PathBuf {
+    companion_path(path, "format-backups")
+}
+
+/// `<file name>.<suffix>` beside `path`.
+fn companion_path(path: impl AsRef<Path>, suffix: &str) -> PathBuf {
     let path = path.as_ref();
     let parent = path
         .parent()
@@ -76,7 +97,7 @@ pub(crate) fn log_path(path: impl AsRef<Path>) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("grm-data");
 
-    parent.join(format!("{file_name}.log"))
+    parent.join(format!("{file_name}.{suffix}"))
 }
 
 fn atomic_temp_path(path: &Path) -> PathBuf {

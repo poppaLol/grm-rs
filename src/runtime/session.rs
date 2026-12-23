@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
+use super::format_migration::StorageCounts;
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
 use super::{DurabilityFormat, DurableOperation};
 use crate::backend::{
@@ -57,8 +58,9 @@ struct LoadedWorkspace {
     format: StorageFormat,
 }
 
+/// Which checkpoint file a workspace was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoadSource {
+pub(crate) enum LoadSource {
     Primary,
     Backup,
 }
@@ -648,6 +650,17 @@ impl SessionState {
         self.storage_format = format;
     }
 
+    /// How many nodes, edges and models this session holds.
+    pub(crate) fn storage_counts(&self) -> StorageCounts {
+        let store = self.client.backend().store.lock().unwrap();
+        StorageCounts {
+            nodes: store.nodes.len() as u64,
+            edges: store.rels.len() as u64,
+            node_models: self.catalog.list_node_models().len() as u64,
+            edge_models: self.catalog.list_rel_models().len() as u64,
+        }
+    }
+
     fn is_empty_for_import(&self) -> bool {
         let store = self.client.backend().snapshot_store();
         self.catalog.is_empty() && store.nodes.is_empty() && store.rels.is_empty()
@@ -703,7 +716,7 @@ impl SessionState {
         self.load_workspace_with_source(format, path).map(|_| ())
     }
 
-    fn load_workspace_with_source(
+    pub(crate) fn load_workspace_with_source(
         &mut self,
         format: DurabilityFormat,
         path: impl AsRef<Path>,
@@ -763,7 +776,7 @@ impl SessionState {
     }
 
     /// Serialize a checkpoint of this session, reading the graph in place.
-    fn encode_checkpoint(
+    pub(crate) fn encode_checkpoint(
         &self,
         format: DurabilityFormat,
         storage: &StorageFormat,
@@ -5300,8 +5313,13 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     fn enable_autocommit(&mut self, format: SessionFileFormat, path: PathBuf) -> Result<()> {
         self.recover_failed_save()?;
         self.autocommit = Some(
-            Autocommit::create(&self.state, format.durability_format(), path)?
-                .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+            Autocommit::create_replacing(
+                &self.state,
+                format.durability_format(),
+                &path,
+                self.autocommit.as_ref(),
+            )?
+            .with_checkpoint_interval(CHECKPOINT_INTERVAL),
         );
         self.clear_transaction_ops();
         Ok(())
@@ -5663,6 +5681,18 @@ fn read_workspace(format: DurabilityFormat, path: &Path) -> Result<(LoadedWorksp
     };
     replay_session_log(path, &mut loaded)?;
     Ok((loaded, source))
+}
+
+/// The storage format of one checkpoint file, read without its append log and
+/// without falling back to another file.
+pub(crate) fn read_checkpoint_storage_format(
+    format: DurabilityFormat,
+    path: &Path,
+) -> Result<StorageFormat> {
+    match read_checkpoint(format, path, false) {
+        Ok(loaded) => Ok(loaded.format),
+        Err(CheckpointReadError::Fatal(err) | CheckpointReadError::Damaged(err)) => Err(err),
+    }
 }
 
 enum CheckpointReadError {

@@ -43,6 +43,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # Recorded in workspace storage format headers. Matches the sha-<short sha>
+      # tag the merge job publishes (docker/metadata-action type=sha, 7 characters).
+      - name: Prepare build revision
+        run: echo "GRM_BUILD_REVISION=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -54,6 +59,8 @@ jobs:
           load: true
           push: false
           tags: grm:smoke
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
           cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
 
@@ -86,6 +93,8 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           provenance: mode=max
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
           labels: ${{ steps.metadata.outputs.labels }}
           tags: ${{ env.IMAGE_NAME }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
