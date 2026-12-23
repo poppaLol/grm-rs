@@ -60,10 +60,23 @@ impl Workspace {
     ) -> Result<()> {
         self.ensure_no_failed_save()?;
         self.autocommit = Some(
-            Autocommit::create(&self.state, format, path)?
-                .with_checkpoint_interval(CHECKPOINT_INTERVAL),
+            Autocommit::create_replacing(
+                &self.state,
+                format,
+                path.as_ref(),
+                self.autocommit.as_ref(),
+            )?
+            .with_checkpoint_interval(CHECKPOINT_INTERVAL),
         );
         Ok(())
+    }
+
+    /// The storage format this workspace saves in.
+    pub fn storage_format(&self) -> &super::StorageFormat {
+        match &self.autocommit {
+            Some(autocommit) => autocommit.storage_format(),
+            None => self.state.storage_format(),
+        }
     }
 
     pub fn open_autocommit(format: DurabilityFormat, path: impl AsRef<Path>) -> Result<Self> {

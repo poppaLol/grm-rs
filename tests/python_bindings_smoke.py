@@ -168,11 +168,18 @@ def main() -> None:
         assert [node["props"]["name"] for node in ordered_users] == ["Carol"]
         assert session.edge_find("Knows", {"from": user["id"]})[0]["id"] == knows_bob["id"]
 
-        same_path_reopened = Session(
-            autocommit=True,
-            autocommit_path=str(autocommit_path),
-        )
-        assert len(same_path_reopened.node_find("User", {"name": "Alice"})) == 1
+        # A read-only load sees every saved change, log included.
+        same_path_reader = Session()
+        same_path_reader.load_json(str(autocommit_path))
+        assert len(same_path_reader.node_find("User", {"name": "Alice"})) == 1
+        # A second autocommit session on the same workspace is refused while
+        # the first one holds the workspace lock.
+        try:
+            Session(autocommit=True, autocommit_path=str(autocommit_path))
+        except GrmError as exc:
+            assert "workspace in use" in str(exc)
+        else:
+            raise AssertionError("expected the second autocommit session to be refused")
 
         primitive_path = Path(tmpdir) / "primitive-session.json"
         primitive_session = Session(
@@ -212,6 +219,8 @@ def main() -> None:
         assert primitive_session.node_find(
             "PrimitiveEvidence", {"event_id": event_id}
         )[0]["props"]["event_id"] == event_id
+        # Close the writer first: it holds the workspace lock.
+        del primitive_session
         reopened_primitives = Session(
             autocommit=True,
             autocommit_path=str(primitive_path),
@@ -686,6 +695,8 @@ def check_failed_autocommit_save(autocommit_format: str) -> None:
         assert names(session) == ["Alice"]
         session.node_create("User", {"name": "Bob"})
         assert names(session) == ["Alice", "Bob"]
+        # Close the writer first: it holds the workspace lock.
+        del session
         assert names(open_session()) == ["Alice", "Bob"]
 
 

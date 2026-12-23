@@ -5480,6 +5480,21 @@ fn workspace_status(error: WorkspaceServiceError) -> Status {
 fn proto_status(error: grm_rs::GrmError) -> Status {
     match error {
         grm_rs::GrmError::NotSupported(message) => Status::unimplemented(message),
+        // The runtime's messages name server file paths, which the public
+        // contract does not expose; the service log keeps the detail.
+        error @ grm_rs::GrmError::WorkspaceInUse(_) => {
+            eprintln!("{error}");
+            Status::failed_precondition(
+                "workspace in use: another autocommit session or format migration has it open",
+            )
+        }
+        error @ grm_rs::GrmError::FormatMigration(_) => {
+            eprintln!("{error}");
+            Status::internal(
+                "storage format migration failed; the service log has the details and the \
+                 backup location",
+            )
+        }
         other => Status::invalid_argument(other.to_string()),
     }
 }

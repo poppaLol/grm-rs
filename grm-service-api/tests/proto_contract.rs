@@ -2224,3 +2224,56 @@ fn proto_property_map<const N: usize>(
             .collect(),
     }
 }
+
+#[tokio::test]
+async fn generated_grpc_open_refuses_a_workspace_another_session_holds() {
+    let temp = tempfile::tempdir().unwrap();
+    // Another session, here in this test process, has the workspace open.
+    let path = temp.path().join("held.bin");
+    let mut held = grm_rs::Workspace::new();
+    held.enable_autocommit(grm_rs::DurabilityFormat::Binary, &path)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
+        temp.path(),
+        svc::ServiceSecurityConfig::anonymous_local(),
+    )
+    .into_server();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let mut client = proto::grm_service_client::GrmServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let open = || proto::WorkspaceOpenRequest {
+        snapshot: None,
+        workspace: Some(proto::WorkspaceRef { id: "held".into() }),
+        format: proto::DurabilityFormat::Binary as i32,
+    };
+
+    let error = client.open_workspace(open()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        error.message().contains("workspace in use"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        !error.message().contains(&temp.path().display().to_string()),
+        "no server path: {}",
+        error.message()
+    );
+
+    drop(held);
+    client.open_workspace(open()).await.unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

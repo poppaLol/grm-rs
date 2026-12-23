@@ -164,11 +164,133 @@ async fn main() {
                 }
             }
         }
+        Some("workspace") => {
+            let args: Vec<String> = args.collect();
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            match run_workspace_command(&args, &mut writer) {
+                Ok(()) => {}
+                Err(WorkspaceCommandError::Usage(message)) => {
+                    eprintln!("{message}");
+                    eprintln!("{}", workspace_usage());
+                    std::process::exit(2);
+                }
+                Err(WorkspaceCommandError::Failed(err)) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
             eprintln!("{}", session_usage());
+            eprintln!();
+            eprintln!("{}", workspace_usage());
             std::process::exit(1);
         }
     }
+}
+
+enum WorkspaceCommandError {
+    Usage(String),
+    Failed(grm_rs::GrmError),
+}
+
+impl From<grm_rs::GrmError> for WorkspaceCommandError {
+    fn from(err: grm_rs::GrmError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl From<io::Error> for WorkspaceCommandError {
+    fn from(err: io::Error) -> Self {
+        Self::Failed(err.into())
+    }
+}
+
+fn workspace_usage() -> &'static str {
+    concat!(
+        "Usage: grm workspace upgrade-format --bin|--json <path> --operator <name>\n\n",
+        "Moves a local workspace from storage format version 0 to version 1 as a recorded\n",
+        "migration: preflight, backup into <path>.format-backups/<migration id>/, apply,\n",
+        "verify, and a record in <path>.migrations.jsonl. The workspace must not be open\n",
+        "in a running service or session: the command refuses to run while another\n",
+        "process holds the workspace lock. The operator name is recorded as claimed,\n",
+        "not verified."
+    )
+}
+
+/// `grm workspace ...`: offline commands against a local workspace that no
+/// service or session has open.
+fn run_workspace_command<W: Write>(
+    args: &[String],
+    writer: &mut W,
+) -> Result<(), WorkspaceCommandError> {
+    let usage = |message: &str| WorkspaceCommandError::Usage(message.to_string());
+    let Some((command, rest)) = args.split_first() else {
+        return Err(usage("missing workspace command"));
+    };
+    if command != "upgrade-format" {
+        return Err(usage(&format!("unknown workspace command '{command}'")));
+    }
+    let mut target = None;
+    let mut operator = None;
+    let mut rest = rest.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| usage(&format!("{flag} requires a value")))?;
+        match flag.as_str() {
+            "--bin" | "--json" if target.is_none() => {
+                let format = if flag == "--bin" {
+                    grm_rs::DurabilityFormat::Binary
+                } else {
+                    grm_rs::DurabilityFormat::Json
+                };
+                target = Some((format, PathBuf::from(value)));
+            }
+            "--operator" if operator.is_none() => operator = Some(value.clone()),
+            _ => return Err(usage(&format!("unexpected argument '{flag}'"))),
+        }
+    }
+    let (format, path) =
+        target.ok_or_else(|| usage("one of --bin <path> or --json <path> is required"))?;
+    let operator = operator.ok_or_else(|| usage("--operator <name> is required"))?;
+    let operator = grm_rs::MigrationOperator::claimed(operator);
+
+    let report = grm_rs::upgrade_storage_format(format, &path, &operator)?;
+    for interrupted in &report.interrupted {
+        writeln!(
+            writer,
+            "Warning: the migration log has an earlier run that started and never finished: {interrupted}"
+        )?;
+    }
+    writeln!(
+        writer,
+        "Upgraded '{}' to storage format version 1.",
+        path.display()
+    )?;
+    writeln!(writer, "Migration: {}", report.migration_id)?;
+    writeln!(
+        writer,
+        "Operator: {} (claimed, not verified)",
+        operator.name()
+    )?;
+    writeln!(
+        writer,
+        "Verified: {} nodes, {} edges, {} node models, {} edge models.",
+        report.counts.nodes,
+        report.counts.edges,
+        report.counts.node_models,
+        report.counts.edge_models
+    )?;
+    writeln!(writer, "Backup: {}", report.backup_dir.display())?;
+    writeln!(writer, "Record: {}", report.migration_log.display())?;
+    writeln!(
+        writer,
+        "Runtimes older than storage format version 1 can no longer open this workspace; \
+         to go back, restore the backup files over it."
+    )?;
+    Ok(())
 }
 
 fn parse_session_startup(args: Vec<String>) -> Result<SessionStartup, String> {

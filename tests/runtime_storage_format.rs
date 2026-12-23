@@ -355,6 +355,8 @@ fn version_1_round_trips_and_keeps_its_migration_id() {
         let reopened = Workspace::load(format, &path).unwrap();
         assert_eq!(reopened.state().storage_format(), &v1());
         assert_eq!(node_count(reopened.state()), 4);
+        // The autocommit holds the workspace lock until it is dropped.
+        drop(autocommit);
         let reopened = Workspace::open_autocommit(format, &path).unwrap();
         assert!(!log_of(&path).exists());
         assert_eq!(reopened.state().storage_format(), &v1());
@@ -749,6 +751,8 @@ fn an_older_format_file_loads_into_a_newer_format_workspace_in_its_format() {
         autocommit
             .append(&state, &[DurableOperation::DeleteNode { id: 4 }])
             .unwrap();
+        // The autocommit holds the workspace lock until it is dropped.
+        drop(autocommit);
         let reopened = Workspace::open_autocommit(format, &workspace_path).unwrap();
         assert_eq!(reopened.state().storage_format(), &v1());
         assert_eq!(node_count(reopened.state()), 3);

@@ -2,6 +2,7 @@ mod autocommit;
 mod batch;
 mod catalog;
 mod durability;
+mod format_migration;
 #[cfg(feature = "neo4j")]
 mod neo4j;
 mod ops;
@@ -10,6 +11,7 @@ mod session;
 mod storage_layout;
 mod value;
 mod workspace;
+mod workspace_lock;
 
 pub use autocommit::Autocommit;
 pub use batch::{
@@ -24,6 +26,10 @@ pub use catalog::{
     SessionModelCatalog, parse_required_flag, validate_field_name, validate_model_name,
 };
 pub use durability::DurableOperation;
+pub use format_migration::{
+    FORMAT_0_TO_1_PLAN, FormatMigrationReport, FormatMigrationStop, MigrationOperator,
+    OperatorSource, StorageCounts, upgrade_storage_format, upgrade_storage_format_until,
+};
 #[cfg(feature = "neo4j")]
 pub use neo4j::{
     Neo4jBatchOutcome, apply_neo4j_batch, neo4j_edge_create, neo4j_edge_delete, neo4j_edge_find,

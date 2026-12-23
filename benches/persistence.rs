@@ -461,6 +461,9 @@ fn bench_binary_workspace_persistence_breakdown(c: &mut Criterion) {
                 .unwrap();
         }
     });
+    // Release the workspace lock: the reopen benchmark below opens this
+    // workspace again with autocommit.
+    drop(replay_workspace);
 
     let mut group = c.benchmark_group("persistence_binary_workspace_1k_breakdown");
 
