@@ -1068,6 +1068,30 @@ button:disabled {
   font-size: 0.75rem;
 }
 
+/* Toolbar controls share one height and line up along the bottom, where the labelled 2D
+   Layout select sits, rather than on the middle of the whole row. */
+.graph-toolbar .icon-button {
+  width: 2.25rem;
+  min-width: 2.25rem;
+  height: 2.25rem;
+}
+
+.graph-toolbar .dimension-toggle,
+.graph-toolbar .graph-3d-select {
+  align-self: end;
+}
+
+.graph-toolbar .dimension-toggle button {
+  min-height: calc(2.25rem - 2px);
+}
+
+.graph-toolbar .container-map-summary {
+  align-self: end;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.25rem;
+}
+
 .layout-control {
   gap: 0.15rem;
 }

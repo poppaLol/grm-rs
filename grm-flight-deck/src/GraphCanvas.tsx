@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { Core, ElementDefinition } from "cytoscape";
-import { Maximize, PanelRightOpen, RotateCcw } from "lucide-react";
+import { Maximize, PanelRightOpen, RefreshCw, RotateCcw } from "lucide-react";
 
 import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
@@ -20,6 +20,9 @@ interface GraphCanvasProps {
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
   /** Ordered-band settings, used when the layout mode is "bands". */
   visualBands?: BandSettingsOverlay;
+  /** When set, the toolbar offers a button that reloads the snapshot from the service. */
+  onRefresh?: () => void;
+  refreshing?: boolean;
   onLayoutStyleChange?: (style: string) => void;
   onOpenDetails?: () => void;
   /** When set, the toolbar offers a 2D/3D switch. */
@@ -40,6 +43,8 @@ export function GraphCanvas({
   visualLayoutStyle,
   visualContainers,
   visualBands,
+  onRefresh,
+  refreshing = false,
   onLayoutStyleChange,
   onOpenDetails,
   onDimensionChange
@@ -512,6 +517,9 @@ export function GraphCanvas({
           setRendering(true);
           setLayoutRevision((revision) => revision + 1);
         }}><RotateCcw size={18} aria-hidden="true" /></button>}
+        {onRefresh && <button type="button" className="icon-button" title="Reload the snapshot from the service" aria-label="Refresh snapshot" onClick={onRefresh} disabled={refreshing} aria-busy={refreshing}>
+          <RefreshCw size={18} aria-hidden="true" className={refreshing ? "icon-spin" : undefined} />
+        </button>}
         <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={fitToView} disabled={!snapshot}>
           <Maximize size={18} aria-hidden="true" />
         </button>
