@@ -272,16 +272,33 @@ class Session(_SyncGraphAdapter):
         autocommit: bool = False,
         autocommit_path: Optional[str] = None,
         autocommit_format: WorkspaceFormat = "json",
+        format_version: Optional[int] = None,
+        operator: Optional[str] = None,
     ) -> None:
+        """Open or create a session.
+
+        ``format_version`` chooses the storage format version (0 or 1) of an
+        autocommit workspace that is created at ``autocommit_path``. Version 1
+        runs the recorded 0-to-1 format migration and needs ``operator``, which
+        is recorded as a claimed name. When the workspace already exists, it is
+        opened and must already be in that version: opening never changes a
+        workspace's format.
+        """
         self._native = _NativeSession(
             autocommit=autocommit,
             autocommit_path=autocommit_path,
             autocommit_format=autocommit_format,
+            format_version=format_version,
+            operator=operator,
         )
 
     @property
     def autocommit(self) -> bool:
         return cast(bool, self._native.autocommit)
+
+    @property
+    def storage_format_version(self) -> int:
+        return cast(int, self._native.storage_format_version)
 
     @property
     def autocommit_path(self) -> Optional[str]:
@@ -388,7 +405,14 @@ class ServiceSession(_SyncGraphAdapter):
         tls_domain_name: Optional[str] = None,
         tls_client_cert: Optional[str] = None,
         tls_client_key: Optional[str] = None,
+        format_version: int = 0,
     ) -> None:
+        """Connect to a service workspace.
+
+        ``format_version=1`` with ``mode="create"`` creates a storage format
+        version 1 workspace; the service runs the recorded format migration
+        before serving it.
+        """
         self._native = _NativeServiceSession(
             endpoint=endpoint,
             workspace_ref=workspace_ref,
@@ -398,6 +422,7 @@ class ServiceSession(_SyncGraphAdapter):
             tls_domain_name=tls_domain_name,
             tls_client_cert=tls_client_cert,
             tls_client_key=tls_client_key,
+            format_version=format_version,
         )
 
     def endpoint(self) -> str:

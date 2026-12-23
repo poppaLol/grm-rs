@@ -92,8 +92,16 @@ impl ServiceMcpBackend {
         workspace_id: String,
         mode: ServiceWorkspaceMode,
         format: ServiceWorkspaceFormat,
+        format_version: u32,
         tls: Option<GrpcClientTlsOptions>,
     ) -> GrmResult<Self> {
+        if format_version != 0 && mode != ServiceWorkspaceMode::Create {
+            return Err(GrmError::Constraint(
+                "GRM_SERVICE_WORKSPACE_FORMAT_VERSION can only be set with \
+                 GRM_SERVICE_WORKSPACE_MODE=create; opening never changes a workspace's format"
+                    .into(),
+            ));
+        }
         let tls_enabled = tls.is_some();
         let client_certificate_configured =
             tls.as_ref().is_some_and(GrpcClientTlsOptions::has_identity);
@@ -105,10 +113,11 @@ impl ServiceMcpBackend {
         let format_code = format.as_proto_code();
         let handle = match mode {
             ServiceWorkspaceMode::Create => {
-                create_workspace(&mut client, workspace.clone(), format_code).await?
+                create_workspace(&mut client, workspace.clone(), format_code, format_version)
+                    .await?
             }
             ServiceWorkspaceMode::CreateOrOpen => {
-                match create_workspace(&mut client, workspace.clone(), format_code).await {
+                match create_workspace(&mut client, workspace.clone(), format_code, 0).await {
                     Ok(handle) => handle,
                     Err(WorkspaceConnectError::AlreadyExists) => {
                         open_workspace(&mut client, workspace.clone(), format_code).await?
@@ -190,7 +199,7 @@ impl ServiceMcpBackend {
             },
             "recommended_startup_flow": [
                 "Start the gRPC workspace service with a configured local workspace root.",
-                "Start grm-mcp with GRM_BACKEND=grpc, GRM_SERVICE_ENDPOINT, GRM_WORKSPACE_REF, and GRM_SERVICE_WORKSPACE_MODE=create, create-or-open, or open. GRM_SERVICE_WORKSPACE_FORMAT defaults to binary; set it to json only when you need explicit JSON workspace files. Set GRM_SERVICE_TLS_CA_CERT and GRM_SERVICE_TLS_DOMAIN_NAME to trust a local TLS service. Set GRM_SERVICE_TLS_CLIENT_CERT and GRM_SERVICE_TLS_CLIENT_KEY when the service requires mutual TLS.",
+                "Start grm-mcp with GRM_BACKEND=grpc, GRM_SERVICE_ENDPOINT, GRM_WORKSPACE_REF, and GRM_SERVICE_WORKSPACE_MODE=create, create-or-open, or open. GRM_SERVICE_WORKSPACE_FORMAT defaults to binary; set it to json only when you need explicit JSON workspace files. GRM_SERVICE_WORKSPACE_FORMAT_VERSION=1 with GRM_SERVICE_WORKSPACE_MODE=create creates a storage format version 1 workspace (default 0). Set GRM_SERVICE_TLS_CA_CERT and GRM_SERVICE_TLS_DOMAIN_NAME to trust a local TLS service. Set GRM_SERVICE_TLS_CLIENT_CERT and GRM_SERVICE_TLS_CLIENT_KEY when the service requires mutual TLS.",
                 "Call grm_schema_list to verify the workspace schema before writing, then read grm://graph/summary for aggregate workspace counts.",
                 "Use grm_batch_write for ordinary create/update batches, grm_batch_destructive with allow_deletes=true for delete-bearing batches, compatibility grm_batch, or the schema/node/edge CRUD tools; MCP sends these through ExecuteWorkspace. grm_node_find also accepts via, end_filters, edge_filters, return, order, limit, and offset for traversal-shaped node or edge results. grm_explain and grm_profile support typed node.find and edge.find commands through ExecuteWorkspace."
             ]
@@ -525,12 +534,14 @@ async fn create_workspace(
     client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
     workspace: proto::WorkspaceRef,
     format_code: i32,
+    format_version: u32,
 ) -> Result<proto::WorkspaceHandle, WorkspaceConnectError> {
     client
         .create_workspace(proto::WorkspaceCreateRequest {
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace),
             format: format_code,
+            format_version,
         })
         .await
         .map_err(workspace_connect_status_error)?

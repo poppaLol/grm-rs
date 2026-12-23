@@ -497,6 +497,7 @@ async fn local_workspace_refs_reject_path_like_ids() {
                     id: workspace_id.into(),
                 }),
                 format: proto::DurabilityFormat::Binary as i32,
+                format_version: 0,
             })
             .await
             .unwrap_err();
@@ -643,6 +644,7 @@ async fn permission_table_create_uses_service_scope_before_allocation() {
                 id: "requested-id".into(),
             }),
             format: proto::DurabilityFormat::Binary as i32,
+            format_version: 0,
         })
         .await
         .unwrap_err();
@@ -1309,6 +1311,7 @@ fn local_workspace_create_request(id: &str) -> proto::WorkspaceCreateRequest {
         mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
         workspace: Some(proto::WorkspaceRef { id: id.into() }),
         format: proto::DurabilityFormat::Binary as i32,
+        format_version: 0,
     }
 }
 
@@ -1627,6 +1630,7 @@ async fn secured_connections_share_live_workspace_and_preserve_all_writes() {
                 mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
                 workspace: Some(workspace.clone()),
                 format: format as i32,
+                format_version: 0,
             })
             .await
             .unwrap()
@@ -1814,6 +1818,7 @@ async fn failed_save_is_never_visible_to_other_connections_and_recovers() {
                 mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
                 workspace: Some(workspace),
                 format: format as i32,
+                format_version: 0,
             })
             .await
             .unwrap()
@@ -1931,6 +1936,7 @@ async fn failed_checkpoint_keeps_workspace_available_and_reports_saved_writes_as
                 mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
                 workspace: Some(workspace),
                 format: format as i32,
+                format_version: 0,
             })
             .await
             .unwrap()
@@ -2001,6 +2007,7 @@ async fn resent_keyed_write_returns_the_original_response_without_writing_again(
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace),
             format: proto::DurabilityFormat::Json as i32,
+            format_version: 0,
         })
         .await
         .unwrap()
@@ -2896,6 +2903,7 @@ async fn security_audit_lifecycle_durability_reports_only_supported_evidence() {
                 id: "durable-audit".into(),
             }),
             format: proto::DurabilityFormat::Json as i32,
+            format_version: 0,
         })
         .await
         .unwrap();
@@ -3989,6 +3997,7 @@ fn in_memory_workspace_create_request() -> proto::WorkspaceCreateRequest {
         mode: proto::WorkspaceCreateMode::InMemory as i32,
         workspace: None,
         format: proto::DurabilityFormat::Json as i32,
+        format_version: 0,
     }
 }
 
@@ -4282,4 +4291,47 @@ fn properties(name: &str, value: &str) -> proto::PropertyMap {
             }),
         }],
     }
+}
+
+#[tokio::test]
+async fn secured_create_at_format_version_1_records_the_authenticated_principal() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Principal {
+        issuer: "grm-test-ca".into(),
+        subject: "agent-7".into(),
+        authentication_method: grm_service_api::MTLS_CERTIFICATE_AUTHENTICATION_METHOD.into(),
+    };
+    // Create permission alone is enough.
+    let (mut client, shutdown, server) = start_local_service(
+        root.path(),
+        secured_with_table(agent.clone(), vec![service_create_assignment(agent)]),
+    )
+    .await;
+    // An asserted actor does not replace the authenticated principal.
+    let mut request = Request::new(proto::WorkspaceCreateRequest {
+        format_version: 1,
+        ..local_workspace_create_request("versioned-memory")
+    });
+    request.metadata_mut().insert(
+        grm_service_api::GRM_ACTOR_ID_METADATA,
+        "someone-else".parse().unwrap(),
+    );
+    client.create_workspace(request).await.unwrap();
+
+    let log = root.path().join("versioned-memory.bin.migrations.jsonl");
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(record["operator"], "agent-7");
+        assert_eq!(record["operatorIssuer"], "grm-test-ca");
+        assert_eq!(record["operatorSource"], "mtls-certificate");
+    }
+    assert_eq!(records[1]["status"], "verified");
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

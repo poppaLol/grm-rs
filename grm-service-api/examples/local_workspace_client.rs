@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
             workspace: Some(workspace.clone()),
             format: proto::DurabilityFormat::Binary as i32,
+            format_version: 0,
         })
         .await?
         .into_inner();

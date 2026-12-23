@@ -3269,3 +3269,136 @@ async fn import_find_traverse_and_export_basic_interchange() {
 
     client.cancel().await.unwrap();
 }
+
+fn migration_records(path: &std::path::Path) -> Vec<Value> {
+    let mut log = path.as_os_str().to_owned();
+    log.push(".migrations.jsonl");
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn autocommit_can_create_a_storage_format_version_1_workspace() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("versioned.bin");
+    let path_arg = path.to_string_lossy().into_owned();
+    let args = [
+        "--autocommit-bin",
+        path_arg.as_str(),
+        "--format-version",
+        "1",
+        "--operator",
+        "ada",
+    ];
+
+    let writer = client(&args).await;
+    call(
+        &writer,
+        "grm_schema_define_node",
+        json!({ "name": "User", "id_field": "userId", "fields": [] }),
+    )
+    .await;
+    writer.cancel().await.unwrap();
+
+    let records = migration_records(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["status"], "verified");
+    assert_eq!(records[1]["operator"], "ada");
+    assert_eq!(records[1]["operatorSource"], "claimed");
+    let expected = grm_rs::StorageFormat::V1 {
+        migration: Some(records[1]["migrationId"].as_str().unwrap().to_string()),
+    };
+    let loaded = grm_rs::Workspace::load(DurabilityFormat::Binary, &path).unwrap();
+    assert_eq!(loaded.storage_format(), &expected);
+    assert_eq!(loaded.state().model_list().len(), 1);
+
+    // Reopening with the same option resumes the workspace, with no new run.
+    let reopened = client(&args).await;
+    let schema = call(&reopened, "grm_schema_list", json!({}))
+        .await
+        .to_string();
+    assert!(schema.contains("User"), "{schema}");
+    reopened.cancel().await.unwrap();
+    assert_eq!(migration_records(&path).len(), 2);
+
+    // Asking for another version than the workspace has is refused at startup.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_grm-mcp"))
+        .args([
+            "--autocommit-bin",
+            path_arg.as_str(),
+            "--format-version",
+            "0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("already exists in storage format version 1"),
+        "{stderr}"
+    );
+
+    // An operator without a version is a usage error.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_grm-mcp"))
+        .args(["--operator", "ada"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn grpc_mcp_create_mode_can_create_a_storage_format_version_1_workspace() {
+    let temp = tempdir().unwrap();
+    let (endpoint, shutdown, task) =
+        restartable_grpc_service(temp.path().into(), "127.0.0.1:0").await;
+
+    let command = Command::new(env!("CARGO_BIN_EXE_grm-mcp"));
+    let client = ()
+        .serve(
+            TokioChildProcess::new(command.configure(|cmd| {
+                cmd.kill_on_drop(true)
+                    .env("GRM_BACKEND", "grpc")
+                    .env("GRM_SERVICE_ENDPOINT", &endpoint)
+                    .env("GRM_WORKSPACE_REF", "versioned-memory")
+                    .env("GRM_SERVICE_WORKSPACE_MODE", "create")
+                    .env("GRM_SERVICE_WORKSPACE_FORMAT_VERSION", "1");
+            }))
+            .expect("spawn grm-mcp in gRPC service mode"),
+        )
+        .await
+        .expect("connect to grm-mcp in gRPC service mode");
+    call(&client, "grm_schema_list", json!({})).await;
+    client.cancel().await.unwrap();
+
+    let records = migration_records(&temp.path().join("versioned-memory.bin"));
+    assert_eq!(records[1]["status"], "verified");
+    assert_eq!(records[1]["operatorSource"], "unauthenticated");
+
+    // Only create mode may choose a version.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_grm-mcp"))
+        .env("GRM_BACKEND", "grpc")
+        .env("GRM_SERVICE_ENDPOINT", &endpoint)
+        .env("GRM_WORKSPACE_REF", "versioned-memory")
+        .env("GRM_SERVICE_WORKSPACE_MODE", "create-or-open")
+        .env("GRM_SERVICE_WORKSPACE_FORMAT_VERSION", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("GRM_SERVICE_WORKSPACE_MODE=create"),
+        "{stderr}"
+    );
+
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+}

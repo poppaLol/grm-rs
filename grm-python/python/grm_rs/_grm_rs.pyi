@@ -34,10 +34,15 @@ class Session:
         autocommit: bool = False,
         autocommit_path: Optional[str] = None,
         autocommit_format: WorkspaceFormat = "json",
+        format_version: Optional[int] = None,
+        operator: Optional[str] = None,
     ) -> None: ...
 
     @property
     def autocommit(self) -> bool: ...
+
+    @property
+    def storage_format_version(self) -> int: ...
 
     @property
     def autocommit_path(self) -> Optional[str]: ...
@@ -159,6 +164,7 @@ class ServiceSession:
         tls_domain_name: Optional[str] = None,
         tls_client_cert: Optional[str] = None,
         tls_client_key: Optional[str] = None,
+        format_version: int = 0,
     ) -> None: ...
     def endpoint(self) -> str: ...
     def workspace_ref(self) -> str: ...

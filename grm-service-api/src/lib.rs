@@ -503,6 +503,30 @@ impl GrpcWorkspaceClient {
         format: DurabilityFormat,
         tls: Option<GrpcClientTlsOptions>,
     ) -> GrpcWorkspaceClientResult<Self> {
+        Self::connect_with_format_version_and_tls(endpoint, workspace_id, mode, format, 0, tls)
+            .await
+    }
+
+    /// Connect, creating the workspace in storage format version
+    /// `format_version` (0 or 1) in create mode. Open mode accepts only 0: opening
+    /// never changes a workspace's format.
+    pub async fn connect_with_format_version_and_tls(
+        endpoint: impl Into<String>,
+        workspace_id: impl Into<String>,
+        mode: GrpcWorkspaceMode,
+        format: DurabilityFormat,
+        format_version: u32,
+        tls: Option<GrpcClientTlsOptions>,
+    ) -> GrpcWorkspaceClientResult<Self> {
+        if mode == GrpcWorkspaceMode::Open && format_version != 0 {
+            return Err(GrpcWorkspaceClientError::Runtime(
+                grm_rs::GrmError::Constraint(
+                    "a storage format version can only be chosen when creating a workspace; \
+                     opening never changes a workspace's format"
+                        .into(),
+                ),
+            ));
+        }
         let endpoint = endpoint.into();
         let workspace = proto::WorkspaceRef {
             id: workspace_id.into(),
@@ -516,6 +540,7 @@ impl GrpcWorkspaceClient {
                     mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
                     workspace: Some(workspace.clone()),
                     format,
+                    format_version,
                 })
                 .await?
                 .into_inner()
@@ -835,6 +860,9 @@ pub struct WorkspaceCreateRequest {
     pub mode: WorkspaceCreateMode,
     pub workspace: Option<WorkspaceRef>,
     pub format: DurabilityFormat,
+    /// Storage format version of the new workspace: 0 (the default) or 1. See
+    /// [`InProcessWorkspaceService::create_workspace_as`].
+    pub format_version: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,11 +1011,44 @@ impl InProcessWorkspaceService {
         self.local_workspace_root = Some(root.into());
     }
 
+    /// Create a workspace for an in-process caller. A storage format version 1
+    /// workspace records its operator as unauthenticated; see
+    /// [`Self::create_workspace_as`].
     pub fn create_workspace(
         &mut self,
         request: WorkspaceCreateRequest,
     ) -> WorkspaceServiceResult<WorkspaceCreateResponse> {
+        self.create_workspace_as(request, grm_rs::MigrationOperator::unauthenticated())
+    }
+
+    /// Create a workspace on behalf of `operator`.
+    ///
+    /// A local autocommit workspace is created at storage format version 0, or
+    /// at version 1 when `request.format_version` is 1. For version 1 the
+    /// runtime runs the recorded 0-to-1 format migration in-process, with its
+    /// backup and migration record naming `operator`, before the workspace is
+    /// registered and served. In-memory workspaces have no storage format and
+    /// accept only version 0.
+    pub fn create_workspace_as(
+        &mut self,
+        request: WorkspaceCreateRequest,
+        operator: grm_rs::MigrationOperator,
+    ) -> WorkspaceServiceResult<WorkspaceCreateResponse> {
+        if request.format_version > 1 {
+            return Err(WorkspaceServiceError::Runtime(
+                grm_rs::GrmError::Constraint(format!(
+                    "storage format version {} is not supported; workspaces are created at \
+                     storage format version 0 or 1",
+                    request.format_version
+                )),
+            ));
+        }
         match request.mode {
+            WorkspaceCreateMode::InMemory if request.format_version != 0 => Err(
+                WorkspaceServiceError::Runtime(grm_rs::GrmError::Constraint(
+                    "an in-memory workspace has no storage format; format_version must be 0".into(),
+                )),
+            ),
             WorkspaceCreateMode::InMemory => {
                 let handle = self.next_workspace_handle()?;
                 self.workspaces
@@ -1014,8 +1075,12 @@ impl InProcessWorkspaceService {
                     None => self.next_available_workspace_ref()?,
                 };
                 let path = self.local_workspace_path(&workspace_ref, request.format)?;
-                let mut workspace = grm_rs::Workspace::new();
-                workspace.enable_autocommit(request.format.into(), &path)?;
+                let options = grm_rs::WorkspaceCreateOptions {
+                    format_version: request.format_version,
+                    operator: Some(operator),
+                };
+                let workspace =
+                    grm_rs::Workspace::create_local(&path, request.format.into(), options)?;
                 let handle = self.next_workspace_handle()?;
                 self.workspaces.insert(handle.id.clone(), workspace);
                 self.workspace_handles
@@ -1355,6 +1420,7 @@ impl InProcessWorkspaceService {
                 path.clone(),
                 durability_companion_path(&path, "log"),
                 durability_companion_path(&path, "bak"),
+                durability_companion_path(&path, "migrations.jsonl"),
             ] {
                 if artifact.try_exists().map_err(|error| {
                     WorkspaceServiceError::Runtime(grm_rs::GrmError::Backend(format!(
@@ -3962,6 +4028,26 @@ fn audit_delivery_handoff(service: &GrpcWorkspaceService, request: &SecurityAudi
     service.audit_append_post_effect(request, event);
 }
 
+/// Who a format migration run by a service request is recorded as: the
+/// authenticated mTLS principal, or else a claimed actor the client asserted, or
+/// else no one. Only a certificate-authenticated principal is recorded as
+/// verified.
+fn migration_operator(
+    principal: Option<&Principal>,
+    asserted_actor: Option<&ActorAssertion>,
+) -> grm_rs::MigrationOperator {
+    match (principal, asserted_actor) {
+        (Some(principal), _)
+            if principal.authentication_method == MTLS_CERTIFICATE_AUTHENTICATION_METHOD =>
+        {
+            grm_rs::MigrationOperator::mtls_certificate(&principal.issuer, &principal.subject)
+        }
+        (Some(principal), _) => grm_rs::MigrationOperator::claimed(&principal.subject),
+        (None, Some(actor)) => grm_rs::MigrationOperator::claimed(&actor.actor_id),
+        (None, None) => grm_rs::MigrationOperator::unauthenticated(),
+    }
+}
+
 fn workspace_create_durability(request: &WorkspaceCreateRequest) -> SecurityAuditDurabilityOutcome {
     match request.mode {
         WorkspaceCreateMode::InMemory => SecurityAuditDurabilityOutcome::NotApplicable,
@@ -4134,6 +4220,8 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
             )
         })?;
         let durability = workspace_create_durability(&request);
+        let operator =
+            migration_operator(authenticated_principal.as_ref(), asserted_actor.as_ref());
         let operations = vec![service_security_operation(SecurityAction::WorkspaceCreate)];
         audit.workspace = Some("service".into());
         audit.operations = audit_operations(&operations).map_err(|error| {
@@ -4153,7 +4241,12 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
             })?;
         audit_authorization_decision(self, &audit, decision).map_err(security_status)?;
         audit_admission_allow(self, &audit).map_err(security_status)?;
-        let response = match self.inner.lock().await.create_workspace(request) {
+        let response = match self
+            .inner
+            .lock()
+            .await
+            .create_workspace_as(request, operator)
+        {
             Ok(response) => response,
             Err(error) => {
                 let mut event = self.audit_event(
@@ -5513,6 +5606,7 @@ impl TryFrom<proto::WorkspaceCreateRequest> for WorkspaceCreateRequest {
             mode: proto_workspace_create_mode(request.mode)?,
             workspace: request.workspace.map(Into::into),
             format: proto_durability_format(request.format)?,
+            format_version: request.format_version,
         })
     }
 }

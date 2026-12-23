@@ -151,6 +151,88 @@ impl MigrationOperator {
     }
 }
 
+/// Options for creating a local workspace.
+///
+/// A workspace is created at storage format version 0 unless version 1 is asked
+/// for. Creating at version 1 creates the workspace at version 0 and then runs
+/// the same recorded 0-to-1 migration as the upgrade command, backup and record
+/// included, so it needs an operator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceCreateOptions {
+    /// The storage format version to create: 0 (the default) or 1.
+    pub format_version: u32,
+    /// Who asked for the workspace, recorded by the migration. Required for
+    /// version 1.
+    pub operator: Option<MigrationOperator>,
+}
+
+/// What creating a workspace from a session's content has to do.
+pub(crate) enum CreatePlan<'a> {
+    /// Write the content in its own format.
+    Write,
+    /// Write the content in version 0, then run the 0-to-1 migration.
+    Upgrade(&'a MigrationOperator),
+}
+
+impl WorkspaceCreateOptions {
+    /// Version 1, created by `operator`.
+    pub fn version_1(operator: MigrationOperator) -> Self {
+        Self {
+            format_version: 1,
+            operator: Some(operator),
+        }
+    }
+
+    /// Check that an existing workspace, opened instead of created, is in the
+    /// format version these options ask for. Opening never changes a format.
+    pub fn ensure_matches(&self, existing: &StorageFormat) -> Result<()> {
+        if existing.version() == self.format_version {
+            return Ok(());
+        }
+        Err(GrmError::Constraint(format!(
+            "the workspace already exists in storage format version {}, not the requested \
+             version {}; opening a workspace never changes its format{}",
+            existing.version(),
+            self.format_version,
+            if existing.version() == 0 {
+                " (upgrade it with `grm workspace upgrade-format`)"
+            } else {
+                ""
+            }
+        )))
+    }
+
+    pub(crate) fn plan(&self, content: &StorageFormat) -> Result<CreatePlan<'_>> {
+        if self.format_version > 1 {
+            return Err(GrmError::Constraint(format!(
+                "storage format version {} cannot be created; this runtime creates format \
+                 versions 0 and 1",
+                self.format_version
+            )));
+        }
+        let content_version = content.version();
+        if content_version > self.format_version {
+            return Err(GrmError::Constraint(format!(
+                "content in storage format version {content_version} cannot be written as a \
+                 format version {} workspace",
+                self.format_version
+            )));
+        }
+        if content_version == self.format_version {
+            return Ok(CreatePlan::Write);
+        }
+        let operator = self.operator.as_ref().ok_or_else(|| {
+            GrmError::Constraint(
+                "creating a storage format version 1 workspace runs the recorded 0-to-1 \
+                 migration, which needs an operator name"
+                    .into(),
+            )
+        })?;
+        operator.validate()?;
+        Ok(CreatePlan::Upgrade(operator))
+    }
+}
+
 /// What a workspace holds, compared before and after a migration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

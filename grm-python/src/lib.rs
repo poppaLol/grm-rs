@@ -12,12 +12,13 @@ use grm_rs::{
     neo4j_edge_update, neo4j_node_create, neo4j_node_delete, neo4j_node_find, neo4j_node_update,
     Autocommit, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat, DurableOperation,
     EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
-    ExplainRequest, FieldSpec, FieldValueType, GraphClient, Neo4jBackend, Neo4jConfig,
-    NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse, NodeUpdateRequest,
-    OrderDirection, OrderSpec, PredicateOp, ProfileRequest, PropertyPredicate, QueryRequest,
-    QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
-    RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState, StoredNode, StoredRel,
-    TraversalDirection, TraversalReturn, TraversalStepRequest,
+    ExplainRequest, FieldSpec, FieldValueType, GraphClient, MigrationOperator, Neo4jBackend,
+    Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
+    NodeUpdateRequest, OrderDirection, OrderSpec, PredicateOp, ProfileRequest, PropertyPredicate,
+    QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
+    RuntimeResponse, RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState,
+    StoredNode, StoredRel, TraversalDirection, TraversalReturn, TraversalStepRequest,
+    WorkspaceCreateOptions,
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
@@ -58,24 +59,58 @@ enum PyServiceWorkspaceFormat {
 #[pymethods]
 impl PySession {
     #[new]
-    #[pyo3(signature = (*, autocommit=false, autocommit_path=None, autocommit_format="json"))]
+    #[pyo3(signature = (*, autocommit=false, autocommit_path=None, autocommit_format="json", format_version=None, operator=None))]
     fn new(
         autocommit: bool,
         autocommit_path: Option<String>,
         autocommit_format: &str,
+        format_version: Option<u32>,
+        operator: Option<String>,
     ) -> PyResult<Self> {
         let target = configure_autocommit(autocommit, autocommit_path, autocommit_format)?;
+        let create = match (format_version, operator) {
+            (Some(format_version), operator) => Some(WorkspaceCreateOptions {
+                format_version,
+                operator: operator.map(MigrationOperator::claimed),
+            }),
+            (None, Some(_)) => {
+                return Err(PyTypeError::new_err("operator requires format_version"));
+            }
+            (None, None) => None,
+        };
+        if create.is_some() && target.is_none() {
+            return Err(PyTypeError::new_err(
+                "format_version requires autocommit=True and autocommit_path",
+            ));
+        }
         let mut state = SessionState::new();
         let autocommit = match target {
             Some((format, path)) if path.exists() => {
-                Some(Autocommit::resume(&mut state, format, path).map_err(grm_err)?)
+                let autocommit = Autocommit::resume(&mut state, format, path).map_err(grm_err)?;
+                if let Some(create) = &create {
+                    create
+                        .ensure_matches(autocommit.storage_format())
+                        .map_err(grm_err)?;
+                }
+                Some(autocommit)
             }
-            Some((format, path)) => {
-                Some(Autocommit::create(&state, format, path).map_err(grm_err)?)
-            }
+            Some((format, path)) => Some(match &create {
+                Some(create) => Autocommit::create_with_options(&mut state, format, path, create)
+                    .map_err(grm_err)?,
+                None => Autocommit::create(&state, format, path).map_err(grm_err)?,
+            }),
             None => None,
         };
         Ok(Self { state, autocommit })
+    }
+
+    /// The storage format version this session saves in: 0 or 1.
+    #[getter]
+    fn storage_format_version(&self) -> u32 {
+        match &self.autocommit {
+            Some(autocommit) => autocommit.storage_format().version(),
+            None => self.state.storage_format().version(),
+        }
     }
 
     #[getter]
@@ -658,7 +693,7 @@ impl PySession {
 #[pymethods]
 impl PyServiceSession {
     #[new]
-    #[pyo3(signature = (*, endpoint, workspace_ref, mode="open", workspace_format="binary", tls_ca_cert=None, tls_domain_name=None, tls_client_cert=None, tls_client_key=None))]
+    #[pyo3(signature = (*, endpoint, workspace_ref, mode="open", workspace_format="binary", tls_ca_cert=None, tls_domain_name=None, tls_client_cert=None, tls_client_key=None, format_version=0))]
     #[expect(
         clippy::too_many_arguments,
         reason = "PyO3 exposes the explicit keyword-only service and TLS configuration surface"
@@ -673,6 +708,7 @@ impl PyServiceSession {
         tls_domain_name: Option<&str>,
         tls_client_cert: Option<&str>,
         tls_client_key: Option<&str>,
+        format_version: u32,
     ) -> PyResult<Self> {
         let mode = parse_service_mode(mode)?;
         let format = PyServiceWorkspaceFormat::parse(workspace_format)?;
@@ -710,11 +746,12 @@ impl PyServiceSession {
             .build()
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
         let client = runtime
-            .block_on(GrpcWorkspaceClient::connect_with_format_and_tls(
+            .block_on(GrpcWorkspaceClient::connect_with_format_version_and_tls(
                 endpoint.to_string(),
                 workspace_ref.to_string(),
                 mode,
                 format.into(),
+                format_version,
                 tls,
             ))
             .map_err(service_err)?;
@@ -2036,6 +2073,7 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
             )
             .unwrap();
             let field = PyDict::new_bound(py);

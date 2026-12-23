@@ -48,9 +48,9 @@ pub use runtime::{
     SessionBatchOp, SessionBatchOutcome, SessionBatchParams, SessionBatchResponse,
     SessionCompactSummary, SessionFindResult, SessionModelCatalog, SessionState, StorageCounts,
     StorageFormat, TraversalDirection, TraversalRequest, TraversalReturn, TraversalStepRequest,
-    Workspace, apply_session_batch, compare_typed_value_order, compare_typed_values,
-    parse_typed_value, typed_json_object, typed_value_kind, typed_value_payload,
-    upgrade_storage_format, validate_value_for_kind,
+    Workspace, WorkspaceCreateOptions, apply_session_batch, compare_typed_value_order,
+    compare_typed_values, parse_typed_value, typed_json_object, typed_value_kind,
+    typed_value_payload, upgrade_storage_format, validate_value_for_kind,
 };
 #[cfg(feature = "neo4j")]
 pub use runtime::{

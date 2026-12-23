@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::{GrmError, Result};
 
+use super::format_migration::{self, CreatePlan, WorkspaceCreateOptions};
 use super::workspace_lock::{LockAttempt, WorkspaceLock};
 use super::{DurabilityFormat, DurableOperation, SessionState, StorageFormat, durability};
 
@@ -69,6 +70,55 @@ impl Autocommit {
         let autocommit = Self::new(format, state.storage_format().clone(), path, lock);
         state.replace_workspace(format, &autocommit.storage_format, &autocommit.path)?;
         Ok(autocommit)
+    }
+
+    /// Start autocommit by writing `state` to `path`, replacing what is there, in
+    /// the storage format version `options` asks for.
+    ///
+    /// This is the one entry point every surface uses to create a workspace in a
+    /// chosen format. Version 0, or the version the content is already in,
+    /// writes the content as it is. Version 1 for version-0 content writes it as
+    /// version 0 and then runs the recorded 0-to-1 format migration (backup and
+    /// migration log included) before autocommit starts, under the same lock;
+    /// `state` is then reloaded from the migrated files. Content cannot be
+    /// written in an older version than its own.
+    pub fn create_with_options(
+        state: &mut SessionState,
+        format: DurabilityFormat,
+        path: impl AsRef<Path>,
+        options: &WorkspaceCreateOptions,
+    ) -> Result<Self> {
+        Self::create_with_options_replacing(state, format, path.as_ref(), options, None)
+    }
+
+    pub(crate) fn create_with_options_replacing(
+        state: &mut SessionState,
+        format: DurabilityFormat,
+        path: &Path,
+        options: &WorkspaceCreateOptions,
+        previous: Option<&Autocommit>,
+    ) -> Result<Self> {
+        let operator = match options.plan(state.storage_format())? {
+            CreatePlan::Write => return Self::create_replacing(state, format, path, previous),
+            CreatePlan::Upgrade(operator) => operator,
+        };
+        let lock = lock_workspace(path, previous)?.ok_or_else(|| {
+            GrmError::FormatMigration(format!(
+                "cannot create '{}' in storage format version 1: its file system does not                  support the file lock a format migration needs",
+                path.display()
+            ))
+        })?;
+        state.replace_workspace(format, &StorageFormat::V0, path)?;
+        format_migration::run_locked(format, path, operator, &lock, None)?;
+        let mut migrated = SessionState::new();
+        migrated.recover_durable(format, path)?;
+        *state = migrated;
+        Ok(Self::new(
+            format,
+            state.storage_format().clone(),
+            path,
+            Some(lock),
+        ))
     }
 
     /// Load `state` from `path` and continue autocommit there. Writes nothing.

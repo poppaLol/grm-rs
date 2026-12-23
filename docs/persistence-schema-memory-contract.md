@@ -185,6 +185,31 @@ mode should reject or fail the load when drift is detected. Strict mode is
 appropriate for service startup, automated checks, CI, migrations, and other
 contexts where silent drift would be worse than a failed open.
 
+## Storage Format Versions
+
+Workspace checkpoints and append logs carry a storage format version (ADR 0015,
+section 2). Version 0 is the headerless layout every GRM runtime has written; it
+is supported for good and is the default for new workspaces. Version 1 adds a
+header (a magic value, the version, the runtime version and build, and the id of
+the migration that produced it) in front of the same, frozen, version-0 storage
+layout. Every runtime reads and writes both, and a workspace keeps its version:
+open, save, checkpoint and service snapshots write the version the workspace is
+already in.
+
+Versioning is opt-in. A workspace reaches version 1 only through the recorded
+0-to-1 format migration: offline with `grm workspace upgrade-format`, or at
+creation with a format version option on every surface, which creates the
+workspace at version 0 and runs the same migration. The migration takes a
+backup, folds the append log, writes version 1, verifies the result against the
+preflight, and records the run in `<workspace-file>.migrations.jsonl` until ADR
+0015 open question 1 decides where `Migration` records live. Autocommit sessions
+hold an advisory workspace lock that the migration also takes, so it never runs
+under an open session. See
+[Workspace Storage Format Versions](storage-format-versions.md).
+
+The version header is not the durable workspace envelope described below; it
+only makes the existing layout identifiable and upgradable.
+
 ## Durable Workspace Envelope Direction
 
 GRM should move toward its own durable workspace envelope rather than treating
@@ -270,7 +295,9 @@ schema/data consistency should be preserved by write-time validation.
 - No multi-tenant workspace isolation model yet.
 - No distributed or multi-writer durability claim.
 - No final binary workspace envelope layout yet.
-- No schema migration engine in this decision.
+- No schema migration engine in this decision. The storage format migration
+  (version 0 to 1) is a format change only and carries the schema over
+  untouched.
 - No claim that MCP Neo4j schema-template files are the final workspace storage
   design.
 

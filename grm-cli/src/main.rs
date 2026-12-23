@@ -390,6 +390,8 @@ fn session_usage() -> &'static str {
         "GRM_SERVICE_WORKSPACE_MODE defaults to open when omitted.\n",
         "GRM_SERVICE_WORKSPACE_FORMAT defaults to binary; set json only as ",
         "an explicit opt-in.\n",
+        "GRM_SERVICE_WORKSPACE_FORMAT_VERSION=1 with GRM_SERVICE_WORKSPACE_MODE=create ",
+        "creates a storage format version 1 workspace (default 0).\n",
         "Service scripts are parsed by the CLI and supported commands route ",
         "through ExecuteWorkspace.\n",
         "--load remains local-only; reopen a service workspace with ",
@@ -424,15 +426,24 @@ async fn run_service_session<R: BufRead, W: Write>(
             )));
         }
     };
+    let format_version = match std::env::var("GRM_SERVICE_WORKSPACE_FORMAT_VERSION").ok() {
+        None => 0,
+        Some(raw) => raw.trim().parse::<u32>().map_err(|_| {
+            grm_rs::GrmError::Constraint(format!(
+                "unsupported GRM_SERVICE_WORKSPACE_FORMAT_VERSION '{raw}'; expected 0 or 1"
+            ))
+        })?,
+    };
     let tls = GrpcClientTlsOptions::from_env().map_err(grm_rs::GrmError::from)?;
     let tls_enabled = tls.is_some();
     let client_certificate_configured =
         tls.as_ref().is_some_and(GrpcClientTlsOptions::has_identity);
-    let mut client = GrpcWorkspaceClient::connect_with_format_and_tls(
+    let mut client = GrpcWorkspaceClient::connect_with_format_version_and_tls(
         &endpoint,
         &workspace_ref,
         mode,
         format,
+        format_version,
         tls,
     )
     .await
@@ -467,6 +478,12 @@ async fn run_service_session<R: BufRead, W: Write>(
             " (default)"
         }
     )?;
+    if format_version != 0 {
+        writeln!(
+            writer,
+            "Storage format version: {format_version} (created through the recorded format migration)"
+        )?;
+    }
     writeln!(
         writer,
         "Scope: ExecuteWorkspace. Unsupported commands stay local-only or unavailable in this mode."

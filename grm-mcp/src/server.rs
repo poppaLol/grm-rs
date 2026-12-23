@@ -70,10 +70,21 @@ impl GrmMcpServer {
             Some(target) => {
                 let format = target.format.durability_format();
                 Some(if !has_startup_source && target.path.exists() {
-                    Autocommit::resume(&mut state, format, &target.path)?
+                    let autocommit = Autocommit::resume(&mut state, format, &target.path)?;
+                    if let Some(create) = &options.create {
+                        create.ensure_matches(autocommit.storage_format())?;
+                    }
+                    autocommit
+                } else if let Some(create) = &options.create {
+                    Autocommit::create_with_options(&mut state, format, &target.path, create)?
                 } else {
                     Autocommit::create(&state, format, &target.path)?
                 })
+            }
+            None if options.create.is_some() => {
+                return Err(GrmError::Constraint(
+                    "--format-version requires --autocommit-json or --autocommit-bin".into(),
+                ));
             }
             None => None,
         };
@@ -109,6 +120,7 @@ impl GrmMcpServer {
             || options.load_bin.is_some()
             || options.import_json.is_some()
             || options.autocommit.is_some()
+            || options.create.is_some()
             || options.export_json.is_some()
         {
             return Err(GrmError::NotSupported(
@@ -145,6 +157,7 @@ impl GrmMcpServer {
             || options.load_bin.is_some()
             || options.import_json.is_some()
             || options.autocommit.is_some()
+            || options.create.is_some()
             || options.export_json.is_some()
         {
             return Err(GrmError::NotSupported(
@@ -172,9 +185,23 @@ impl GrmMcpServer {
                 ));
             }
         };
+        let format_version = match std::env::var("GRM_SERVICE_WORKSPACE_FORMAT_VERSION") {
+            Ok(value) => value.trim().parse::<u32>().map_err(|_| {
+                GrmError::Constraint(format!(
+                    "unsupported GRM_SERVICE_WORKSPACE_FORMAT_VERSION '{value}'; expected 0 or 1"
+                ))
+            })?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(GrmError::Constraint(
+                    "GRM_SERVICE_WORKSPACE_FORMAT_VERSION must be valid Unicode".into(),
+                ));
+            }
+        };
         let tls = grm_service_api::GrpcClientTlsOptions::from_env().map_err(GrmError::from)?;
         let service =
-            ServiceMcpBackend::connect(endpoint, workspace_ref, mode, format, tls).await?;
+            ServiceMcpBackend::connect(endpoint, workspace_ref, mode, format, format_version, tls)
+                .await?;
         Ok(Self {
             state: Arc::new(Mutex::new(SessionState::new())),
             neo4j_schema_write: Arc::new(Mutex::new(())),

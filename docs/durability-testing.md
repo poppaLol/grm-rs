@@ -60,6 +60,10 @@ Durability confidence should come from testing the failure boundaries that actua
 - recover from a damaged primary snapshot when a backup exists
 - handle repeated autocommit writes without drifting into corruption
 - rebuild backend-maintained system indexes from recovered schema and graph state
+- stop a storage format migration at each step of apply and reopen the workspace
+  with the same data, without restoring its backup
+- refuse a format migration, or a second autocommit session, while a workspace
+  is open
 
 Durable source-of-truth data currently includes runtime schema definitions, node and edge CRUD operations, typed batch graph operations, checkpoints/snapshots, and recovery metadata. User-defined index definitions are expected to join this set later. Backend-maintained system index contents are derived data and should be rebuilt after recovery rather than trusted as durable state.
 
