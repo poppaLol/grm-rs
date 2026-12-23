@@ -59,6 +59,20 @@ approach that handles all three, and uses them as its first worked case.
 
 ## Decision
 
+**Versioning is opt-in.** GRM may already hold data that its owners care about
+in workspaces this ADR knows nothing about, not only throwaway analysis
+instances. Today's storage format is therefore kept as format version 0: a
+supported, unversioned baseline, not a stage on the way to version 1. A
+workspace that never opts in keeps working exactly as it does today, with no
+warnings and no deadline. Opting in is always the owner's explicit act: they
+run the recorded format migration on an existing workspace, or ask for a
+versioned workspace when creating one. The same holds for schema versioning:
+a workspace with no `AppliedProfile` records has an unversioned schema, and
+schema operations behave as they do today. Features that change what is
+stored, starting with the attribution pointers of ADR 0014, are available
+only on versioned workspaces; that is the reason to opt in, not a
+requirement.
+
 ### 1. Three kinds of change are kept distinct
 
 | Kind | What changes | Owned by | Example |
@@ -75,10 +89,55 @@ wrong.
 
 - **Format version.** Every checkpoint and WAL segment starts with a header:
   a GRM magic value, the format version, and the version of the GRM runtime
-  that wrote it. Files without a header are format version 0. A runtime reads
-  its own format version and the one before it. Opening an older version does
-  not upgrade it silently: the service reports that an upgrade is needed and
-  names the command, and the upgrade runs as a migration (section 4).
+  that wrote it. Files without a header are format version 0.
+
+  **Format version 0 is supported for good.** Every runtime reads and writes
+  it, and a version-0 workspace is never upgraded unless its owner runs the
+  format migration. Its storage structures are frozen as their own legacy
+  types, separate from the live ones, so that a change to the live structures
+  cannot silently change the version-0 layout (the binary form is positional
+  bincode, where any drift makes files unreadable). Version 0 receives no
+  features that change what is stored.
+
+  **New workspaces are created at version 0 by default.** A versioned
+  workspace is an explicit choice when it is created. Changing that default is
+  a separate decision, to be taken once versioning has proven itself on the
+  GRM project memory (section 6).
+
+  **Versioned formats keep a two-version window.** A runtime on format N
+  reads **and writes** formats N and N−1, as well as version 0. When it opens
+  a workspace in any format it supports, it serves it normally and keeps
+  writing that workspace's format to its checkpoints and WAL segments. For an
+  N−1 workspace it reports that an upgrade is available and names the
+  command; for a version-0 workspace it says nothing, because staying
+  unversioned is a valid choice. The format changes only when an upgrade runs
+  as a recorded migration (section 4), never as a side effect of opening.
+
+  This matters because opening a workspace rewrites its checkpoint. If a newer
+  runtime wrote its own format on open, an older runtime could not read the
+  workspace again, and going back would need a backup restore. With this
+  rule, installing a newer runtime changes nothing on disk, so it can be
+  undone by going back to the previous runtime (for a container deployment,
+  the previous image tag). Only the migration moves the workspace forward, and
+  the backup it takes is the way back.
+
+  The window is counted in format versions, not releases: a runtime keeps the
+  N−1 reader and writer until format N+1 ships. A versioned workspace older
+  than N−1 is upgraded one format at a time, by running each in-between
+  runtime's format migration in turn. No format is dropped without its own
+  recorded deprecation decision and at least one release that warns first;
+  version 0 is never dropped.
+
+  A new WAL segment carries the workspace's format, not the runtime's.
+
+  In the anonymous-local profile only, the service may be started with an
+  explicit `--upgrade-on-open` option. It then runs the format migration when
+  an N−1 workspace opens, with the same backup and `Migration` record as any
+  other migration. It never moves a version-0 workspace to version 1, because
+  leaving version 0 is the owner's choice. The option is off by default,
+  because switching branches between builds is common in local development
+  and an automatic upgrade would lock older builds out. Secured profiles
+  refuse the option.
 - **Applied profiles.** The workspace records each SOML profile it implements,
   with its version, when it was applied, and the migration that applied it:
 
@@ -88,9 +147,18 @@ wrong.
 
   A workspace may apply several profiles, for example
   `soml.profile.software-project-memory` and the attribution system models.
+  Applying a profile is how a workspace opts in to schema versioning. A
+  workspace with no applied profiles has an unversioned schema, whatever its
+  format version. `AppliedProfile` and `Migration` are ordinary records, so
+  they do not by themselves need a versioned format (where they live is open
+  question 1).
 - **Schema revision.** The catalog keeps a counter that increases with every
   schema change, so clients that cache schema (such as `grm-mcp`) can tell
-  when to reload it.
+  when to reload it. A versioned workspace stores the counter. A version-0
+  workspace cannot, because its layout is frozen, so the service reports a
+  revision made of a value that is fresh each time the workspace is opened
+  plus a counter held in memory, which is enough for clients to know when to
+  reload.
 
 ### 3. Additive schema changes stay ordinary operations
 
@@ -162,7 +230,7 @@ go-ahead:
 
 | # | Kind | Migration |
 | --- | --- | --- |
-| 1 | Format | Add the version header to checkpoints and WAL segments (version 0 to 1). |
+| 1 | Format | Add the version header to checkpoints and WAL segments (version 0 to 1). This is the project memory opting in. Deploying the version-1 runtime changes nothing on disk: it keeps writing version 0, with no header, until this migration runs. |
 | 2 | Schema | Record `soml.profile.software-project-memory` 0.1.0 as applied. Preflight checks that the live schema matches the profile exactly; today it has the same 24 models and 49 relationships. |
 | 3 | Schema | Add the attribution system models from ADR 0014. Additive. |
 | 4 | Format and data | Add attribution pointers to stored entities and write the legacy baseline (ADR 0014), linking every existing node and edge. |
@@ -185,8 +253,17 @@ Negative:
 
 - Version headers and the add-field operation touch the runtime, the
   persistence layer, the service, and every client that defines schema.
-- A runtime must keep reading the previous format version, which carries old
-  code for at least one release.
+- Every runtime carries the version-0 reader and writer for good, as frozen
+  legacy types, and the reader and writer for the previous versioned format
+  until the next one ships. For version 0 the payload matches today's, but it
+  must stay fixed while the live structures move on, so each change to stored
+  structures also needs a version-0 conversion. The cost grows when a format
+  change alters stored records, as worked-case step 4 does.
+- Two kinds of workspace coexist: unversioned ones without the newer stored
+  features, and versioned ones. Documentation and tools have to say which
+  features need a versioned workspace.
+- A versioned workspace that is several format versions behind has to be
+  stepped up through each in-between runtime.
 - One atomic group per migration limits migration size by memory and WAL
   size. Large workspaces may need chunked migrations later.
 - Rollback by restore loses later writes, so migrations need a quiet window on
@@ -211,11 +288,23 @@ Negative:
    workspace's history should travel with it.
 2. How is a migration plan written: a SOML command script, a list of typed
    requests, or both?
-3. How long does a runtime keep reading old format versions?
+3. ~~How long does a runtime keep reading old format versions?~~ Settled
+   2026-12-23: version 0, today's unversioned format, is read and written by
+   every runtime for good. Versioned formats keep a window of N and N−1, read
+   and written, until format N+1 ships; an older versioned workspace is
+   stepped up through the in-between runtimes. Dropping any format needs its
+   own recorded deprecation decision and a release that warns first
+   (section 2).
 4. When must a migration be split into chunks, and what replaces
    all-or-nothing then?
-5. Should a format upgrade on open be allowed to run automatically in the
-   anonymous-local profile, after a backup, to keep local development simple?
+5. ~~Should a format upgrade on open be allowed to run automatically in the
+   anonymous-local profile, after a backup, to keep local development
+   simple?~~ Settled 2026-12-23: versioning is opt-in. Opening a workspace
+   never changes its format by default, in any profile, and new workspaces
+   are created at version 0 unless versioning is chosen. Anonymous-local
+   allows an explicit, off-by-default `--upgrade-on-open` option that runs the
+   normal recorded migration from N−1 to N, never from version 0; secured
+   profiles refuse it (section 2).
 6. Should the bincode checkpoint move to a self-describing or explicitly
    versioned encoding, so that adding a stored field stops being a breaking
    format change?
