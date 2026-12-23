@@ -1397,7 +1397,7 @@ impl PySession {
 
     fn save_all_autocommit(&mut self) -> grm_rs::Result<()> {
         match &mut self.autocommit {
-            Some(autocommit) => autocommit.save_all(&self.state),
+            Some(autocommit) => autocommit.save_all(&mut self.state),
             None => Ok(()),
         }
     }

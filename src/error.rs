@@ -36,6 +36,13 @@ pub enum GrmError {
     /// Persistence refused to load because the source or format is invalid.
     #[error("cannot load from file: {0}")]
     LoadAborted(&'static str),
+
+    /// Persistence refused a file because of its storage format version: a
+    /// version this runtime does not read, an append log whose format does not
+    /// match its checkpoint, or a newer-format file loaded into an older-format
+    /// workspace. Unlike a damaged file, the backup copy is not tried.
+    #[error("cannot load from file: {0}")]
+    StorageFormat(String),
 }
 
 pub type Result<T> = std::result::Result<T, GrmError>;

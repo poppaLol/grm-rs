@@ -556,7 +556,7 @@ impl GrmMcpServer {
         let (next_state, _, output) = session.into_parts();
         *state = next_state;
         let should_exit = result.map_err(to_mcp_error)?;
-        self.persist_autocommit(&state)
+        self.persist_autocommit(&mut state)
             .await
             .map_err(to_mcp_error)?;
         Ok(Json(to_object(json!({

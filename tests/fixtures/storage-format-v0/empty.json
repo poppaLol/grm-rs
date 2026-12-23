@@ -1,0 +1,12 @@
+{
+  "graph": {
+    "next_node_id": 1,
+    "next_rel_id": 1,
+    "nodes": {},
+    "rels": {}
+  },
+  "catalog": {
+    "node_models": {},
+    "rel_models": {}
+  }
+}

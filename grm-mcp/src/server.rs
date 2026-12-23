@@ -422,7 +422,7 @@ impl GrmMcpServer {
         Ok(state)
     }
 
-    pub(crate) async fn persist_autocommit(&self, state: &SessionState) -> GrmResult<()> {
+    pub(crate) async fn persist_autocommit(&self, state: &mut SessionState) -> GrmResult<()> {
         if let Some(autocommit) = &self.autocommit {
             autocommit.lock().await.save_all(state)?;
         }
@@ -475,7 +475,7 @@ impl GrmMcpServer {
         let mut state = self.saved_state().await.map_err(to_mcp_error)?;
         let value = work(&mut state).await.map_err(to_mcp_error)?;
         if persist {
-            self.persist_autocommit(&state)
+            self.persist_autocommit(&mut state)
                 .await
                 .map_err(to_mcp_error)?;
         }

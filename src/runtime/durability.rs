@@ -4,9 +4,16 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::storage_layout::{
+    self, DecodeError, StorageFormat, WalFirstLine, unsupported_version_error,
+};
 use crate::fsutil::{log_path, sync_parent_dir};
-use crate::{RuntimeNodeModel, RuntimeRelModel, StoredNode, StoredRel};
+use crate::{GrmError, RuntimeNodeModel, RuntimeRelModel, StoredNode, StoredRel};
 
+/// One change recorded in the append log.
+///
+/// The log stores the frozen version-0 copy of this type
+/// (`storage_layout::v0::Operation`), not this type's own serde form.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DurableOperation {
     RegisterNodeModel { model: RuntimeNodeModel },
@@ -23,14 +30,18 @@ pub enum DurableOperation {
 /// A record is only added after the end of the last complete one, and is cut off
 /// again if the append fails. Either way a partial record is never left for a later
 /// append to run into, which would make the whole log unreadable.
-pub(crate) fn append_operation(path: &Path, entry: &DurableOperation) -> io::Result<()> {
+///
+/// The record is written in `format`. A log in a format with a header gets the
+/// header line together with its first record, in the same write.
+pub(crate) fn append_operation(
+    path: &Path,
+    entry: &DurableOperation,
+    format: &StorageFormat,
+) -> io::Result<()> {
     let log_path = log_path(path);
-    let mut line = serde_json::to_vec(entry).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to serialize durable operation",
-        )
-    })?;
+    let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut line = storage_layout::encode_wal_record(entry)
+        .map_err(|_| invalid("failed to serialize durable operation"))?;
     line.push(b'\n');
 
     let log_existed = log_path.exists();
@@ -44,6 +55,13 @@ pub(crate) fn append_operation(path: &Path, entry: &DurableOperation) -> io::Res
     let start = complete_len(&mut file)?;
     file.set_len(start)?;
     file.seek(SeekFrom::Start(start))?;
+    if start == 0
+        && let Some(mut header) = storage_layout::wal_header_line(format)
+            .map_err(|_| invalid("failed to serialize storage format header"))?
+    {
+        header.append(&mut line);
+        line = header;
+    }
 
     file.write_all(&line)
         .and_then(|()| file.sync_all())
@@ -116,7 +134,16 @@ pub(crate) fn clear_log(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn read_operations(path: &Path) -> crate::Result<Vec<DurableOperation>> {
+/// Read every complete record of the append log beside a checkpoint in `format`.
+///
+/// The log must be in the same format as its checkpoint: a version-0 log has no
+/// header, and a log in any other format starts with that format's header. A log
+/// that does not match is refused rather than replayed, because it was not
+/// written for this checkpoint. An empty log matches any format.
+pub(crate) fn read_operations(
+    path: &Path,
+    format: &StorageFormat,
+) -> crate::Result<Vec<DurableOperation>> {
     let log_path = log_path(path);
     let bytes = match fs::read(&log_path) {
         Ok(bytes) => bytes,
@@ -128,7 +155,16 @@ pub(crate) fn read_operations(path: &Path) -> crate::Result<Vec<DurableOperation
         }
     };
 
+    let mismatch = |problem: String| {
+        GrmError::StorageFormat(format!(
+            "append log '{}' {problem}; it was not written for this checkpoint and has not been \
+             replayed",
+            log_path.display()
+        ))
+    };
+
     let mut entries = Vec::new();
+    let mut first_line = true;
     let mut start = 0;
     while start < bytes.len() {
         let Some(relative_end) = bytes[start..].iter().position(|byte| *byte == b'\n') else {
@@ -142,7 +178,40 @@ pub(crate) fn read_operations(path: &Path) -> crate::Result<Vec<DurableOperation
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let entry = serde_json::from_slice(line).map_err(|_| {
+        if std::mem::take(&mut first_line) {
+            match storage_layout::read_wal_first_line(line) {
+                Ok(WalFirstLine::Header(found)) if found == *format => continue,
+                Ok(WalFirstLine::Header(found)) => {
+                    return Err(mismatch(if found.version() == format.version() {
+                        format!(
+                            "is from another migration to storage format version {}",
+                            found.version()
+                        )
+                    } else {
+                        format!(
+                            "is in storage format version {}, but its checkpoint is in version {}",
+                            found.version(),
+                            format.version()
+                        )
+                    }));
+                }
+                Ok(WalFirstLine::Record) if *format != StorageFormat::V0 => {
+                    return Err(mismatch(format!(
+                        "has no storage format header, but its checkpoint is in storage format \
+                         version {}",
+                        format.version()
+                    )));
+                }
+                Ok(WalFirstLine::Record) => {}
+                Err(DecodeError::UnsupportedVersion(version)) => {
+                    return Err(unsupported_version_error(&log_path, version));
+                }
+                Err(DecodeError::Corrupt) => {
+                    return Err(GrmError::LoadAborted("malformed durable append log header"));
+                }
+            }
+        }
+        let entry = storage_layout::decode_wal_record(line).map_err(|_| {
             crate::error::GrmError::LoadAborted("malformed durable append log record")
         })?;
         entries.push(entry);

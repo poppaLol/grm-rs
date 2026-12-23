@@ -1,0 +1,264 @@
+{
+  "graph": {
+    "next_node_id": 6,
+    "next_rel_id": 4,
+    "nodes": {
+      "1": {
+        "id": 1,
+        "labels": [
+          "AllTypes"
+        ],
+        "props": {
+          "amount": {
+            "$grm_type": "decimal",
+            "value": "12345678901234567890.0001"
+          },
+          "at": {
+            "$grm_type": "datetime",
+            "value": "2026-12-23T10:11:12.345Z"
+          },
+          "blob": {
+            "$grm_type": "bytes",
+            "value": "AAEC/f7/"
+          },
+          "count": 9223372036854775807,
+          "day": {
+            "$grm_type": "date",
+            "value": "2026-12-23"
+          },
+          "flag": false,
+          "ratio": -1e-7,
+          "ref": {
+            "$grm_type": "uuid",
+            "value": "123e4567-e89b-12d3-a456-426614174000"
+          },
+          "text": "quote \" backslash \\ newline \n tab \t unicode é中😀",
+          "took": {
+            "$grm_type": "duration",
+            "value": "-PT1.5S"
+          }
+        }
+      },
+      "2": {
+        "id": 2,
+        "labels": [
+          "AllTypes"
+        ],
+        "props": {
+          "text": "only the required field"
+        }
+      },
+      "3": {
+        "id": 3,
+        "labels": [
+          "Tagged"
+        ],
+        "props": {
+          "name": "té"
+        }
+      },
+      "4": {
+        "id": 4,
+        "labels": [
+          "Tagged"
+        ],
+        "props": {}
+      }
+    },
+    "rels": {
+      "1": {
+        "id": 1,
+        "rel_type": "LINKS",
+        "from": 1,
+        "to": 3,
+        "props": {
+          "amount": {
+            "$grm_type": "decimal",
+            "value": "12345678901234567890.0001"
+          },
+          "at": {
+            "$grm_type": "datetime",
+            "value": "2026-12-23T10:11:12.345Z"
+          },
+          "blob": {
+            "$grm_type": "bytes",
+            "value": "AAEC/f7/"
+          },
+          "count": -9223372036854775808,
+          "day": {
+            "$grm_type": "date",
+            "value": "2026-12-23"
+          },
+          "flag": true,
+          "ratio": 0.1,
+          "ref": {
+            "$grm_type": "uuid",
+            "value": "123e4567-e89b-12d3-a456-426614174000"
+          },
+          "text": "quote \" backslash \\ newline \n tab \t unicode é中😀",
+          "took": {
+            "$grm_type": "duration",
+            "value": "-PT1.5S"
+          }
+        }
+      },
+      "2": {
+        "id": 2,
+        "rel_type": "REFERS",
+        "from": 4,
+        "to": 2,
+        "props": {}
+      }
+    }
+  },
+  "catalog": {
+    "node_models": {
+      "AllTypes": {
+        "name": "AllTypes",
+        "label": "AllTypes",
+        "id_field_name": "allTypesId",
+        "id_type": "Int64",
+        "origin": "declared",
+        "fields": [
+          {
+            "name": "text",
+            "value_type": "String",
+            "required": true
+          },
+          {
+            "name": "count",
+            "value_type": "Int",
+            "required": false
+          },
+          {
+            "name": "ratio",
+            "value_type": "Float",
+            "required": false
+          },
+          {
+            "name": "flag",
+            "value_type": "Bool",
+            "required": false
+          },
+          {
+            "name": "blob",
+            "value_type": "Bytes",
+            "required": false
+          },
+          {
+            "name": "amount",
+            "value_type": "Decimal",
+            "required": false
+          },
+          {
+            "name": "day",
+            "value_type": "Date",
+            "required": false
+          },
+          {
+            "name": "at",
+            "value_type": "DateTime",
+            "required": false
+          },
+          {
+            "name": "took",
+            "value_type": "Duration",
+            "required": false
+          },
+          {
+            "name": "ref",
+            "value_type": "Uuid",
+            "required": false
+          }
+        ]
+      },
+      "Tagged": {
+        "name": "Tagged",
+        "label": "Tagged",
+        "id_field_name": "taggedId",
+        "id_type": "Uuid",
+        "origin": "inferred",
+        "fields": [
+          {
+            "name": "name",
+            "value_type": "String",
+            "required": false
+          }
+        ]
+      }
+    },
+    "rel_models": {
+      "Links": {
+        "name": "Links",
+        "rel_type": "LINKS",
+        "from_model": "AllTypes",
+        "to_model": "Tagged",
+        "id_field_name": "linksId",
+        "id_type": "Int64",
+        "origin": "declared",
+        "fields": [
+          {
+            "name": "text",
+            "value_type": "String",
+            "required": false
+          },
+          {
+            "name": "count",
+            "value_type": "Int",
+            "required": false
+          },
+          {
+            "name": "ratio",
+            "value_type": "Float",
+            "required": false
+          },
+          {
+            "name": "flag",
+            "value_type": "Bool",
+            "required": false
+          },
+          {
+            "name": "blob",
+            "value_type": "Bytes",
+            "required": false
+          },
+          {
+            "name": "amount",
+            "value_type": "Decimal",
+            "required": false
+          },
+          {
+            "name": "day",
+            "value_type": "Date",
+            "required": false
+          },
+          {
+            "name": "at",
+            "value_type": "DateTime",
+            "required": false
+          },
+          {
+            "name": "took",
+            "value_type": "Duration",
+            "required": false
+          },
+          {
+            "name": "ref",
+            "value_type": "Uuid",
+            "required": false
+          }
+        ]
+      },
+      "Refers": {
+        "name": "Refers",
+        "rel_type": "REFERS",
+        "from_model": "Tagged",
+        "to_model": "AllTypes",
+        "id_field_name": "refersId",
+        "id_type": "Uuid",
+        "origin": "inferred",
+        "fields": []
+      }
+    }
+  }
+}

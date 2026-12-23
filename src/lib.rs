@@ -45,7 +45,7 @@ pub use runtime::{
     SessionBatchEdgeUpdateParams, SessionBatchEndpoint, SessionBatchFieldParam,
     SessionBatchNodeCreateParams, SessionBatchNodeDeleteParams, SessionBatchNodeUpdateParams,
     SessionBatchOp, SessionBatchOutcome, SessionBatchParams, SessionBatchResponse,
-    SessionCompactSummary, SessionFindResult, SessionModelCatalog, SessionState,
+    SessionCompactSummary, SessionFindResult, SessionModelCatalog, SessionState, StorageFormat,
     TraversalDirection, TraversalRequest, TraversalReturn, TraversalStepRequest, Workspace,
     apply_session_batch, compare_typed_value_order, compare_typed_values, parse_typed_value,
     typed_json_object, typed_value_kind, typed_value_payload, validate_value_for_kind,

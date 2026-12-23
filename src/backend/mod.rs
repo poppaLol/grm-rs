@@ -18,7 +18,6 @@ pub use graphstore::GraphStore;
 pub use inmemory::InMemoryBackend;
 #[cfg(feature = "neo4j")]
 pub use neo4j::{Neo4jBackend, Neo4jConfig, Neo4jTx};
-pub(crate) use persisted::BinaryPersistedGraphStore;
 pub use persisted::PersistedGraphStore;
 pub use plan::{AccessPath, IndexEntity, IndexKind, IndexMetadata, system_index_catalog};
 pub use plan::{

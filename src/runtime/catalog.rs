@@ -342,6 +342,28 @@ impl SessionModelCatalog {
         Self::default()
     }
 
+    /// Rebuild a catalog exactly as it was stored, without the checks of
+    /// `register_*`, as deserializing it always has.
+    pub(crate) fn from_stored_models(
+        node_models: BTreeMap<String, RuntimeNodeModel>,
+        rel_models: BTreeMap<String, RuntimeRelModel>,
+    ) -> Self {
+        Self {
+            node_models,
+            rel_models,
+        }
+    }
+
+    /// The models as they are stored.
+    pub(crate) fn stored_models(
+        &self,
+    ) -> (
+        &BTreeMap<String, RuntimeNodeModel>,
+        &BTreeMap<String, RuntimeRelModel>,
+    ) {
+        (&self.node_models, &self.rel_models)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.node_models.is_empty() && self.rel_models.is_empty()
     }
