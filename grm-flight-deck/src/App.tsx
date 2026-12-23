@@ -1091,6 +1091,7 @@ export function App() {
   const [queryLoading, setQueryLoading] = useState(false);
   const [profileAction, setProfileAction] = useState<"save" | "create" | "remove" | null>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const loadControllerRef = useRef<AbortController | null>(null);
   const queryControllerRef = useRef<AbortController | null>(null);
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
@@ -1234,6 +1235,39 @@ export function App() {
       setProfileAction(null);
     }
   };
+
+  // Reloads the snapshot and visual projection over the current connection. Unlike Connect it
+  // keeps the view and the selection (when the record is still there), and a failure keeps the
+  // snapshot already shown.
+  const refresh = async () => {
+    if (connectionStatus !== "connected" || loading || refreshing) return;
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    setRefreshing(true);
+    try {
+      const [projection, loaded] = await Promise.allSettled([
+        fetchVisualProjection(settings, controller.signal),
+        fetchSnapshot(settings, controller.signal)
+      ]);
+      if (controller.signal.aborted || loadControllerRef.current !== controller) return;
+      if (loaded.status === "rejected") throw loaded.reason;
+      if (projection.status === "fulfilled") graphStore.loadVisualProjection(projection.value);
+      graphStore.loadSnapshot(loaded.value);
+      setToast({ message: "Snapshot refreshed" });
+    } catch (error) {
+      if (controller.signal.aborted || loadControllerRef.current !== controller) return;
+      setToast({ message: `Refresh failed: ${error instanceof Error ? error.message : String(error)}`, error: true });
+    } finally {
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+        setRefreshing(false);
+      }
+    }
+  };
+  const refreshProps = connectionStatus === "connected"
+    ? { onRefresh: () => void refresh(), refreshing }
+    : {};
 
   const selectWorkspaceMode = (mode: "data" | "schema" | "audit" | "design") => {
     if (mode === "audit" || mode === "design") {
@@ -1649,6 +1683,7 @@ export function App() {
               onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
               visualContainers={projectionOverlay.containers}
               visualBands={projectionOverlay.bands}
+              {...refreshProps}
             />
             {selectedItem && <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} />}
           </div>
@@ -1822,6 +1857,7 @@ export function App() {
                       visualLayoutMode={projectionOverlay.layout.mode}
                       visualContainers={projectionOverlay.containers}
               visualBands={projectionOverlay.bands}
+              {...refreshProps}
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
                       selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
@@ -1841,6 +1877,7 @@ export function App() {
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
               visualBands={projectionOverlay.bands}
+              {...refreshProps}
                   onDimensionChange={changeRenderDimension}
                 />
                 )}

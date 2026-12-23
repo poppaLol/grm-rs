@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ForceGraph3D, { type ForceGraph3DInstance } from "3d-force-graph";
 import * as THREE from "three";
-import { Maximize, PanelRightOpen } from "lucide-react";
+import { Maximize, PanelRightOpen, RefreshCw } from "lucide-react";
 
 import { buildVisualContainerMap } from "./containerMap";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
@@ -27,6 +27,9 @@ interface Graph3DCanvasProps {
   visualContainers?: Record<string, VisualProjectionContainerOverlay>;
   /** Ordered-band settings, used when the layout mode is "bands". */
   visualBands?: BandSettingsOverlay;
+  /** When set, the toolbar offers a button that reloads the snapshot from the service. */
+  onRefresh?: () => void;
+  refreshing?: boolean;
   onOpenDetails?: () => void;
   onDimensionChange: (dimension: RenderDimension) => void;
   /** The app's current selection, so it survives a rebuild and a switch from 2D. */
@@ -121,6 +124,8 @@ export default function Graph3DCanvas({
   visualLayoutMode,
   visualContainers,
   visualBands,
+  onRefresh,
+  refreshing = false,
   onOpenDetails,
   onDimensionChange,
   selection = null
@@ -519,6 +524,9 @@ export default function Graph3DCanvas({
             </select>
           </>
         )}
+        {onRefresh && <button type="button" className="icon-button" title="Reload the snapshot from the service" aria-label="Refresh snapshot" onClick={onRefresh} disabled={refreshing} aria-busy={refreshing}>
+          <RefreshCw size={18} aria-hidden="true" className={refreshing ? "icon-spin" : undefined} />
+        </button>}
         <button type="button" className="icon-button" title="Fit graph to view" aria-label="Fit" onClick={() => {
           if (graphRef.current && containerRef.current) fitView(graphRef.current, boxPlan, 600, containerRef.current, toolbarRef.current);
         }} disabled={!snapshot}>
