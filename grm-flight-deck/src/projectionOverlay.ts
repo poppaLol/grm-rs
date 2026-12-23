@@ -1,3 +1,4 @@
+import type { BandSettingsOverlay } from "./orderedBands";
 import type { FlightDeckVisualProjection } from "./types";
 
 export const VISUAL_OVERLAY_STORAGE_KEY = "grm-flight-deck.visual-overlays.v1";
@@ -21,7 +22,7 @@ export type VisualLineStyle = "generated" | "solid" | "dashed" | "dotted";
 export type VisualLabelVisibility = "generated" | "hidden" | "self-loops" | "always";
 export type VisualContainerRender = "generated" | "region" | "card" | "lane" | "section";
 export type VisualContainerCollapse = "generated" | "expanded" | "collapsed";
-export type VisualLayoutMode = "edge-network" | "container-map";
+export type VisualLayoutMode = "edge-network" | "container-map" | "bands";
 export type VisualLayoutStyle = "generated" | "force" | "groups" | "hierarchy" | "circle" | "grid";
 
 export interface VisualProjectionNodeOverlay {
@@ -65,6 +66,8 @@ export interface VisualProjectionOverlay {
   edgeModels: Record<string, VisualProjectionEdgeOverlay>;
   containers: Record<string, VisualProjectionContainerOverlay>;
   layout: VisualProjectionLayoutOverlay;
+  /** Ordered-band settings, used when the layout mode is "bands". */
+  bands: BandSettingsOverlay;
 }
 
 interface StorageLike {
@@ -80,7 +83,8 @@ export function emptyVisualProjectionOverlay(profileId: string, workspace: strin
     nodeModels: {},
     edgeModels: {},
     containers: {},
-    layout: {}
+    layout: {},
+    bands: {}
   };
 }
 
@@ -158,7 +162,8 @@ export function sanitizeVisualProjectionOverlay(
     nodeModels: sanitizeNodeOverlays(record.nodeModels),
     edgeModels: sanitizeEdgeOverlays(record.edgeModels),
     containers: sanitizeContainerOverlays(record.containers),
-    layout: sanitizeLayoutOverlay(record.layout)
+    layout: sanitizeLayoutOverlay(record.layout),
+    bands: sanitizeBandOverlay(record.bands)
   };
 }
 
@@ -166,7 +171,8 @@ export function overlayHasOverrides(overlay: VisualProjectionOverlay): boolean {
   return Object.keys(overlay.nodeModels).length > 0
     || Object.keys(overlay.edgeModels).length > 0
     || Object.keys(overlay.containers).length > 0
-    || Object.keys(definedOverlayValues(overlay.layout)).length > 0;
+    || Object.keys(definedOverlayValues(overlay.layout)).length > 0
+    || Object.keys(definedOverlayValues(overlay.bands)).length > 0;
 }
 
 export function applyVisualProjectionOverlay(
@@ -188,8 +194,12 @@ export function applyVisualProjectionOverlay(
     })),
     dataLayout: {
       ...projection.dataLayout,
-      layoutToken: overlay.layout.mode === "container-map" ? "container-map-local" : projection.dataLayout.layoutToken,
-      groupBy: overlay.layout.mode === "container-map" ? "local-visual-containers" : projection.dataLayout.groupBy
+      layoutToken: overlay.layout.mode === "container-map" ? "container-map-local"
+        : overlay.layout.mode === "bands" ? "ordered-bands-local"
+        : projection.dataLayout.layoutToken,
+      groupBy: overlay.layout.mode === "container-map" ? "local-visual-containers"
+        : overlay.layout.mode === "bands" ? "local-ordered-bands"
+        : projection.dataLayout.groupBy
     }
   };
 }
@@ -234,8 +244,23 @@ function sanitizeLayoutOverlay(value: unknown): VisualProjectionLayoutOverlay {
   }
   const overlay = value as VisualProjectionLayoutOverlay;
   return definedOverlayValues({
-    mode: enumValue(overlay.mode, ["edge-network", "container-map"]),
+    mode: enumValue(overlay.mode, ["edge-network", "container-map", "bands"]),
     style: enumValue(overlay.style, ["generated", "force", "groups", "hierarchy", "circle", "grid"])
+  });
+}
+
+function sanitizeBandOverlay(value: unknown): BandSettingsOverlay {
+  if (!value || typeof value !== "object") {
+    return {};
+  }
+  const overlay = value as BandSettingsOverlay;
+  return definedOverlayValues({
+    model: cleanText(overlay.model, 80),
+    field: cleanText(overlay.field, 80),
+    statusField: cleanText(overlay.statusField, 80),
+    grouping: enumValue(overlay.grouping, ["show", "hide", "off"]),
+    others: enumValue(overlay.others, ["hide", "show"]),
+    orientation: enumValue(overlay.orientation, ["columns", "rows"])
   });
 }
 

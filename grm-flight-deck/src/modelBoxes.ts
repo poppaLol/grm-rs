@@ -46,6 +46,8 @@ export interface ModelBoxPlan {
   cellOf: Map<string, BoxCell>;
   /** Deterministic starting position for each node, inside its cell. */
   seeds: Map<string, Vec3>;
+  /** Fixed positions for records that hold their place (ordered bands), when set. */
+  pins?: Map<string, Vec3>;
   /** The storeys in use, bottom to top, or null without floors. */
   floors: FloorSpec | null;
   floorHeight: number;
@@ -84,7 +86,14 @@ export function planModelBoxes(nodes: { id: string; model: string; color: string
   return planBoxes(nodes.map((node) => ({ id: node.id, box: node.model, label: node.model, color: node.color })), links, null);
 }
 
-export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec: FloorSpec | null): ModelBoxPlan {
+/** Boxes in a fixed order along one ground axis, instead of arranged by their links. */
+export interface BoxLine {
+  keys: string[];
+  /** x: left to right; z: front to back, so the first box is nearest the camera. */
+  axis: "x" | "z";
+}
+
+export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec: FloorSpec | null, line: BoxLine | null = null): ModelBoxPlan {
   const byBox = new Map<string, BoxPlanNode[]>();
   for (const node of [...nodes].sort((a, b) => a.id.localeCompare(b.id))) {
     const members = byBox.get(node.box) ?? [];
@@ -103,8 +112,11 @@ export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec:
     : null;
   const storeyOf = (node: BoxPlanNode) => usedFloors.findIndex(({ i }) => i === floorIndex(node));
 
-  // Largest boxes first so they start nearest the middle; ties by key for stability.
-  const keys = [...byBox.keys()].sort((a, b) => byBox.get(b)!.length - byBox.get(a)!.length || a.localeCompare(b));
+  // Largest boxes first so they start nearest the middle; ties by key for stability. A line
+  // keeps its own order, with any box it does not name after it.
+  const keys = line
+    ? [...line.keys.filter((key) => byBox.has(key)), ...[...byBox.keys()].filter((key) => !line.keys.includes(key)).sort()]
+    : [...byBox.keys()].sort((a, b) => byBox.get(b)!.length - byBox.get(a)!.length || a.localeCompare(b));
   const index = new Map(keys.map((key, i) => [key, i]));
   const sizes = keys.map((key) => {
     const members = byBox.get(key)!;
@@ -127,7 +139,7 @@ export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec:
     return { a: index.get(a)!, b: index.get(b)!, weight };
   }).sort((p, q) => p.a - q.a || p.b - q.b);
 
-  const ground = arrange(sizes, springs);
+  const ground = line ? lineUp(sizes, line.axis) : arrange(sizes, springs);
   const boxOf = new Map<string, string>();
   const cellOf = new Map<string, BoxCell>();
   const seeds = new Map<string, Vec3>();
@@ -190,6 +202,19 @@ function seedInCell(cell: BoxCell, i: number, count: number): Vec3 {
     y: round(cell.center.y + Math.cos(polar) * cell.size.y * shell),
     z: round(cell.center.z + Math.sin(polar) * Math.sin(azimuth) * cell.size.z * shell)
   };
+}
+
+/** Footprints side by side along one axis, BOX_GAP apart, centred on the origin. */
+function lineUp(sizes: Vec3[], axis: "x" | "z"): { x: number; z: number }[] {
+  const lengths = sizes.map((size) => size[axis]);
+  const total = lengths.reduce((sum, length) => sum + length, 0) + BOX_GAP * Math.max(0, sizes.length - 1);
+  let cursor = -total / 2;
+  return lengths.map((length) => {
+    const middle = cursor + length / 2;
+    cursor += length + BOX_GAP;
+    // The camera looks from +z, so along z the first box takes the front.
+    return axis === "x" ? { x: middle, z: 0 } : { x: 0, z: -middle };
+  });
 }
 
 // Springs pull linked boxes together, a weak pull keeps the plan compact, and

@@ -11,6 +11,7 @@ import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
 import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
+import { bandFieldOptions, bandModelOptions, resolveBandSettings, type BandSettingsOverlay } from "./orderedBands";
 import {
   applyVisualProjectionOverlay,
   emptyVisualProjectionOverlay,
@@ -183,11 +184,13 @@ function projectionSourceLabel(projection: FlightDeckVisualProjection): string {
 
 function ProjectionOverlayControls({
   projection,
+  snapshot,
   overlay,
   onOverlayChange,
   onReset
 }: {
   projection: FlightDeckVisualProjection | null;
+  snapshot: FlightDeckSnapshot | null;
   overlay: VisualProjectionOverlay;
   onOverlayChange: (overlay: VisualProjectionOverlay) => void;
   onReset: () => void;
@@ -431,6 +434,9 @@ function ProjectionOverlayControls({
           <button type="button" className={overlay.layout.mode === "container-map" ? "active" : ""} onClick={() => onOverlayChange({ ...overlay, layout: { ...overlay.layout, mode: "container-map" } })}>
             Container/map
           </button>
+          <button type="button" className={overlay.layout.mode === "bands" ? "active" : ""} onClick={() => onOverlayChange({ ...overlay, layout: { ...overlay.layout, mode: "bands" } })}>
+            Ordered bands
+          </button>
         </div>
         <label>
           Layout style
@@ -440,9 +446,91 @@ function ProjectionOverlayControls({
         </label>
       </section>
 
+      <BandControls
+        snapshot={snapshot}
+        bands={overlay.bands}
+        active={overlay.layout.mode === "bands"}
+        onChange={(bands) => onOverlayChange({ ...overlay, bands })}
+      />
+
       <button type="button" className="reset-design-button" onClick={onReset} disabled={!overlayHasOverrides(overlay)}>
         Reset to generated defaults
       </button>
+    </section>
+  );
+}
+
+// Ordered bands: one model's records, one band per value of a field, in order. The same
+// settings drive the 2D lanes and the 3D boxes.
+function BandControls({
+  snapshot,
+  bands,
+  active,
+  onChange
+}: {
+  snapshot: FlightDeckSnapshot | null;
+  bands: BandSettingsOverlay;
+  active: boolean;
+  onChange: (bands: BandSettingsOverlay) => void;
+}) {
+  const models = snapshot ? bandModelOptions(snapshot) : [];
+  const fields = snapshot && bands.model ? bandFieldOptions(snapshot, bands.model) : [];
+  const resolved = snapshot ? resolveBandSettings(bands, snapshot) : null;
+  const update = (patch: BandSettingsOverlay) => onChange(Object.fromEntries(
+    Object.entries({ ...bands, ...patch }).filter(([, value]) => typeof value === "string" && value !== "")
+  ) as BandSettingsOverlay);
+  return (
+    <section className="design-space-section" aria-label="Ordered Bands">
+      <div className="design-section-heading">
+        <h3>Ordered Bands</h3>
+        <span>{active ? (resolved ? "in use" : "choose a model and field") : "used by Ordered bands"}</span>
+      </div>
+      <div className="design-grid two">
+        <label>
+          Band model
+          <select aria-label="Band model" value={bands.model ?? ""} onChange={(event) => update({ model: event.target.value, field: "", statusField: "" })} disabled={!snapshot}>
+            <option value="">Choose a model</option>
+            {models.map((model) => <option value={model} key={model}>{model}</option>)}
+          </select>
+        </label>
+        <label>
+          Order by
+          <select aria-label="Order bands by" value={bands.field ?? ""} onChange={(event) => update({ field: event.target.value })} disabled={fields.length === 0}>
+            <option value="">Choose a field</option>
+            {fields.map((field) => <option value={field.name} key={field.name}>{field.name}{field.valueType ? ` (${field.valueType})` : ""}</option>)}
+          </select>
+        </label>
+        <label>
+          Status field
+          <select aria-label="Band status field" value={resolved?.statusField ?? bands.statusField ?? ""} onChange={(event) => update({ statusField: event.target.value })} disabled={fields.length === 0 || bands.grouping === "off"}>
+            <option value="">None</option>
+            {fields.map((field) => <option value={field.name} key={field.name}>{field.name}</option>)}
+          </select>
+        </label>
+        <label>
+          Completed and parked
+          <select aria-label="Completed and parked bands" value={bands.grouping ?? "show"} onChange={(event) => update({ grouping: event.target.value })} disabled={fields.length === 0}>
+            <option value="show">First and last bands</option>
+            <option value="hide">Hidden</option>
+            <option value="off">Not grouped</option>
+          </select>
+        </label>
+        <label>
+          Other records
+          <select aria-label="Other records in bands" value={bands.others ?? "hide"} onChange={(event) => update({ others: event.target.value })}>
+            <option value="hide">Hidden</option>
+            <option value="show">In a last band</option>
+          </select>
+        </label>
+        <label>
+          Orientation
+          <select aria-label="Band orientation" value={bands.orientation ?? "columns"} onChange={(event) => update({ orientation: event.target.value })}>
+            <option value="columns">Left to right</option>
+            <option value="rows">Top to bottom</option>
+          </select>
+        </label>
+      </div>
+      <p className="projection-note">Children go inside a record's card through a container rule from the band model. Links between records are drawn as usual.</p>
     </section>
   );
 }
@@ -1542,6 +1630,7 @@ export function App() {
         <div className="design-workspace" role="tabpanel" id="workspace-panel-design" aria-labelledby="workspace-tab-design" tabIndex={0}>
           <ProjectionOverlayControls
             projection={visualProjection}
+            snapshot={snapshot}
             overlay={projectionOverlay}
             onOverlayChange={setProjectionOverlay}
             onReset={() => setProjectionOverlay(emptyVisualProjectionOverlay(selectedProfileId, settings.workspace))}
@@ -1559,6 +1648,7 @@ export function App() {
               onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
               onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
               visualContainers={projectionOverlay.containers}
+              visualBands={projectionOverlay.bands}
             />
             {selectedItem && <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} />}
           </div>
@@ -1731,6 +1821,7 @@ export function App() {
                       visualProjection={effectiveVisualProjection}
                       visualLayoutMode={projectionOverlay.layout.mode}
                       visualContainers={projectionOverlay.containers}
+              visualBands={projectionOverlay.bands}
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
                       selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
@@ -1749,6 +1840,7 @@ export function App() {
                   onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
+              visualBands={projectionOverlay.bands}
                   onDimensionChange={changeRenderDimension}
                 />
                 )}

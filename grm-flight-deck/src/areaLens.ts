@@ -4,7 +4,8 @@
 
 import type { Graph3DData } from "./graph3dModel";
 import { colorForModel } from "./modelColors";
-import { planBoxes, type BoxPlanNode, type FloorSpec, type ModelBoxPlan } from "./modelBoxes";
+import { planBoxes, type BoxCell, type BoxPlanNode, type FloorSpec, type ModelBoxPlan, type Vec3 } from "./modelBoxes";
+import { BAND_COLORS, bandOfRenderNode, type BandView } from "./orderedBands";
 
 export type BoxGrouping = "model" | "workstream";
 export type BoxFloors = "none" | "status" | "severity";
@@ -174,6 +175,60 @@ export function buildBoxPlan(data: Graph3DData, grouping: BoxGrouping, floors: B
 
   const spec = floors === "status" ? STATUS_FLOORS : floors === "severity" ? SEVERITY_FLOORS : null;
   return planBoxes(inputs, links, spec);
+}
+
+/**
+ * Builds the box plan for ordered bands: one box per band, in band order along the ground
+ * (left to right for columns, front to back for rows), with the usual optional floors.
+ */
+export function buildBandBoxPlan(data: Graph3DData, view: BandView, floors: BoxFloors): ModelBoxPlan {
+  const links = data.links.filter((link) => !link.membership).map((link) => ({ source: link.source, target: link.target }));
+  const records = data.nodes.map((node) => ({ id: node.id, model: node.render.model, props: node.render.props as Record<string, unknown> }));
+  const severities = floors === "severity" ? derivedSeverity(records, links) : null;
+  const bands = new Map(view.plan.bands.map((band) => [band.key, band]));
+  const inputs: BoxPlanNode[] = data.nodes.map((node) => {
+    const key = bandOfRenderNode(view, node.id, node.render.kind === "container" ? node.render.anchorId : undefined) ?? "band:unplaced";
+    const band = bands.get(key);
+    const floor = floors === "status" ? statusStage(node.render.props.status)
+      : severities ? severities.get(node.id) ?? "none"
+      : undefined;
+    return { id: node.id, box: key, label: band?.label ?? "Unplaced", color: band ? BAND_COLORS[band.kind] : "#5c6b73", floor };
+  });
+  const spec = floors === "status" ? STATUS_FLOORS : floors === "severity" ? SEVERITY_FLOORS : null;
+  const plan = planBoxes(inputs, links, spec, { keys: view.plan.bands.map((band) => band.key), axis: view.settings.orientation === "columns" ? "x" : "z" });
+
+  // Banded records hold their place in band order, so links can be drawn as tidy arches:
+  // a grid facing the camera in each cell, read top to bottom then left to right.
+  const drawn = new Set(data.nodes.map((node) => node.id));
+  const collapsedByAnchor = new Map(view.containerMap?.regions.filter((region) => region.collapsed).map((region) => [region.anchorId, region.id]));
+  const byCell = new Map<BoxCell, string[]>();
+  for (const band of view.plan.bands) {
+    for (const memberId of band.memberIds) {
+      const id = collapsedByAnchor.get(memberId) ?? memberId;
+      const cell = plan.cellOf.get(id);
+      if (!cell || !drawn.has(id)) continue;
+      byCell.set(cell, [...(byCell.get(cell) ?? []), id]);
+    }
+  }
+  const pins = new Map<string, Vec3>();
+  for (const [cell, ids] of byCell) {
+    const columns = Math.max(1, Math.ceil(Math.sqrt(ids.length * cell.size.x / cell.size.y)));
+    const rows = Math.ceil(ids.length / columns);
+    ids.forEach((id, i) => {
+      const column = Math.floor(i / rows);
+      const row = i % rows;
+      pins.set(id, {
+        x: round2(cell.center.x + ((column + 0.5) / columns - 0.5) * cell.size.x * 0.8),
+        y: round2(cell.center.y + (0.5 - (row + 0.5) / rows) * cell.size.y * 0.8),
+        z: cell.center.z
+      });
+    });
+  }
+  return { ...plan, pins };
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 export function hasWorkstreams(data: Graph3DData): boolean {
