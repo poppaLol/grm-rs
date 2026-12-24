@@ -293,6 +293,7 @@ Rendering rules for the first pass:
 - prefer one or two identifying properties inline rather than dumping every property
 - use `|`, `|\`, and indentation to show continuation and branching
 - when a previously expanded node is reached again, render it once with a `[seen]` marker instead of recursing forever
+- draw every matched path, so the header counts and the drawn tree cover each node and link the traversal reaches; `limit` and `offset` count returned nodes or edges as they do for table output, and every path to a kept entity is drawn
 - if the graph-shaped result has nodes but no visible relationships, fall back to a graph-flavored node listing rather than inventing connectors
 
 ### `graph` output mockups
