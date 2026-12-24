@@ -555,6 +555,8 @@ struct ServiceCliSession<'a> {
     info: ServiceSessionInfo,
     bindings: BTreeMap<String, i64>,
     colors: CliColors,
+    /// Whether this session has already warned that the schema could not be read.
+    schema_warning_shown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -584,6 +586,7 @@ impl<'a> ServiceCliSession<'a> {
             info,
             bindings: BTreeMap::new(),
             colors: CliColors::for_terminal(color_enabled),
+            schema_warning_shown: false,
         }
     }
 
@@ -891,9 +894,22 @@ impl<'a> ServiceCliSession<'a> {
     /// The schema used to type filter text. When it cannot be read (for example a
     /// principal without schema-inspect permission) filters are sent as they were
     /// before schema typing existed, and the service answers under its strict
-    /// contract.
+    /// contract. The first such failure in a session prints a warning to stderr,
+    /// so a rejected typed filter is not a mystery.
     async fn schema_for_filters(&mut self) -> Option<RuntimeSchemaListResponse> {
-        self.client.schema_list().await.ok()
+        match self.client.schema_list().await {
+            Ok(schema) => Some(schema),
+            Err(err) => {
+                if !self.schema_warning_shown {
+                    self.schema_warning_shown = true;
+                    eprintln!(
+                        "warning: could not read the schema ({err}), so filter values are sent \
+                         without their field types; filters on non-string fields may be rejected"
+                    );
+                }
+                None
+            }
+        }
     }
 
     async fn write_summary<W: Write>(
