@@ -8,7 +8,8 @@ use grm_rs::{
     CliSession, DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, EdgeDeleteRequest,
     EdgeFindRequest, EdgeUpdateRequest, ExplainRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest, ProfileRequest,
-    QueryRequest, QueryTerm, RuntimeNodeModel, RuntimeRelModel, StoredNode, StoredRel,
+    PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel,
+    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode, proto,
@@ -651,7 +652,7 @@ impl<'a> ServiceCliSession<'a> {
                         "format=graph is not supported in gRPC CLI mode because the service response does not currently include traversal path rows",
                     ));
                 }
-                let request = NodeFindRequest::from_adapter_query_terms(model_name, terms)?;
+                let request = self.node_find_request(model_name, terms).await?;
                 let found = self
                     .client
                     .find_node_results(request)
@@ -718,10 +719,7 @@ impl<'a> ServiceCliSession<'a> {
                         "format=graph is only supported for graph-shaped node.find results and is not available in gRPC CLI mode",
                     ));
                 }
-                let request = EdgeFindRequest::from_adapter_filter_values(
-                    model_name,
-                    terms_to_json_filters(terms, &self.bindings, true)?,
-                )?;
+                let request = self.edge_find_request(model_name, terms).await?;
                 let found = self
                     .client
                     .find_edges(request)
@@ -761,7 +759,7 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
-                let request = NodeFindRequest::from_adapter_query_terms(model_name, terms)?;
+                let request = self.node_find_request(model_name, terms).await?;
                 let explain = self
                     .client
                     .explain(ExplainRequest {
@@ -776,7 +774,7 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
-                let request = NodeFindRequest::from_adapter_query_terms(model_name, terms)?;
+                let request = self.node_find_request(model_name, terms).await?;
                 let profile = self
                     .client
                     .profile(ProfileRequest {
@@ -791,10 +789,7 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
-                let request = EdgeFindRequest::from_adapter_filter_values(
-                    model_name,
-                    terms_to_json_filters(terms, &self.bindings, true)?,
-                )?;
+                let request = self.edge_find_request(model_name, terms).await?;
                 let explain = self
                     .client
                     .explain(ExplainRequest {
@@ -809,10 +804,7 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
-                let request = EdgeFindRequest::from_adapter_filter_values(
-                    model_name,
-                    terms_to_json_filters(terms, &self.bindings, true)?,
-                )?;
+                let request = self.edge_find_request(model_name, terms).await?;
                 let profile = self
                     .client
                     .profile(ProfileRequest {
@@ -850,6 +842,58 @@ impl<'a> ServiceCliSession<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// Builds a `node.find` request whose filter values carry the schema's field types.
+    async fn node_find_request(
+        &mut self,
+        model_name: String,
+        terms: Vec<QueryTerm>,
+    ) -> grm_rs::Result<NodeFindRequest> {
+        let mut request = NodeFindRequest::from_adapter_query_terms(model_name, terms)?;
+        let has_predicates = !(request.predicates.is_empty()
+            && request.end_predicates.is_empty()
+            && request.edge_predicates.is_empty());
+        if has_predicates && let Some(schema) = self.schema_for_filters().await {
+            type_node_find_predicates(&mut request, &schema)?;
+        }
+        Ok(request)
+    }
+
+    /// Builds an `edge.find` request whose filter values carry the schema's field types.
+    async fn edge_find_request(
+        &mut self,
+        model_name: String,
+        terms: Vec<QueryTerm>,
+    ) -> grm_rs::Result<EdgeFindRequest> {
+        let mut request = EdgeFindRequest::from_adapter_filter_values(
+            model_name,
+            terms_to_json_filters(terms, &self.bindings, true)?,
+        )?;
+        if request.predicates.is_empty() {
+            return Ok(request);
+        }
+        match self.schema_for_filters().await {
+            Some(schema) => type_edge_find_predicates(&mut request, &schema)?,
+            // Without the schema, keep the earlier guess from the text alone so
+            // int, float and bool filters go on working for such a principal.
+            None => {
+                for predicate in &mut request.predicates {
+                    if let Value::String(raw) = &predicate.value {
+                        predicate.value = parse_scalar(raw);
+                    }
+                }
+            }
+        }
+        Ok(request)
+    }
+
+    /// The schema used to type filter text. When it cannot be read (for example a
+    /// principal without schema-inspect permission) filters are sent as they were
+    /// before schema typing existed, and the service answers under its strict
+    /// contract.
+    async fn schema_for_filters(&mut self) -> Option<RuntimeSchemaListResponse> {
+        self.client.schema_list().await.ok()
     }
 
     async fn write_summary<W: Write>(
@@ -1615,6 +1659,9 @@ fn assignments_to_json(
         .collect()
 }
 
+/// Turns `edge.find` terms into the adapter filter map. Values stay as the text the
+/// user typed (`from`/`to` bindings become ids); `type_edge_find_predicates` then
+/// types property filters from the schema.
 fn terms_to_json_filters(
     terms: Vec<grm_rs::QueryTerm>,
     bindings: &BTreeMap<String, i64>,
@@ -1623,22 +1670,128 @@ fn terms_to_json_filters(
     terms
         .into_iter()
         .map(|term| {
-            let value = if resolve_endpoint_ids && matches!(term.key.as_str(), "from" | "to") {
-                parse_scalar_or_binding(&term.value, bindings)
-            } else {
-                parse_scalar(&term.value)
-            };
+            let binding = (resolve_endpoint_ids && matches!(term.key.as_str(), "from" | "to"))
+                .then(|| bindings.get(&term.value).copied())
+                .flatten();
+            let value = binding.map_or(Value::String(term.value), Value::from);
             Ok((term.key, value))
         })
         .collect()
 }
 
-fn parse_scalar_or_binding(raw: &str, bindings: &BTreeMap<String, i64>) -> Value {
-    bindings
-        .get(raw)
-        .copied()
-        .map(Value::from)
-        .unwrap_or_else(|| parse_scalar(raw))
+/// Types the lexical filter values of a service-mode `node.find` from the declared
+/// field types, as the local session does, so the service receives canonical typed
+/// values. Root filters use the root model, `end.` filters the last traversal step's
+/// end model, and `edge.`/`rel.` filters its link model.
+///
+/// Models, links and fields the schema does not know are left as text so the
+/// service reports them.
+fn type_node_find_predicates(
+    request: &mut NodeFindRequest,
+    schema: &RuntimeSchemaListResponse,
+) -> grm_rs::Result<()> {
+    let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
+    let Some(root) = node_model(&request.model) else {
+        return Ok(());
+    };
+    type_lexical_predicates(&mut request.predicates, &root.fields, "model", &root.name)?;
+
+    let mut current = root;
+    let mut last_link = None;
+    for step in &request.traversals {
+        let Some(end) = node_model(&step.end_model) else {
+            return Ok(());
+        };
+        last_link = match &step.edge_model {
+            Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
+            None => sole_link_between(schema, &current.name, &end.name, step.direction),
+        };
+        current = end;
+    }
+    if request.traversals.is_empty() {
+        return Ok(());
+    }
+    type_lexical_predicates(
+        &mut request.end_predicates,
+        &current.fields,
+        "model",
+        &current.name,
+    )?;
+    if let Some(link) = last_link {
+        type_lexical_predicates(
+            &mut request.edge_predicates,
+            &link.fields,
+            "link",
+            &link.name,
+        )?;
+    }
+    Ok(())
+}
+
+/// Types the lexical filter values of a service-mode `edge.find`; see
+/// `type_node_find_predicates`.
+fn type_edge_find_predicates(
+    request: &mut EdgeFindRequest,
+    schema: &RuntimeSchemaListResponse,
+) -> grm_rs::Result<()> {
+    if let Some(link) = schema
+        .edge_models
+        .iter()
+        .find(|model| model.name == request.model)
+    {
+        type_lexical_predicates(&mut request.predicates, &link.fields, "link", &link.name)?;
+    }
+    Ok(())
+}
+
+/// The link a `via=<dir>:*:<End>` step resolves to: the only link joining the two
+/// models in that direction. Anything else is left for the service to report.
+fn sole_link_between<'a>(
+    schema: &'a RuntimeSchemaListResponse,
+    start: &str,
+    end: &str,
+    direction: TraversalDirection,
+) -> Option<&'a RuntimeRelModel> {
+    let forward = |link: &RuntimeRelModel| link.from_model == start && link.to_model == end;
+    let backward = |link: &RuntimeRelModel| link.to_model == start && link.from_model == end;
+    let mut links = schema.edge_models.iter().filter(|link| match direction {
+        TraversalDirection::Out => forward(link),
+        TraversalDirection::In => backward(link),
+        TraversalDirection::Both => forward(link) || backward(link),
+    });
+    let link = links.next()?;
+    links.next().is_none().then_some(link)
+}
+
+/// Parses each filter value still held as text with its field's declared type,
+/// through the same `parse_typed_value` rules the local session applies. Id fields
+/// are not declared fields, so they pass through for the service to parse.
+fn type_lexical_predicates(
+    predicates: &mut [PropertyPredicate],
+    fields: &[RuntimeField],
+    owner_kind: &str,
+    owner_name: &str,
+) -> grm_rs::Result<()> {
+    for predicate in predicates {
+        let Value::String(raw) = &predicate.value else {
+            continue;
+        };
+        let Some(field) = fields.iter().find(|field| field.name == predicate.field) else {
+            continue;
+        };
+        predicate.value = field.value_type.parse_value(raw).map_err(|error| {
+            let detail = match error {
+                grm_rs::GrmError::Constraint(detail) => detail,
+                other => other.to_string(),
+            };
+            grm_rs::GrmError::Constraint(format!(
+                "predicate field '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
+                predicate.field,
+                field.value_type.keyword(),
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn parse_scalar(raw: &str) -> Value {
