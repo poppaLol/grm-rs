@@ -471,6 +471,8 @@ impl GrmMcpServer {
         self.persist_export(state).await
     }
 
+    /// Save the schema operations of one request to the Neo4j-mode schema-memory
+    /// file, all of them or none. Does nothing when no file is configured.
     pub(crate) fn append_schema_template_ops(
         &self,
         state: &SessionState,
@@ -480,10 +482,14 @@ impl GrmMcpServer {
             return Ok(());
         };
 
-        for op in ops {
-            state.append_durable_operation(path, op)?;
+        // One record, so a failed save leaves none of the definitions in the file.
+        match ops {
+            [] => Ok(()),
+            [op] => state.append_durable_operation(path, op),
+            ops => {
+                state.append_durable_operation(path, &DurableOperation::Batch { ops: ops.to_vec() })
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn checkpoint_schema_template(&self, state: &SessionState) -> GrmResult<Value> {

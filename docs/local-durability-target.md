@@ -125,8 +125,15 @@ never a mix.
 A crash can also cut off an append. The partial record is ignored on load and
 removed by the next append.
 
-In Neo4j MCP mode, schema memory uses the same append log but is not reloaded: a
-model whose save failed stays defined until the server restarts.
+In Neo4j MCP mode, schema memory uses the same append log. A model is defined
+only once it is saved: if the save fails, the tool returns the error and the model
+is not defined. A batch that defines models saves them before its Neo4j
+transaction is committed, and a failed save rolls the transaction back, so the
+error means nothing was written and the batch can be retried.
+
+Neo4j and the schema file are not saved as one step. If the Neo4j commit fails
+after the schema was saved, the batch's models stay defined with no graph data,
+and the error says to retry without the schema operations.
 
 ## Resending A Write
 
