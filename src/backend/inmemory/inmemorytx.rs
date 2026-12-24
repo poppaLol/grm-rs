@@ -867,6 +867,21 @@ impl InMemoryTx {
         let rows = emit_rows_from_bindings(self, selected);
         Ok(QueryResult { rows })
     }
+
+    /// Execute a graph query and return one row per matched path.
+    ///
+    /// `execute_graph_query` keeps a single binding per returned entity, which
+    /// is the right shape for node and edge results but hides every other path
+    /// that reaches the same entity. Callers that need the whole matched
+    /// subgraph use this instead. The query's `limit` and `offset` are not
+    /// applied here, because they count returned entities, not paths.
+    pub async fn execute_graph_paths(&mut self, q: &GraphQuery) -> Result<QueryResult> {
+        let ctx = ExecCtx::build(q)?;
+        let bindings = Self::seed_roots(self, &ctx.root_nm);
+        let bindings = Self::traverse_hops(self, bindings, &ctx).await?;
+        let rows = emit_rows_from_bindings(self, bindings);
+        Ok(QueryResult { rows })
+    }
 }
 
 fn materialized_neighbor_pairs(

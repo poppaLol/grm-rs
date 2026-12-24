@@ -1924,7 +1924,13 @@ impl SessionState {
 
         let plan = self.build_runtime_graph_query(&root_model, query)?;
         let mut tx = self.client.transaction().await?;
-        let result = tx.tx_mut()?.execute_graph(&plan.graph_query).await?;
+        // Graph output draws every matched path, so it needs one row per path.
+        // Node and edge results keep one row per returned entity.
+        let result = if query.format == OutputFormat::Graph {
+            tx.tx_mut()?.execute_graph_paths(&plan.graph_query).await?
+        } else {
+            tx.tx_mut()?.execute_graph(&plan.graph_query).await?
+        };
         tx.commit().await?;
 
         let end_filters = self.parse_model_predicates(&query.end_predicates, &plan.end_model)?;
@@ -2000,7 +2006,12 @@ impl SessionState {
                     }
                 }
             }
-            rows = apply_offset_limit(rows, query.offset, query.limit);
+            rows = page_graph_rows_by_returned_entity(
+                rows,
+                &plan.graph_query,
+                query.offset,
+                query.limit,
+            );
 
             return Ok(SessionQueryResult::Graph(Box::new(SessionGraphResult {
                 plan,
@@ -4774,15 +4785,11 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
 
             let mut seen_nodes = BTreeSet::new();
             seen_nodes.insert(root.id);
-
-            if root_paths.len() == 1 {
-                self.render_linear_graph_path(&root_paths[0], &mut seen_nodes)?;
-            } else {
+            let branching = root_paths.len() > 1;
+            if branching {
                 writeln!(self.writer, "|\\")?;
-                for path in &root_paths {
-                    self.render_branch_graph_path(path, &mut seen_nodes)?;
-                }
             }
+            self.render_graph_paths(&root_paths, branching, &mut seen_nodes)?;
         }
 
         match graph.return_mode {
@@ -4792,42 +4799,49 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
     }
 
-    fn render_linear_graph_path(
+    /// Draw the sorted paths of one root as a tree.
+    ///
+    /// Paths that share leading steps share those lines, so each step is drawn
+    /// once under its parent. A node that was already drawn is marked `[seen]`
+    /// and its properties are not repeated. Its onward steps are skipped only
+    /// when the same node was already drawn at the same depth, because only
+    /// then are they the ones already on screen.
+    fn render_graph_paths(
         &mut self,
-        path: &GraphRenderPath,
+        paths: &[GraphRenderPath],
+        branching: bool,
         seen_nodes: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        for step in &path.steps {
-            writeln!(self.writer, "|")?;
-            let already_seen = !seen_nodes.insert(step.node.id);
-            writeln!(
-                self.writer,
-                "* {}",
-                self.format_graph_step(step, already_seen)
-            )?;
-            if already_seen {
-                break;
-            }
-        }
-        Ok(())
-    }
+        let mut expanded = BTreeSet::<(usize, i64)>::new();
+        // The steps of the last path that was drawn, cut short where its
+        // onward steps were skipped.
+        let mut drawn: &[GraphRenderStep] = &[];
+        let mut drawn_was_cut = false;
 
-    fn render_branch_graph_path(
-        &mut self,
-        path: &GraphRenderPath,
-        seen_nodes: &mut BTreeSet<i64>,
-    ) -> Result<()> {
-        for (index, step) in path.steps.iter().enumerate() {
-            let prefix = if index == 0 { "| * " } else { "|   * " };
-            let already_seen = !seen_nodes.insert(step.node.id);
-            writeln!(
-                self.writer,
-                "{prefix}{}",
-                self.format_graph_step(step, already_seen)
-            )?;
-            if already_seen {
-                break;
+        for path in paths {
+            let shared = shared_graph_step_count(drawn, &path.steps);
+            if shared == path.steps.len() || (drawn_was_cut && shared == drawn.len()) {
+                continue;
             }
+
+            let mut end = path.steps.len();
+            drawn_was_cut = false;
+            for (depth, step) in path.steps.iter().enumerate().skip(shared) {
+                let already_seen = !seen_nodes.insert(step.node.id);
+                let line = self.format_graph_step(step, already_seen);
+                if branching {
+                    writeln!(self.writer, "| {}* {line}", "  ".repeat(depth))?;
+                } else {
+                    writeln!(self.writer, "|")?;
+                    writeln!(self.writer, "* {line}")?;
+                }
+                if !expanded.insert((depth, step.node.id)) && depth + 1 < path.steps.len() {
+                    end = depth + 1;
+                    drawn_was_cut = true;
+                    break;
+                }
+            }
+            drawn = &path.steps[..end];
         }
         Ok(())
     }
@@ -6429,6 +6443,47 @@ fn build_graph_render_paths(graph: &SessionGraphResult) -> Result<Vec<GraphRende
     }
 
     Ok(paths)
+}
+
+fn shared_graph_step_count(left: &[GraphRenderStep], right: &[GraphRenderStep]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left.rel.id == right.rel.id && left.node.id == right.node.id)
+        .count()
+}
+
+/// Apply `offset` and `limit` to graph path rows by returned entity.
+///
+/// The window counts distinct returned nodes or edges in row order, as it does
+/// for table output, and every path that reaches a kept entity stays.
+fn page_graph_rows_by_returned_entity(
+    rows: Vec<crate::dsl::QueryRow>,
+    graph_query: &GraphQuery,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Vec<crate::dsl::QueryRow> {
+    let returned_id = |row: &crate::dsl::QueryRow| match row.get_returned(graph_query)? {
+        crate::dsl::KernelValue::Node(node) => Some(node.id),
+        crate::dsl::KernelValue::Rel(rel) => Some(rel.id),
+        _ => None,
+    };
+
+    let mut ordered_ids = Vec::new();
+    let mut known_ids = BTreeSet::new();
+    for row in &rows {
+        if let Some(id) = returned_id(row)
+            && known_ids.insert(id)
+        {
+            ordered_ids.push(id);
+        }
+    }
+
+    let kept_ids = apply_offset_limit(ordered_ids, offset, limit)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    rows.into_iter()
+        .filter(|row| returned_id(row).is_some_and(|id| kept_ids.contains(&id)))
+        .collect()
 }
 
 fn count_graph_entries(paths: &[GraphRenderPath]) -> (usize, usize) {
