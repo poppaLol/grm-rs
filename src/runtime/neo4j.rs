@@ -282,6 +282,28 @@ pub async fn apply_neo4j_batch(
     state: &mut SessionState,
     params: SessionBatchParams,
 ) -> Result<Neo4jBatchOutcome> {
+    apply_neo4j_batch_saving_schema(client, state, params, |_, _| Ok(())).await
+}
+
+/// [`apply_neo4j_batch`] for a caller that keeps the runtime schema somewhere
+/// outside Neo4j, such as a local schema-memory file.
+///
+/// When the batch defines models and every operation has succeeded,
+/// `save_schema` is called with the session as it will be after the batch and
+/// the batch's schema operations, before the Neo4j transaction is committed. If
+/// it fails, the transaction is rolled back, `state` is unchanged and the error
+/// is returned, so an error from saving the schema means nothing was written to
+/// Neo4j.
+///
+/// The two saves are not one step. If the commit fails after `save_schema`
+/// succeeded, the error is returned with `state` unchanged, and the caller has
+/// saved models that no graph data uses.
+pub async fn apply_neo4j_batch_saving_schema(
+    client: &GraphClient<Neo4jBackend>,
+    state: &mut SessionState,
+    params: SessionBatchParams,
+    save_schema: impl FnOnce(&SessionState, &[DurableOperation]) -> Result<()>,
+) -> Result<Neo4jBatchOutcome> {
     if !params.atomic {
         return Err(GrmError::NotSupported(
             "Neo4j batch currently requires atomic=true; graph writes are committed only after every supported operation succeeds",
@@ -401,6 +423,12 @@ pub async fn apply_neo4j_batch(
         }
     }
 
+    if !schema_ops.is_empty()
+        && let Err(err) = save_schema(&staged, &schema_ops)
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
     tx.commit().await?;
     *state = staged;
     Ok(Neo4jBatchOutcome {

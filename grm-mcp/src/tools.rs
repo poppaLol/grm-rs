@@ -6,7 +6,7 @@ use grm_rs::{
     EdgeFindRequest, EdgeResponse, EdgeUpdateRequest, FieldSpec, FieldValueType, GrmError,
     NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse, NodeUpdateRequest,
     QueryRequest, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
-    SessionBatchParams, apply_neo4j_batch, apply_session_batch, neo4j_edge_create,
+    SessionBatchParams, apply_neo4j_batch_saving_schema, apply_session_batch, neo4j_edge_create,
     neo4j_edge_delete, neo4j_edge_find, neo4j_edge_update, neo4j_node_create, neo4j_node_delete,
     neo4j_node_find, neo4j_node_update,
     runtime::{SessionCommand, parse_command_line},
@@ -169,15 +169,18 @@ impl GrmMcpServer {
         if self.is_neo4j() {
             let _schema_write = self.neo4j_schema_write.lock().await;
             let mut state = self.state.lock().await;
-            let outcome = state
+            // Defined on a copy, which replaces the live schema once it is saved.
+            let mut defined = state.snapshot();
+            let outcome = defined
                 .apply_define_node(DefineNodeRequest {
                     name: params.name,
                     id_field: params.id_field,
                     fields: field_params_to_specs(params.fields).map_err(to_mcp_error)?,
                 })
                 .map_err(to_mcp_error)?;
-            self.append_schema_template_ops(&state, std::slice::from_ref(&outcome.durable_op))
+            self.append_schema_template_ops(&defined, std::slice::from_ref(&outcome.durable_op))
                 .map_err(to_mcp_error)?;
+            *state = defined;
             return Ok(Json(to_object(state.schema_value())?));
         }
 
@@ -214,7 +217,9 @@ impl GrmMcpServer {
         if self.is_neo4j() {
             let _schema_write = self.neo4j_schema_write.lock().await;
             let mut state = self.state.lock().await;
-            let outcome = state
+            // Defined on a copy, which replaces the live schema once it is saved.
+            let mut defined = state.snapshot();
+            let outcome = defined
                 .apply_define_edge(DefineEdgeRequest {
                     name: params.name,
                     from_model: params.from_model,
@@ -223,8 +228,9 @@ impl GrmMcpServer {
                     fields: field_params_to_specs(params.fields).map_err(to_mcp_error)?,
                 })
                 .map_err(to_mcp_error)?;
-            self.append_schema_template_ops(&state, std::slice::from_ref(&outcome.durable_op))
+            self.append_schema_template_ops(&defined, std::slice::from_ref(&outcome.durable_op))
                 .map_err(to_mcp_error)?;
+            *state = defined;
             return Ok(Json(to_object(state.schema_value())?));
         }
 
@@ -808,19 +814,51 @@ impl GrmMcpServer {
         Ok(Json(to_object(outcome.value)?))
     }
 
+    /// Apply a batch to Neo4j, saving the models it defines to the schema-memory
+    /// file before the Neo4j transaction is committed.
+    ///
+    /// A failed schema save rolls the transaction back, so its error means
+    /// nothing was written and the batch can be retried. Neo4j and the file
+    /// cannot be saved as one step: if the commit fails after the schema was
+    /// saved, the models stay defined, in memory as in the file, and the error
+    /// says so.
     async fn neo4j_batch(&self, params: SessionBatchParams) -> grm_rs::Result<Value> {
         let _schema_write = self.neo4j_schema_write.lock().await;
         let mut staged = {
             let state = self.state.lock().await;
             state.snapshot()
         };
-        let outcome = apply_neo4j_batch(self.neo4j_client()?, &mut staged, params).await?;
-        if outcome.value["applied"] == json!(true) {
-            let mut state = self.state.lock().await;
-            *state = staged;
-            self.append_schema_template_ops(&state, &outcome.schema_ops)?;
+        let mut saved_schema = None;
+        let result = apply_neo4j_batch_saving_schema(
+            self.neo4j_client()?,
+            &mut staged,
+            params,
+            |with_schema, schema_ops| {
+                self.append_schema_template_ops(with_schema, schema_ops)?;
+                if self.schema_template_source.is_some() {
+                    saved_schema = Some(with_schema.snapshot());
+                }
+                Ok(())
+            },
+        )
+        .await;
+        match result {
+            Ok(outcome) => {
+                if outcome.value["applied"] == json!(true) {
+                    *self.state.lock().await = staged;
+                }
+                Ok(with_neo4j_batch_backend(outcome.value))
+            }
+            Err(err) => {
+                let Some(saved_schema) = saved_schema else {
+                    return Err(err);
+                };
+                *self.state.lock().await = saved_schema;
+                Err(grm_rs::GrmError::Backend(format!(
+                    "Neo4j did not commit the batch: {err}. The models this batch defines were                      already saved to schema memory and stay defined; retry the batch without                      its schema operations."
+                )))
+            }
         }
-        Ok(with_neo4j_batch_backend(outcome.value))
     }
 
     async fn neo4j_node_create(&self, params: NodeCreateParams) -> grm_rs::Result<Value> {

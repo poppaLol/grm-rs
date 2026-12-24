@@ -12,7 +12,7 @@ use rmcp::model::{
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::{Value, json};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
@@ -114,6 +114,13 @@ async fn http_client_with_args(
 }
 
 async fn neo4j_client() -> Option<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
+    neo4j_client_with_schema_template(None).await
+}
+
+/// A Neo4j-mode server that keeps its schema memory in the local file `template`.
+async fn neo4j_client_with_schema_template(
+    template: Option<&Path>,
+) -> Option<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
     let uri = env::var("NEO4J_URI").ok()?;
     let user = env::var("NEO4J_USER").ok()?;
     let password = env::var("NEO4J_PASSWORD").ok()?;
@@ -127,6 +134,10 @@ async fn neo4j_client() -> Option<rmcp::service::RunningService<rmcp::RoleClient
                     .env("NEO4J_URI", uri)
                     .env("NEO4J_USER", user)
                     .env("NEO4J_PASSWORD", password);
+                match template {
+                    Some(template) => cmd.env("GRM_SCHEMA_TEMPLATE", template),
+                    None => cmd.env_remove("GRM_SCHEMA_TEMPLATE"),
+                };
             }))
             .expect("spawn grm-mcp in Neo4j mode"),
         )
@@ -747,6 +758,35 @@ async fn cleanup_neo4j_smoke_graph(smoke_id: &str) {
         )
         .await
         .expect("cleanup Neo4j MCP smoke graph");
+}
+
+/// Count the Neo4j nodes a smoke test wrote, read from Neo4j directly.
+async fn count_neo4j_smoke_nodes(smoke_id: &str) -> usize {
+    let backend = Neo4jBackend::connect(Neo4jConfig {
+        uri: env::var("NEO4J_URI").expect("NEO4J_URI"),
+        user: env::var("NEO4J_USER").expect("NEO4J_USER"),
+        password: env::var("NEO4J_PASSWORD").expect("NEO4J_PASSWORD"),
+    })
+    .await
+    .expect("connect Neo4j for smoke count");
+    backend
+        .execute_query(
+            "MATCH (n) WHERE n.smoke_id = $smoke_id RETURN n",
+            json!({ "smoke_id": smoke_id }),
+        )
+        .await
+        .expect("find Neo4j MCP smoke nodes")
+        .rows
+        .len()
+}
+
+/// The node and edge model names `grm_schema_list` reports.
+fn schema_model_names(schema: &Value) -> Vec<String> {
+    ["nodes", "edges"]
+        .iter()
+        .flat_map(|kind| schema[kind].as_array().expect("model list").iter())
+        .map(|model| model["name"].as_str().expect("model name").to_string())
+        .collect()
 }
 
 #[tokio::test]
@@ -1751,6 +1791,202 @@ async fn neo4j_mcp_round_trips_extended_primitives() {
     );
 
     client.cancel().await.unwrap();
+    cleanup_neo4j_smoke_graph(&smoke_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
+async fn neo4j_failed_schema_save_does_not_keep_the_model_defined() {
+    let temp = tempdir().unwrap();
+    let template = temp.path().join("schema.json");
+    let log = temp.path().join("schema.json.log");
+    let kept = temp.path().join("kept");
+    let Some(client) = neo4j_client_with_schema_template(Some(&template)).await else {
+        eprintln!(
+            "skipping Neo4j MCP schema save test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD"
+        );
+        return;
+    };
+    let smoke_id = unique_smoke_id();
+    let define_node = |name: &str| {
+        json!({
+            "name": name,
+            "id_field": "recordId",
+            "fields": [{ "name": "smoke_id", "type": "string", "required": true }]
+        })
+    };
+    let define_edge = |name: &str| {
+        json!({
+            "name": name,
+            "from_model": "GrmMcpSavedA",
+            "to_model": "GrmMcpSavedB",
+            "id_field": "linkId",
+            "fields": []
+        })
+    };
+    call(
+        &client,
+        "grm_schema_define_node",
+        define_node("GrmMcpSavedA"),
+    )
+    .await;
+    call(
+        &client,
+        "grm_schema_define_node",
+        define_node("GrmMcpSavedB"),
+    )
+    .await;
+
+    // A directory where the append log belongs makes the schema save fail.
+    std::fs::rename(&log, &kept).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let error = call_error(
+        &client,
+        "grm_schema_define_node",
+        define_node("GrmMcpGhost"),
+    )
+    .await;
+    assert!(
+        error.contains("failed to append durable operation"),
+        "{error}"
+    );
+    let error = call_error(
+        &client,
+        "grm_schema_define_edge",
+        define_edge("GRM_MCP_GHOST"),
+    )
+    .await;
+    assert!(
+        error.contains("failed to append durable operation"),
+        "{error}"
+    );
+
+    // Neither model is defined, so nothing can be written to Neo4j with them.
+    let schema = call(&client, "grm_schema_list", json!({})).await;
+    assert_eq!(
+        schema_model_names(&schema),
+        ["GrmMcpSavedA", "GrmMcpSavedB"]
+    );
+    let error = call_error(
+        &client,
+        "grm_node_create",
+        json!({ "model": "GrmMcpGhost", "props": { "smoke_id": smoke_id } }),
+    )
+    .await;
+    assert!(error.contains("GrmMcpGhost"), "{error}");
+    assert_eq!(count_neo4j_smoke_nodes(&smoke_id).await, 0);
+
+    // Once the file can be written again the same definitions are accepted, and a
+    // restarted server recovers exactly what this one lists.
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&kept, &log).unwrap();
+    call(
+        &client,
+        "grm_schema_define_node",
+        define_node("GrmMcpGhost"),
+    )
+    .await;
+    let schema = call(
+        &client,
+        "grm_schema_define_edge",
+        define_edge("GRM_MCP_GHOST"),
+    )
+    .await;
+    let defined = schema_model_names(&schema);
+    assert_eq!(
+        defined,
+        [
+            "GrmMcpGhost",
+            "GrmMcpSavedA",
+            "GrmMcpSavedB",
+            "GRM_MCP_GHOST"
+        ]
+    );
+    client.cancel().await.unwrap();
+
+    let restarted = neo4j_client_with_schema_template(Some(&template))
+        .await
+        .expect("restart grm-mcp in Neo4j mode");
+    let schema = call(&restarted, "grm_schema_list", json!({})).await;
+    assert_eq!(schema_model_names(&schema), defined);
+    restarted.cancel().await.unwrap();
+    cleanup_neo4j_smoke_graph(&smoke_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
+async fn neo4j_batch_with_a_failed_schema_save_writes_nothing_to_neo4j() {
+    let temp = tempdir().unwrap();
+    let template = temp.path().join("schema.json");
+    let log = temp.path().join("schema.json.log");
+    let Some(client) = neo4j_client_with_schema_template(Some(&template)).await else {
+        eprintln!(
+            "skipping Neo4j MCP batch schema save test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD"
+        );
+        return;
+    };
+    let smoke_id = unique_smoke_id();
+    let batch = json!({
+        "atomic": true,
+        "ops": [
+            {
+                "op": "schema_define_node",
+                "args": {
+                    "name": "GrmMcpBatchSaveA",
+                    "id_field": "recordId",
+                    "fields": [{ "name": "smoke_id", "type": "string", "required": true }]
+                }
+            },
+            {
+                "op": "schema_define_node",
+                "args": {
+                    "name": "GrmMcpBatchSaveB",
+                    "id_field": "recordId",
+                    "fields": [{ "name": "smoke_id", "type": "string", "required": true }]
+                }
+            },
+            {
+                "op": "node_create",
+                "args": { "model": "GrmMcpBatchSaveA", "props": { "smoke_id": smoke_id } }
+            },
+            {
+                "op": "node_create",
+                "args": { "model": "GrmMcpBatchSaveB", "props": { "smoke_id": smoke_id } }
+            }
+        ]
+    });
+
+    // A directory where the append log belongs makes the schema save fail.
+    std::fs::create_dir(&log).unwrap();
+    for tool in ["grm_batch_write", "grm_batch", "grm_batch_destructive"] {
+        let error = call_error(&client, tool, batch.clone()).await;
+        assert!(
+            error.contains("failed to append durable operation"),
+            "{tool}: {error}"
+        );
+        // The error is true: nothing was written, and no model was defined.
+        assert_eq!(count_neo4j_smoke_nodes(&smoke_id).await, 0, "{tool}");
+        let schema = call(&client, "grm_schema_list", json!({})).await;
+        assert!(schema_model_names(&schema).is_empty(), "{tool}: {schema}");
+    }
+
+    // So the caller can retry the same batch, and it is written once.
+    std::fs::remove_dir(&log).unwrap();
+    let result = call(&client, "grm_batch_write", batch).await;
+    assert_eq!(result["applied"], json!(true), "{result}");
+    assert_eq!(count_neo4j_smoke_nodes(&smoke_id).await, 2);
+    client.cancel().await.unwrap();
+
+    // Both definitions were saved, and a restarted server recovers them.
+    let restarted = neo4j_client_with_schema_template(Some(&template))
+        .await
+        .expect("restart grm-mcp in Neo4j mode");
+    let schema = call(&restarted, "grm_schema_list", json!({})).await;
+    assert_eq!(
+        schema_model_names(&schema),
+        ["GrmMcpBatchSaveA", "GrmMcpBatchSaveB"]
+    );
+    restarted.cancel().await.unwrap();
     cleanup_neo4j_smoke_graph(&smoke_id).await;
 }
 
