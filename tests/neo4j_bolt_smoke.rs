@@ -507,6 +507,268 @@ async fn neo4j_runtime_round_trips_extended_primitives_and_queries_logically() {
         .expect("clean primitive smoke graph");
 }
 
+/// Bytes are stored in Neo4j as base64 text, whose text order is not the byte
+/// order: 0xfb is `+w==` and 0xff is `/w==`, both before `AQ==` (0x01). Range
+/// filters and `order` on a bytes field must follow the bytes, as they do on
+/// the in-memory backend.
+#[tokio::test]
+#[ignore = "requires a dedicated Neo4j test endpoint and NEO4J_* env vars"]
+async fn neo4j_runtime_orders_and_range_filters_bytes_by_byte_value() {
+    // In byte order: key, bytes, canonical base64.
+    const ROWS: [(&str, &[u8], &str); 6] = [
+        ("empty", &[], ""),
+        ("01", &[0x01], "AQ=="),
+        ("0100", &[0x01, 0x00], "AQA="),
+        ("03", &[0x03], "Aw=="),
+        ("fb", &[0xfb], "+w=="),
+        ("ff", &[0xff], "/w=="),
+    ];
+    const THRESHOLDS: [(&[u8], &str); 5] = [
+        (&[], ""),
+        (&[0x01], "AQ=="),
+        (&[0x02], "Ag=="),
+        (&[0xfb], "+w=="),
+        (&[0xff], "/w=="),
+    ];
+
+    let backend = connect_backend().await;
+    let client = GraphClient::new(backend.clone());
+    let smoke_id = unique_smoke_id();
+    let mut state = SessionState::new();
+    let fields = || {
+        ["smoke_id", "key", "raw"]
+            .into_iter()
+            .map(|name| RuntimeField {
+                name: name.into(),
+                value_type: if name == "raw" {
+                    RuntimeValueType::Bytes
+                } else {
+                    RuntimeValueType::String
+                },
+                required: true,
+            })
+            .collect::<Vec<_>>()
+    };
+    state
+        .register_model(
+            RuntimeNodeModel::new(
+                "BytesOrderSmokeItem",
+                "itemId",
+                state.node_id_type(),
+                fields(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    state
+        .register_rel_model(
+            RuntimeRelModel::new(
+                "BYTES_ORDER_SMOKE_NEXT",
+                "BytesOrderSmokeItem",
+                "BytesOrderSmokeItem",
+                "nextId",
+                state.rel_id_type(),
+                fields(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let props = |key: &str, base64: &str| {
+        BTreeMap::from([
+            ("smoke_id".to_string(), json!(smoke_id.clone())),
+            ("key".into(), json!(key)),
+            ("raw".into(), typed(PrimitiveKind::Bytes, base64)),
+        ])
+    };
+    // Created out of byte order and out of text order. Each item points at
+    // the one after it in byte order, on an edge holding the item's own bytes.
+    let creation = [3, 5, 0, 2, 4, 1];
+    let mut ids = [0i64; 6];
+    for index in creation {
+        let (key, _, base64) = ROWS[index];
+        ids[index] = neo4j_node_create(
+            &client,
+            &state,
+            NodeCreateRequest {
+                model: "BytesOrderSmokeItem".into(),
+                props: props(key, base64),
+            },
+        )
+        .await
+        .expect("create bytes item")
+        .id;
+    }
+    for index in creation {
+        let (key, _, base64) = ROWS[index];
+        neo4j_edge_create(
+            &client,
+            &state,
+            EdgeCreateRequest {
+                model: "BYTES_ORDER_SMOKE_NEXT".into(),
+                from: ids[index],
+                to: ids[(index + 1) % ROWS.len()],
+                props: props(key, base64),
+            },
+        )
+        .await
+        .expect("create bytes edge");
+    }
+
+    let keys = |props: Vec<BTreeMap<String, Value>>| {
+        props
+            .iter()
+            .map(|props| props["key"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let in_smoke = || predicate("smoke_id", PredicateOp::Eq, json!(smoke_id.clone()));
+    let byte_order: Vec<String> = ROWS.iter().map(|(key, _, _)| key.to_string()).collect();
+    let mut reverse_byte_order = byte_order.clone();
+    reverse_byte_order.reverse();
+
+    for op in [
+        PredicateOp::Gt,
+        PredicateOp::Ge,
+        PredicateOp::Lt,
+        PredicateOp::Le,
+    ] {
+        for (threshold, base64) in THRESHOLDS {
+            // Ordered by the same field, so the expected rows are the
+            // matching rows in byte order.
+            let expected: Vec<String> = ROWS
+                .iter()
+                .filter(|(_, bytes, _)| match op {
+                    PredicateOp::Gt => *bytes > threshold,
+                    PredicateOp::Ge => *bytes >= threshold,
+                    PredicateOp::Lt => *bytes < threshold,
+                    _ => *bytes <= threshold,
+                })
+                .map(|(key, _, _)| key.to_string())
+                .collect();
+            let predicates = vec![
+                in_smoke(),
+                predicate("raw", op, typed(PrimitiveKind::Bytes, base64)),
+            ];
+            let order = vec![OrderSpec {
+                field: "raw".into(),
+                direction: OrderDirection::Asc,
+            }];
+
+            let nodes = neo4j_node_find(
+                &client,
+                &state,
+                NodeFindRequest {
+                    model: "BytesOrderSmokeItem".into(),
+                    predicates: predicates.clone(),
+                    order: order.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("find nodes by bytes range");
+            assert_eq!(
+                keys(nodes.into_iter().map(|node| node.props).collect()),
+                expected,
+                "node raw {op:?} {base64:?}"
+            );
+
+            let edges = neo4j_edge_find(
+                &client,
+                &state,
+                EdgeFindRequest {
+                    model: "BYTES_ORDER_SMOKE_NEXT".into(),
+                    predicates,
+                    order,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("find edges by bytes range");
+            assert_eq!(
+                keys(edges.into_iter().map(|edge| edge.props).collect()),
+                expected,
+                "edge raw {op:?} {base64:?}"
+            );
+        }
+    }
+
+    for (direction, expected) in [
+        (OrderDirection::Asc, &byte_order),
+        (OrderDirection::Desc, &reverse_byte_order),
+    ] {
+        let order = vec![OrderSpec {
+            field: "raw".into(),
+            direction,
+        }];
+        let nodes = neo4j_node_find(
+            &client,
+            &state,
+            NodeFindRequest {
+                model: "BytesOrderSmokeItem".into(),
+                predicates: vec![in_smoke()],
+                order: order.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("order nodes by bytes");
+        assert_eq!(
+            &keys(nodes.into_iter().map(|node| node.props).collect()),
+            expected,
+            "node order {direction:?}"
+        );
+
+        let edges = neo4j_edge_find(
+            &client,
+            &state,
+            EdgeFindRequest {
+                model: "BYTES_ORDER_SMOKE_NEXT".into(),
+                predicates: vec![in_smoke()],
+                order,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("order edges by bytes");
+        assert_eq!(
+            &keys(edges.into_iter().map(|edge| edge.props).collect()),
+            expected,
+            "edge order {direction:?}"
+        );
+    }
+
+    // A page is cut after the byte order, not by the server on the text.
+    let page = neo4j_node_find(
+        &client,
+        &state,
+        NodeFindRequest {
+            model: "BytesOrderSmokeItem".into(),
+            predicates: vec![in_smoke()],
+            order: vec![OrderSpec {
+                field: "raw".into(),
+                direction: OrderDirection::Asc,
+            }],
+            offset: Some(3),
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("page nodes ordered by bytes");
+    assert_eq!(
+        keys(page.into_iter().map(|node| node.props).collect()),
+        ["03", "fb"]
+    );
+
+    backend
+        .execute_query(
+            "MATCH (n {smoke_id: $smoke_id}) DETACH DELETE n",
+            json!({ "smoke_id": smoke_id }),
+        )
+        .await
+        .expect("clean bytes order smoke graph");
+}
+
 fn register_portable_schema(state: &mut SessionState) {
     let smoke_field = || RuntimeField {
         name: "smoke_id".into(),

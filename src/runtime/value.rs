@@ -336,7 +336,8 @@ pub fn compare_typed_value_order(left: &Value, right: &Value) -> Option<Ordering
         return None;
     }
     match left_kind {
-        "bytes" | "uuid" | "date" => Some(left_raw.cmp(right_raw)),
+        "bytes" => Some(compare_bytes_payloads(left_raw, right_raw)),
+        "uuid" | "date" => Some(left_raw.cmp(right_raw)),
         "datetime" => Some(
             DateTime::parse_from_rfc3339(left_raw)
                 .ok()?
@@ -374,6 +375,39 @@ fn values_have_same_kind(left: &Value, right: &Value) -> bool {
         (Value::Array(_), Value::Array(_)) => true,
         _ => false,
     }
+}
+
+/// Orders two bytes payloads by the bytes they hold: unsigned, byte by byte,
+/// with a prefix before anything longer.
+///
+/// The payload is base64 text, and its text order is not the byte order (0xfb
+/// is `+w==` and sorts before `AQ==`, which is 0x01), so both sides are
+/// decoded first. Every value accepted at input is canonical base64 and
+/// decodes. A payload that does not decode can only come from outside the
+/// input checks; it sorts after every payload that does, and two such payloads
+/// sort by their text, so the order stays total and a sort cannot panic.
+fn compare_bytes_payloads(left: &str, right: &str) -> Ordering {
+    match (decode_bytes_payload(left), decode_bytes_payload(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left.cmp(right),
+    }
+}
+
+/// Decodes a bytes payload for comparison. Padding may be present or absent
+/// and spare trailing bits are ignored, so two spellings of the same bytes
+/// compare equal. Input accepts only the canonical spelling
+/// (`canonical_bytes_value`); this is lenient so that a stored value is never
+/// misordered for its spelling alone.
+fn decode_bytes_payload(raw: &str) -> Option<Vec<u8>> {
+    const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    LENIENT.decode(raw.trim()).ok()
 }
 
 fn compare_decimal(left: &str, right: &str) -> Option<Ordering> {
@@ -495,4 +529,53 @@ pub fn typed_json_object(kind: PrimitiveKind, value: impl Into<String>) -> Value
     object.insert(TYPE_FIELD.into(), Value::String(kind.keyword().into()));
     object.insert(VALUE_FIELD.into(), Value::String(value.into()));
     Value::Object(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(payload: &str) -> Value {
+        tagged(PrimitiveKind::Bytes, payload.to_string())
+    }
+
+    #[test]
+    fn bytes_payloads_in_other_spellings_order_as_the_bytes_they_hold() {
+        // 0x01 with and without padding, and with spare trailing bits set.
+        for same in ["AQ", "AQ==", "AR=="] {
+            assert_eq!(
+                compare_typed_value_order(&bytes(same), &bytes("AQ==")),
+                Some(Ordering::Equal),
+                "{same}"
+            );
+        }
+        // 0xfb unpadded is still above 0x01.
+        assert_eq!(
+            compare_typed_value_order(&bytes("+w"), &bytes("AQ==")),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn bytes_payloads_that_do_not_decode_sort_last_in_a_total_order() {
+        let valid = bytes("/w==");
+        let broken = bytes("!!");
+        let other_broken = bytes("-_");
+        assert_eq!(
+            compare_typed_value_order(&valid, &broken),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_typed_value_order(&broken, &valid),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_typed_value_order(&broken, &other_broken),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_typed_value_order(&broken, &broken),
+            Some(Ordering::Equal)
+        );
+    }
 }
