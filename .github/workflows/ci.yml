@@ -100,8 +100,10 @@ jobs:
         run: python tests/python_service_smoke.py
 
   # The tests that need a live Neo4j. They are `#[ignore]`d, so the other jobs
-  # never run them; this job runs every ignored test in the workspace against a
-  # throwaway Neo4j, in a job of its own so a Neo4j failure is labelled as one.
+  # never run them; this job runs them against a throwaway Neo4j, in a job of its
+  # own so a Neo4j failure is labelled as one. It selects them by name: every
+  # Neo4j test has `neo4j` in its name. Other ignored tests, such as ones that
+  # record an open decision and fail on purpose, are not this job's business.
   neo4j:
     name: neo4j (live backend tests)
     runs-on: ubuntu-latest
@@ -142,12 +144,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Neo4j tests
-        run: cargo test --workspace --tests --no-fail-fast -- --ignored
+        run: cargo test --workspace --tests --no-fail-fast -- --ignored neo4j
 
       # A second pass over the database the first one used: the tests must not
       # depend on starting from an empty database.
       - name: Run Neo4j tests again on the same database
-        run: cargo test --workspace --tests --no-fail-fast -- --ignored
+        run: cargo test --workspace --tests --no-fail-fast -- --ignored neo4j
 
       - name: Install Python build tools
         run: python -m pip install maturin
