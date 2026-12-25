@@ -958,10 +958,18 @@ fn decode_props(props: &mut BTreeMap<String, Value>, fields: &[RuntimeField]) ->
                 // `<RFC 3339>[<zone>]`. A GRM datetime is an instant, so the
                 // zone name is not part of it.
                 let raw = match field.value_type {
-                    RuntimeValueType::DateTime => without_zone_name(raw),
-                    _ => raw,
+                    RuntimeValueType::DateTime => without_zone_name(raw).into(),
+                    RuntimeValueType::Duration => {
+                        exact_duration_payload(raw).map_err(|reason| {
+                            GrmError::Mapping(format!(
+                                "Neo4j property '{}' holds the duration {raw}, {reason}",
+                                field.name
+                            ))
+                        })?
+                    }
+                    _ => std::borrow::Cow::Borrowed(raw),
                 };
-                parse_typed_value(PrimitiveKind::from(field.value_type), raw)?
+                parse_typed_value(PrimitiveKind::from(field.value_type), &raw)?
             }
         };
         props.insert(field.name.clone(), decoded);
@@ -976,9 +984,135 @@ fn without_zone_name(raw: &str) -> &str {
     }
 }
 
+/// The GRM payload for a duration property read from Neo4j.
+///
+/// A GRM duration is an exact length of time, written as seconds (`PT90S`).
+/// A native Neo4j duration reads as an ISO-8601 string with hours and minutes
+/// (`PT1M30S`); one made only of those and seconds is the same length of time
+/// and is rewritten in seconds. One with years, months or days is not an
+/// exact length of time and is an error. Anything else is passed on as it is.
+fn exact_duration_payload(raw: &str) -> std::result::Result<std::borrow::Cow<'_, str>, String> {
+    let unchanged = Ok(std::borrow::Cow::Borrowed(raw));
+    let (sign, body) = match raw.strip_prefix('-') {
+        Some(body) => ("-", body),
+        None => ("", raw),
+    };
+    let Some(parts) = body.strip_prefix('P') else {
+        return unchanged;
+    };
+    let (date, time) = parts.split_once('T').unwrap_or((parts, ""));
+    if !date.is_empty() {
+        let calendar = date.ends_with(['Y', 'M', 'D'])
+            && date
+                .chars()
+                .all(|c| c.is_ascii_digit() || "-.YMD".contains(c));
+        return if calendar {
+            Err(CALENDAR_DURATION.into())
+        } else {
+            unchanged
+        };
+    }
+    let Some([hours, minutes, seconds]) = duration_parts(time, &['H', 'M', 'S']) else {
+        return unchanged;
+    };
+    if hours.is_none() && minutes.is_none() {
+        return unchanged;
+    }
+    let whole = |part: Option<&str>| match part {
+        Some(digits) if digits.contains('.') => None,
+        Some(digits) => digits.parse::<u128>().ok(),
+        None => Some(0),
+    };
+    let (seconds, fraction) = match seconds {
+        Some(seconds) => match seconds.split_once('.') {
+            Some((seconds, fraction)) => (Some(seconds), Some(fraction)),
+            None => (Some(seconds), None),
+        },
+        None => (None, None),
+    };
+    let total = whole(hours)
+        .and_then(|hours| hours.checked_mul(3600))
+        .zip(whole(minutes).and_then(|minutes| minutes.checked_mul(60)))
+        .zip(whole(seconds))
+        .and_then(|((hours, minutes), seconds)| hours.checked_add(minutes)?.checked_add(seconds));
+    let Some(total) = total else {
+        return unchanged;
+    };
+    Ok(match fraction {
+        Some(fraction) => format!("{sign}PT{total}.{fraction}S"),
+        None => format!("{sign}PT{total}S"),
+    }
+    .into())
+}
+
+const CALENDAR_DURATION: &str = "which has years, months or days; a GRM duration is an exact length of time and cannot hold them";
+
+/// Split `1H2M3.5S` into the digits before each of `units`, which appear at
+/// most once each and in that order. `None` if the text is anything else.
+fn duration_parts<'a>(text: &'a str, units: &[char; 3]) -> Option<[Option<&'a str>; 3]> {
+    let mut found = [None; 3];
+    let mut rest = text;
+    for (slot, unit) in found.iter_mut().zip(units) {
+        let Some(end) = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')) else {
+            break;
+        };
+        if rest[end..].starts_with(*unit) {
+            if end == 0 {
+                return None;
+            }
+            *slot = Some(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+    }
+    (rest.is_empty() && found.iter().any(Option::is_some)).then_some(found)
+}
+
 #[cfg(test)]
 mod primitive_support_tests {
     use super::*;
+
+    #[test]
+    fn native_duration_decodes_to_the_same_length_of_time_in_seconds() {
+        let fields = vec![RuntimeField {
+            name: "took".into(),
+            value_type: RuntimeValueType::Duration,
+            required: true,
+        }];
+        let decode = |stored: &str| {
+            let mut props = BTreeMap::from([("took".into(), json!(stored))]);
+            decode_props(&mut props, &fields).map(|()| props["took"].clone())
+        };
+        for (stored, canonical) in [
+            // As GRM writes them.
+            ("PT0S", "PT0S"),
+            ("PT90S", "PT90S"),
+            ("-PT1.5S", "-PT1.5S"),
+            // As a native Neo4j duration reads.
+            ("PT1M30S", "PT90S"),
+            ("PT1H", "PT3600S"),
+            ("PT1H1M1.5S", "PT3661.5S"),
+            ("-PT2H0.000000001S", "-PT7200.000000001S"),
+            ("PT2M", "PT120S"),
+        ] {
+            assert_eq!(
+                decode(stored).unwrap(),
+                parse_typed_value(PrimitiveKind::Duration, canonical).unwrap(),
+                "{stored}"
+            );
+        }
+        for stored in ["P1D", "P1Y2M", "-P1DT2H", "P1M-2DT3S", "P1DT-1H-30M"] {
+            let err = decode(stored).unwrap_err();
+            assert!(
+                matches!(&err, GrmError::Mapping(message) if message.contains("years, months or days") && message.contains(stored)),
+                "{stored}: {err:?}"
+            );
+        }
+        for stored in [
+            "", "P", "PT", "PTS", "PT1.5H", "PT1S1M", "PT-1M", "1M", "PT1M2M",
+        ] {
+            assert!(decode(stored).is_err(), "{stored}");
+        }
+    }
 
     #[test]
     fn native_zoned_datetime_decodes_to_the_same_instant_as_its_offset_form() {

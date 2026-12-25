@@ -127,7 +127,9 @@ preservation when moving data between backends.
 `execute_query` returns the number of rows. `execute_query_rows` returns the
 rows, each a list of the row's values: a scalar result such as `count(n)` as
 its Python value, a node or relationship as the same dict the other session
-methods return. A row has one value today; a query that returns several columns,
+methods return. A native temporal value is its ISO-8601 string, a duration
+included (`P1DT2H`, `-PT1.5S`), and a point is a dict of `srid`, `x`, `y` and,
+in three dimensions, `z`. A row has one value today; a query that returns several columns,
 none of them named `n` or `r`, gives rows with no values.
 
 Use `session.capabilities()` for lightweight discovery. The stable capability

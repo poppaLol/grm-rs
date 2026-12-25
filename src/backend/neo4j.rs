@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use neo4rs::{
-    BoltMap, BoltPoint2D, BoltPoint3D, BoltString, BoltType, Graph, Node, Query, Relation, Row,
-    Txn, query,
-};
+use neo4rs::{BoltMap, BoltString, BoltType, Graph, Node, Query, Relation, Row, Txn, query};
 use serde_json::Value;
 
 use crate::backend::{
@@ -33,9 +30,8 @@ pub struct Neo4jTx {
 
 impl Neo4jBackend {
     pub async fn connect(config: Neo4jConfig) -> Result<Self> {
-        let graph = Graph::new(config.uri, config.user, config.password)
-            .await
-            .map_err(neo4j_err)?;
+        // The driver opens connections on first use, not here.
+        let graph = Graph::new(config.uri, config.user, config.password).map_err(neo4j_err)?;
         Ok(Self { graph })
     }
 
@@ -434,9 +430,7 @@ fn single_value_row(row: Row) -> Result<QueryRow> {
     } else if let Ok(rel) = row.get::<Relation>(&name) {
         KernelValue::Rel(rel_value(rel)?)
     } else {
-        let value = decode_bolt(row.get(&name), || {
-            row.get::<BoltPoint2D>(&name).is_ok() || row.get::<BoltPoint3D>(&name).is_ok()
-        });
+        let value = decode_bolt(row.get(&name));
         KernelValue::Scalar(value.map_err(|err| {
             GrmError::Mapping(format!(
                 "Neo4j result column '{name}' could not be mapped to a scalar: {err}"
@@ -491,9 +485,7 @@ fn rel_value(rel: Relation) -> Result<RelValue> {
 fn node_props(node: &Node) -> Result<BTreeMap<String, Value>> {
     let mut props = BTreeMap::new();
     for key in node.keys() {
-        let value = decode_bolt(node.get(key), || {
-            node.get::<BoltPoint2D>(key).is_ok() || node.get::<BoltPoint3D>(key).is_ok()
-        });
+        let value = decode_bolt(node.get(key));
         props.insert(
             key.to_string(),
             value.map_err(|err| property_err(key, err))?,
@@ -505,9 +497,7 @@ fn node_props(node: &Node) -> Result<BTreeMap<String, Value>> {
 fn rel_props(rel: &Relation) -> Result<BTreeMap<String, Value>> {
     let mut props = BTreeMap::new();
     for key in rel.keys() {
-        let value = decode_bolt(rel.get(key), || {
-            rel.get::<BoltPoint2D>(key).is_ok() || rel.get::<BoltPoint3D>(key).is_ok()
-        });
+        let value = decode_bolt(rel.get(key));
         props.insert(
             key.to_string(),
             value.map_err(|err| property_err(key, err))?,
@@ -521,37 +511,11 @@ fn property_err(key: &str, err: String) -> GrmError {
 }
 
 /// Decode a value fetched from a row, node or relationship.
-///
-/// The driver cannot hand over a point, alone or nested, as a `BoltType`;
-/// `is_point` says whether the value itself is one, so the error can say so.
 fn decode_bolt(
     value: std::result::Result<BoltType, neo4rs::DeError>,
-    is_point: impl FnOnce() -> bool,
 ) -> std::result::Result<Value, String> {
-    match value {
-        Ok(value) => bolt_to_json(&value),
-        Err(_) if is_point() => Err(POINT_UNSUPPORTED.into()),
-        Err(err) => Err(driver_decode_error(&err)),
-    }
+    bolt_to_json(&value.map_err(|err| err.to_string())?)
 }
-
-/// The driver's own account of a value it could not decode.
-///
-/// It fails on a point inside a list, a map, a node or a relationship before
-/// any of the value can be inspected, and its message for that does not
-/// mention points.
-fn driver_decode_error(err: &neo4rs::DeError) -> String {
-    let text = err.to_string();
-    if text.contains("expected struct variant") {
-        format!(
-            "{text} (the Neo4j driver fails this way on a point inside another value; {POINT_UNSUPPORTED})"
-        )
-    } else {
-        text
-    }
-}
-
-const POINT_UNSUPPORTED: &str = "Neo4j point values are not supported";
 
 /// Map a Neo4j value to JSON without dropping what it carries.
 ///
@@ -568,12 +532,11 @@ const POINT_UNSUPPORTED: &str = "Neo4j point values are not supported";
 ///   `type`, `from`, `to`, `props`);
 /// - a path is `{nodes, relationships}` in traversal order, as Cypher's
 ///   `nodes(p)` and `relationships(p)` give them;
-/// - a point is an error naming the kind, because nothing here represents it.
-///
-/// Two losses come from the driver (neo4rs 0.8.0) and cannot be undone here.
-/// A duration is handed over as a `[seconds, nanoseconds]` list with its
-/// months and days already folded into the seconds, so it still reads as that
-/// pair. An integer from -16 to -1 is handed over as 240 to 255.
+/// - a duration is its ISO-8601 string (`P1Y2M3DT4H5M6.5S`, `-PT1.5S`), see
+///   [`duration_to_iso`];
+/// - a point is `{srid, x, y}` or `{srid, x, y, z}`;
+/// - bytes are a list of integers from 0 to 255;
+/// - a float that is NaN or infinite is null, because JSON has no such number.
 fn bolt_to_json(value: &BoltType) -> std::result::Result<Value, String> {
     match value {
         BoltType::Null(_) => Ok(Value::Null),
@@ -619,9 +582,93 @@ fn bolt_to_json(value: &BoltType) -> std::result::Result<Value, String> {
             let text = driver_value::<String>(value)?;
             Ok(Value::String(format!("{text}[{}]", datetime.tz_id())))
         }
-        BoltType::Duration(_) => Err("Neo4j duration values are not supported".into()),
-        BoltType::Point2D(_) | BoltType::Point3D(_) => Err(POINT_UNSUPPORTED.into()),
+        BoltType::Duration(_) => {
+            // The driver keeps the four parts private and gives them up, in
+            // Bolt order, only to a four-element tuple.
+            let (months, days, seconds, nanoseconds) = driver_value::<(i64, i64, i64, i64)>(value)?;
+            Ok(Value::String(duration_to_iso(
+                months,
+                days,
+                seconds,
+                nanoseconds,
+            )))
+        }
+        BoltType::Point2D(point) => Ok(serde_json::json!({
+            "srid": point.sr_id.value,
+            "x": finite_float(point.x.value)?,
+            "y": finite_float(point.y.value)?,
+        })),
+        BoltType::Point3D(point) => Ok(serde_json::json!({
+            "srid": point.sr_id.value,
+            "x": finite_float(point.x.value)?,
+            "y": finite_float(point.y.value)?,
+            "z": finite_float(point.z.value)?,
+        })),
     }
+}
+
+/// A point's coordinate. Neo4j does not build a point from NaN or infinity.
+fn finite_float(value: f64) -> std::result::Result<Value, String> {
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .ok_or_else(|| format!("Neo4j point coordinate {value} is not a finite number"))
+}
+
+/// Write a Neo4j duration as an ISO-8601 duration string.
+///
+/// Neo4j keeps months, days and seconds apart, because a month is not a fixed
+/// number of days nor a day a fixed number of seconds, and each may have its
+/// own sign. Months are written as years and months, seconds and nanoseconds
+/// as hours, minutes and decimal seconds; days stay days. Parts that are zero
+/// are left out, and a zero duration is `PT0S`.
+///
+/// When no part is positive and at least one is negative the whole string is
+/// negated with a leading sign (`-P1DT2H`, `-PT1.5S`), the form GRM's own
+/// `duration` values use. When signs are mixed each part carries its own, as
+/// Neo4j writes them (`P1M-2DT3S`, `P1DT-1H-30M`). Neo4j's `duration()` reads
+/// both forms back to the same value.
+fn duration_to_iso(months: i64, days: i64, seconds: i64, nanoseconds: i64) -> String {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    let time = i128::from(seconds) * NANOS_PER_SECOND + i128::from(nanoseconds);
+    let (months, days) = (i128::from(months), i128::from(days));
+    let parts = [months, days, time];
+    let negate_all = parts.iter().all(|part| *part <= 0) && parts.iter().any(|part| *part < 0);
+    // In the negated form every part is written as its magnitude.
+    let sign = |part: i128| if part < 0 && !negate_all { "-" } else { "" };
+
+    let mut text = String::from(if negate_all { "-P" } else { "P" });
+    let push = |text: &mut String, part: i128, magnitude: i128, unit: &str| {
+        if magnitude != 0 {
+            text.push_str(&format!("{}{magnitude}{unit}", sign(part)));
+        }
+    };
+    let whole_months = months.abs();
+    push(&mut text, months, whole_months / 12, "Y");
+    push(&mut text, months, whole_months % 12, "M");
+    push(&mut text, days, days.abs(), "D");
+
+    let whole_nanos = time.abs();
+    let whole_seconds = whole_nanos / NANOS_PER_SECOND;
+    let fraction = whole_nanos % NANOS_PER_SECOND;
+    if time != 0 {
+        text.push('T');
+        push(&mut text, time, whole_seconds / 3600, "H");
+        push(&mut text, time, whole_seconds % 3600 / 60, "M");
+        let lone_seconds = whole_seconds % 60;
+        if fraction != 0 {
+            let digits = format!("{fraction:09}");
+            text.push_str(&format!(
+                "{}{lone_seconds}.{}S",
+                sign(time),
+                digits.trim_end_matches('0')
+            ));
+        } else {
+            push(&mut text, time, lone_seconds, "S");
+        }
+    } else if months == 0 && days == 0 {
+        text.push_str("T0S");
+    }
+    text
 }
 
 fn bolt_map_to_json(map: &BoltMap) -> std::result::Result<serde_json::Map<String, Value>, String> {
@@ -680,9 +727,11 @@ fn bolt_path_to_json(path: &neo4rs::BoltPath) -> std::result::Result<Value, Stri
     let mut walked_nodes = vec![bolt_node_to_json(previous)?];
     let mut walked_rels = Vec::with_capacity(indices.len() / 2);
     for step in indices.chunks(2) {
-        let rel_index = path_rel_index(step[0].value, rels.len())?;
-        let rel = usize::try_from(rel_index.unsigned_abs() - 1)
-            .ok()
+        let rel_index = step[0].value;
+        let rel = rel_index
+            .unsigned_abs()
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
             .and_then(|index| rels.get(index))
             .ok_or_else(malformed)?;
         let next = usize::try_from(step[1].value)
@@ -704,31 +753,6 @@ fn bolt_path_to_json(path: &neo4rs::BoltPath) -> std::result::Result<Value, Stri
         previous = next;
     }
     Ok(serde_json::json!({ "nodes": walked_nodes, "relationships": walked_rels }))
-}
-
-/// The signed, 1-based relationship index of one path step.
-///
-/// The driver reads an integer from -16 to -1 as 240 to 255. A relationship
-/// index cannot exceed the number of relationships, so such a value is the
-/// negative one unless the path really has that many relationships, in which
-/// case the two cannot be told apart.
-fn path_rel_index(raw: i64, rel_count: usize) -> std::result::Result<i64, String> {
-    let malformed = || "malformed Neo4j path".to_string();
-    let rel_count = i64::try_from(rel_count).map_err(|_| malformed())?;
-    let index = if (240..=255).contains(&raw) {
-        if rel_count >= 240 {
-            return Err(
-                "Neo4j path with 240 or more relationships cannot be decoded reliably".into(),
-            );
-        }
-        raw - 256
-    } else {
-        raw
-    };
-    if index == 0 || index.abs() > rel_count {
-        return Err(malformed());
-    }
-    Ok(index)
 }
 
 /// Decode one value the way the driver does for a requested Rust type.
@@ -817,18 +841,15 @@ fn neo4j_err(err: neo4rs::Error) -> GrmError {
 }
 
 fn neo4j_value_err(err: neo4rs::DeError) -> GrmError {
-    GrmError::Mapping(format!(
-        "Neo4j value mapping error: {}",
-        driver_decode_error(&err)
-    ))
+    GrmError::Mapping(format!("Neo4j value mapping error: {err}"))
 }
 
 #[cfg(test)]
 mod value_mapping_tests {
     use chrono::{FixedOffset, NaiveDate, NaiveTime};
     use neo4rs::{
-        BoltDateTimeZoneId, BoltDuration, BoltFloat, BoltInteger, BoltList, BoltNode, BoltNull,
-        BoltPath, BoltTime, BoltUnboundedRelation,
+        BoltBytes, BoltDateTimeZoneId, BoltDuration, BoltFloat, BoltInteger, BoltList, BoltNode,
+        BoltNull, BoltPath, BoltPoint2D, BoltPoint3D, BoltTime, BoltUnboundedRelation,
     };
     use serde_json::json;
 
@@ -959,14 +980,33 @@ mod value_mapping_tests {
             ],
         });
         assert_eq!(bolt_to_json(&walked).unwrap(), expected);
+    }
 
-        // The driver reads the index -2 as 254.
-        let as_driver_reads_it = path(
-            vec![node(1, "a"), node(2, "b"), node(3, "c")],
-            vec![rel(10, 1), rel(11, 2)],
-            vec![1, 1, 254, 2],
-        );
-        assert_eq!(bolt_to_json(&as_driver_reads_it).unwrap(), expected);
+    #[test]
+    fn long_path_keeps_the_direction_of_every_step() {
+        // 300 relationships, each walked against its direction: the indices
+        // run from -1 to -300, through the values an older driver misread.
+        let count = 300;
+        let nodes = (0..=count).map(|id| node(id, "n")).collect();
+        let rels = (1..=count).map(|index| rel(1000 + index, index)).collect();
+        let indices = (1..=count).flat_map(|index| [-index, index]).collect();
+        let value = bolt_to_json(&path(nodes, rels, indices)).unwrap();
+        let walked = value["relationships"].as_array().unwrap();
+        assert_eq!(walked.len(), 300);
+        for (step, rel) in walked.iter().enumerate() {
+            let step = step as i64;
+            assert_eq!(rel["id"], json!(1001 + step));
+            assert_eq!(rel["from"], json!(step + 1), "step {step}");
+            assert_eq!(rel["to"], json!(step), "step {step}");
+        }
+
+        // The same walk along each relationship's direction.
+        let nodes = (0..=count).map(|id| node(id, "n")).collect();
+        let rels = (1..=count).map(|index| rel(1000 + index, index)).collect();
+        let indices = (1..=count).flat_map(|index| [index, index]).collect();
+        let value = bolt_to_json(&path(nodes, rels, indices)).unwrap();
+        assert_eq!(value["relationships"][254]["from"], json!(254));
+        assert_eq!(value["relationships"][254]["to"], json!(255));
     }
 
     #[test]
@@ -1005,7 +1045,16 @@ mod value_mapping_tests {
 
     #[test]
     fn malformed_path_is_an_error() {
-        for indices in [vec![1], vec![2, 1], vec![0, 1], vec![1, 5], vec![1, -1]] {
+        for indices in [
+            vec![1],
+            vec![2, 1],
+            vec![-2, 1],
+            vec![0, 1],
+            vec![1, 5],
+            vec![1, -1],
+            vec![255, 1],
+            vec![i64::MIN, 1],
+        ] {
             let broken = path(
                 vec![node(1, "a"), node(2, "b")],
                 vec![rel(10, 1)],
@@ -1016,24 +1065,102 @@ mod value_mapping_tests {
     }
 
     #[test]
-    fn unmapped_kinds_are_named_in_the_error() {
-        let point = BoltType::Point2D(BoltPoint2D {
+    fn integers_keep_their_value() {
+        for value in [
+            i64::MIN,
+            -129,
+            -128,
+            -17,
+            -16,
+            -1,
+            0,
+            127,
+            128,
+            240,
+            255,
+            i64::MAX,
+        ] {
+            assert_eq!(bolt_to_json(&int(value)).unwrap(), json!(value));
+        }
+    }
+
+    #[test]
+    fn point_lists_its_srid_and_coordinates() {
+        let flat = BoltType::Point2D(BoltPoint2D {
             sr_id: BoltInteger::new(7203),
             x: BoltFloat::new(1.0),
-            y: BoltFloat::new(2.0),
+            y: BoltFloat::new(-2.5),
         });
-        assert_eq!(bolt_to_json(&point).unwrap_err(), POINT_UNSUPPORTED);
-        assert!(
-            bolt_to_json(&BoltType::List(list(vec![point])))
-                .unwrap_err()
-                .contains("point")
+        assert_eq!(
+            bolt_to_json(&flat).unwrap(),
+            json!({ "srid": 7203, "x": 1.0, "y": -2.5 })
         );
+        let solid = BoltType::Point3D(BoltPoint3D {
+            sr_id: BoltInteger::new(4979),
+            x: BoltFloat::new(1.0),
+            y: BoltFloat::new(2.0),
+            z: BoltFloat::new(3.0),
+        });
+        assert_eq!(
+            bolt_to_json(&BoltType::List(list(vec![solid]))).unwrap(),
+            json!([{ "srid": 4979, "x": 1.0, "y": 2.0, "z": 3.0 }])
+        );
+    }
 
-        let duration = BoltDuration::new(1.into(), 2.into(), 3.into(), 4.into());
-        assert!(
-            bolt_to_json(&BoltType::Duration(duration))
-                .unwrap_err()
-                .contains("duration")
-        );
+    #[test]
+    fn duration_is_an_iso_8601_string() {
+        // (months, days, seconds, nanoseconds), as Bolt carries them.
+        for ((months, days, seconds, nanoseconds), expected) in [
+            ((0, 0, 0, 0), "PT0S"),
+            ((0, 1, 7200, 0), "P1DT2H"),
+            ((1, 2, 3, 4), "P1M2DT3.000000004S"),
+            ((14, 0, 0, 0), "P1Y2M"),
+            ((12, 0, 0, 0), "P1Y"),
+            ((0, 400, 0, 0), "P400D"),
+            ((0, 0, 3661, 500_000_000), "PT1H1M1.5S"),
+            ((0, 0, 0, 1), "PT0.000000001S"),
+            ((0, 0, 60, 0), "PT1M"),
+            // Wholly negative. Neo4j keeps nanoseconds from 0 to 999999999,
+            // so -1.5 seconds arrives as -2 seconds and 500000000 nanoseconds.
+            ((0, 0, -2, 500_000_000), "-PT1.5S"),
+            ((0, 0, -1, 999_999_999), "-PT0.000000001S"),
+            ((0, -1, -7200, 0), "-P1DT2H"),
+            ((-14, -3, -3661, 0), "-P1Y2M3DT1H1M1S"),
+            ((-1, 0, 0, 0), "-P1M"),
+            // Mixed signs: each part carries its own.
+            ((1, -2, 3, 0), "P1M-2DT3S"),
+            ((-1, 2, 0, 0), "P-1M2D"),
+            ((0, 1, -5400, 0), "P1DT-1H-30M"),
+            ((0, 1, -2, 500_000_000), "P1DT-1.5S"),
+            ((-14, 0, 1, 0), "P-1Y-2MT1S"),
+            (
+                (i64::MIN, i64::MIN, i64::MIN, 0),
+                "-P768614336404564650Y8M9223372036854775808DT2562047788015215H30M8S",
+            ),
+        ] {
+            let duration = BoltDuration::new(
+                months.into(),
+                days.into(),
+                seconds.into(),
+                nanoseconds.into(),
+            );
+            assert_eq!(
+                bolt_to_json(&BoltType::Duration(duration)).unwrap(),
+                json!(expected),
+                "{months} months, {days} days, {seconds} seconds, {nanoseconds} nanoseconds"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_are_a_list_of_integers_and_non_finite_floats_are_null() {
+        let bytes = BoltType::Bytes(BoltBytes::new(vec![0u8, 127, 128, 255].into()));
+        assert_eq!(bolt_to_json(&bytes).unwrap(), json!([0, 127, 128, 255]));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                bolt_to_json(&BoltType::Float(BoltFloat::new(value))).unwrap(),
+                Value::Null
+            );
+        }
     }
 }

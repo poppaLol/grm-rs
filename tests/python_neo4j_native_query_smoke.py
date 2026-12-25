@@ -53,6 +53,18 @@ def check_rows(session: Neo4jSession, smoke_id: str) -> None:
     assert session.execute_query_rows("RETURN time('03:04:05+01:00') AS at") == [
         ["03:04:05+01:00"]
     ]
+    assert session.execute_query_rows("UNWIND [-17, -16, -1, 0, 255] AS v RETURN v") == [
+        [-17],
+        [-16],
+        [-1],
+        [0],
+        [255],
+    ]
+    assert session.execute_query_rows(f"{match} RETURN min(n.rank) - 2", params) == [[-1]]
+    assert session.execute_query_rows("RETURN duration('-P1DT2H') AS took") == [["-P1DT2H"]]
+    assert session.execute_query_rows("RETURN point({x: 1.0, y: 2.0}) AS place") == [
+        [{"srid": 7203, "x": 1.0, "y": 2.0}]
+    ]
 
     # A node and a relationship come back as the dicts the session returns.
     [[node]] = session.execute_query_rows(f"{match} WHERE n.name = 'a' RETURN n", params)

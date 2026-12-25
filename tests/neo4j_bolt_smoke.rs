@@ -25,9 +25,7 @@ async fn translated_one_hop_query_executes_against_neo4j() {
     let password =
         env::var("NEO4J_PASSWORD").expect("set NEO4J_PASSWORD to run the Neo4j smoke test");
 
-    let graph = Graph::new(&uri, &user, &password)
-        .await
-        .expect("connect to Neo4j");
+    let graph = Graph::new(&uri, &user, &password).expect("connect to Neo4j");
 
     let smoke_id = unique_smoke_id();
     println!("neo4j smoke_id={smoke_id}");
@@ -735,9 +733,7 @@ async fn connect_graph() -> Graph {
     let password =
         env::var("NEO4J_PASSWORD").expect("set NEO4J_PASSWORD to run the Neo4j smoke test");
 
-    Graph::new(&uri, &user, &password)
-        .await
-        .expect("connect to Neo4j")
+    Graph::new(&uri, &user, &password).expect("connect to Neo4j")
 }
 
 fn apply_params(mut query: Query, params: &BTreeMap<String, Value>) -> Query {
@@ -868,6 +864,19 @@ async fn neo4j_native_query_returns_scalar_results() {
                 json!({ "id": 1, "type": "T", "start_node_id": 1, "end_node_id": 2, "properties": {} }),
             ],
         ),
+        // Small negative integers, which neo4rs 0.8.0 read as 240 to 255.
+        ("RETURN -1", vec![json!(-1)]),
+        ("RETURN -16 AS x", vec![json!(-16)]),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN n.rank - 3 AS below ORDER BY below",
+            vec![json!(-2), json!(-1)],
+        ),
+        // A duration and a point have values of their own.
+        ("RETURN duration('-PT1.5S')", vec![json!("-PT1.5S")]),
+        (
+            "RETURN point({x: 1.0, y: 2.0}) AS place",
+            vec![json!({ "srid": 7203, "x": 1.0, "y": 2.0 })],
+        ),
         // One scalar row per match, in order.
         (
             "MATCH (n {smoke_id: $smoke_id}) RETURN n.name ORDER BY n.rank",
@@ -884,16 +893,6 @@ async fn neo4j_native_query_returns_scalar_results() {
             "{text}"
         );
     }
-
-    // A value the driver cannot decode is an error, not an empty row.
-    let err = backend
-        .execute_query("RETURN point({x: 1.0, y: 2.0}) AS place", json!({}))
-        .await
-        .expect_err("a point has no scalar mapping");
-    assert!(
-        matches!(&err, grm_rs::GrmError::Mapping(message) if message.contains("'place'")),
-        "{err:?}"
-    );
 
     backend
         .execute_query(
