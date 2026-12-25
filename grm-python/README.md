@@ -122,7 +122,13 @@ preservation when moving data between backends.
 | Non-atomic batch writes | no | yes | no |
 | Traversal-shaped `node_find` | no | yes | no |
 | Explain/profile, indexes, import/export | no | yes | no |
-| Native Cypher via `execute_query` | no | no | yes |
+| Native Cypher via `execute_query` and `execute_query_rows` | no | no | yes |
+
+`execute_query` returns the number of rows. `execute_query_rows` returns the
+rows, each a list of the row's values: a scalar result such as `count(n)` as
+its Python value, a node or relationship as the same dict the other session
+methods return. A row has one value today; a query that returns several columns,
+none of them named `n` or `r`, gives rows with no values.
 
 Use `session.capabilities()` for lightweight discovery. The stable capability
 names currently include `graph`, `atomic_batch`, `non_atomic_batch`,

@@ -13,6 +13,7 @@ from .typing import (
     IdType,
     JsonObject,
     LinkModelDescription,
+    NativeQueryRow,
     Node,
     NodeModelDescription,
     ProfileResult,
@@ -262,6 +263,9 @@ class Neo4jSession:
     def execute_query(
         self, query_text: str, params: Optional[JsonObject] = None
     ) -> int: ...
+    def execute_query_rows(
+        self, query_text: str, params: Optional[JsonObject] = None
+    ) -> List[NativeQueryRow]: ...
     def model_create(
         self, name: str, id_field: str, fields: Sequence[FieldDefinition]
     ) -> None: ...

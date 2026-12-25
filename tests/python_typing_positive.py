@@ -1,4 +1,4 @@
-from typing import Sequence
+from typing import List, Sequence
 
 from grm_rs import (
     AsyncNeo4jGraphSession,
@@ -12,7 +12,7 @@ from grm_rs import (
     Session,
     WorkspaceGraphSession,
 )
-from grm_rs.typing import UuidValue
+from grm_rs.typing import NativeQueryRow, UuidValue
 
 
 FIELDS: Sequence[FieldDefinition] = [
@@ -115,6 +115,7 @@ sync_neo4j.execute_query(
     "RETURN $payload",
     {"payload": {"items": [1, None, "typed"]}},
 )
+native_rows: List[NativeQueryRow] = sync_neo4j.execute_query_rows("RETURN 1 AS total")
 
 
 async def use_async_neo4j(session: AsyncNeo4jGraphSession) -> int:
@@ -125,6 +126,10 @@ async def use_async_neo4j(session: AsyncNeo4jGraphSession) -> int:
         "RETURN $payload",
         {"payload": {"items": [1, None, "typed"]}},
     )
+
+
+async def read_async_neo4j(session: AsyncNeo4jGraphSession) -> List[NativeQueryRow]:
+    return await session.execute_query_rows("RETURN $total AS total", {"total": 1})
 
 
 async_neo4j: AsyncNeo4jGraphSession = AsyncNeo4jSession(neo4j)

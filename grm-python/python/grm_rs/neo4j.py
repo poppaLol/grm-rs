@@ -12,6 +12,7 @@ from .typing import (
     FilterMap,
     JsonObject,
     LinkModelDescription,
+    NativeQueryRow,
     Node,
     NodeModelDescription,
     PropertyMap,
@@ -61,6 +62,13 @@ class AsyncNeo4jSession:
     ) -> int:
         return await asyncio.to_thread(
             partial(self._session.execute_query, query_text, params),
+        )
+
+    async def execute_query_rows(
+        self, query_text: str, params: Optional[JsonObject] = None
+    ) -> List[NativeQueryRow]:
+        return await asyncio.to_thread(
+            partial(self._session.execute_query_rows, query_text, params),
         )
 
     async def model_list(self) -> List[NodeModelDescription]:
