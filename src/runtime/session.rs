@@ -1923,19 +1923,24 @@ impl SessionState {
         let root_filters = self.parse_model_predicates(&query.predicates, &root_model)?;
 
         let plan = self.build_runtime_graph_query(&root_model, query)?;
+        let end_filters = self.parse_model_predicates(&query.end_predicates, &plan.end_model)?;
+        let edge_filters =
+            self.parse_rel_predicates(&query.edge_predicates, &plan.return_rel_model)?;
+
+        // End and edge filters decide which paths match, so they have to see
+        // every path: the engine's one row per returned entity is only the
+        // first path to that entity, which need not be a matching one. Graph
+        // output draws every matched path, so it needs one row per path too.
+        // Without those filters every path to an entity passes, and the
+        // engine's cheaper one row per returned entity is the same answer.
+        let filters_paths = !end_filters.is_empty() || !edge_filters.is_empty();
         let mut tx = self.client.transaction().await?;
-        // Graph output draws every matched path, so it needs one row per path.
-        // Node and edge results keep one row per returned entity.
-        let result = if query.format == OutputFormat::Graph {
+        let result = if query.format == OutputFormat::Graph || filters_paths {
             tx.tx_mut()?.execute_graph_paths(&plan.graph_query).await?
         } else {
             tx.tx_mut()?.execute_graph(&plan.graph_query).await?
         };
         tx.commit().await?;
-
-        let end_filters = self.parse_model_predicates(&query.end_predicates, &plan.end_model)?;
-        let edge_filters =
-            self.parse_rel_predicates(&query.edge_predicates, &plan.return_rel_model)?;
 
         // Root predicates are already part of the GraphQuery anchor. Keep this
         // post-exec check as a backend-safety guard until traversal execution
@@ -2019,6 +2024,14 @@ impl SessionState {
                 return_mode: query.return_mode,
             })));
         }
+
+        // Node and edge results list each returned entity once, in the order
+        // its first matching path was found.
+        let filtered_rows = if filters_paths {
+            first_row_per_returned_entity(filtered_rows, &plan.graph_query)
+        } else {
+            filtered_rows
+        };
 
         match plan.graph_query.return_kind() {
             ReturnKind::Node => {
@@ -6450,6 +6463,24 @@ fn shared_graph_step_count(left: &[GraphRenderStep], right: &[GraphRenderStep]) 
         .zip(right)
         .take_while(|(left, right)| left.rel.id == right.rel.id && left.node.id == right.node.id)
         .count()
+}
+
+/// Keep the first row of each returned node or edge, in row order.
+///
+/// Path rows that passed the traversal filters can reach the same returned
+/// entity more than once; node and edge results list it once.
+fn first_row_per_returned_entity(
+    rows: Vec<crate::dsl::QueryRow>,
+    graph_query: &GraphQuery,
+) -> Vec<crate::dsl::QueryRow> {
+    let mut seen_ids = BTreeSet::new();
+    rows.into_iter()
+        .filter(|row| match row.get_returned(graph_query) {
+            Some(crate::dsl::KernelValue::Node(node)) => seen_ids.insert(node.id),
+            Some(crate::dsl::KernelValue::Rel(rel)) => seen_ids.insert(rel.id),
+            _ => false,
+        })
+        .collect()
 }
 
 /// Apply `offset` and `limit` to graph path rows by returned entity.
