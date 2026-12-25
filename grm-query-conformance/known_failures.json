@@ -39,6 +39,10 @@
         {
           "id": "conformance/q-d3b6651261",
           "repro": "node.find Item f=0.0"
+        },
+        {
+          "id": "partition/q-8e93df56fe",
+          "repro": "node.find Item f=-0.0"
         }
       ]
     },
