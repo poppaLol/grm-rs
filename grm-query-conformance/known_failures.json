@@ -1,52 +1,6 @@
 {
   "groups": [
     {
-      "cause": "A root equality filter looks 0.0 and -0.0 up as different values",
-      "status": "engine-bug",
-      "wrong_behaviour": "`f=0.0` on the root model does not match a stored -0.0, and `f=-0.0` does not match a stored 0.0, although `!=`, the range operators and `=` in an end filter treat the two zeros as equal. A row can match neither `f=0.0` nor `f!=0.0`.",
-      "rule": "`x=v` and `x!=v` share no row and together are exactly the rows that have `x`. The evaluator compares floats as numbers, so 0.0 equals -0.0.",
-      "confidence": "High that the engine is wrong: it disagrees with itself. Apparent cause: the property index used for the first root `=` filter keys floats by their bit pattern (`ValueKey::FloatBits` in src/backend/graphstore.rs).",
-      "issue": "https://github.com/poppaLol/grm-rs/issues/210",
-      "checks": [
-        {
-          "id": "conformance/q-048727cb56",
-          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=root"
-        },
-        {
-          "id": "conformance/q-85626029a2",
-          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=end"
-        },
-        {
-          "id": "conformance/q-8e93df56fe",
-          "repro": "node.find Item f=-0.0"
-        },
-        {
-          "id": "conformance/q-982e7ac743",
-          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=edge"
-        },
-        {
-          "id": "conformance/q-b7dcb68113",
-          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=root"
-        },
-        {
-          "id": "conformance/q-c76772db12",
-          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=edge"
-        },
-        {
-          "id": "conformance/q-c9a8223d91",
-          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=end"
-        },
-        {
-          "id": "conformance/q-d3b6651261",
-          "repro": "node.find Item f=0.0"
-        },
-        {
-          "id": "partition/q-8e93df56fe",
-          "repro": "node.find Item f=-0.0"
-        }
-      ]
-    },
-    {
       "cause": "Bytes values are ordered by their base64 text, not by their bytes",
       "status": "engine-bug",
       "wrong_behaviour": "Range filters and `order` on a bytes field compare the base64 text, so the bytes 0xfb (`+w==`) and 0xff (`/w==`) come before 0x01 (`AQ==`).",

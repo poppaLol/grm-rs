@@ -579,3 +579,90 @@ fn authored_post_query(name: &str) -> GraphQuery {
         offset: None,
     }
 }
+
+/// `0.0` and `-0.0` are one value to a property lookup, whether it is
+/// answered from the committed property index or from uncommitted writes
+/// (issue #210). The stored value keeps its sign.
+#[tokio::test]
+async fn property_lookup_treats_positive_and_negative_zero_as_equal() -> Result<()> {
+    let backend = InMemoryBackend::new();
+
+    let (positive, negative) = {
+        let mut tx = backend.begin_tx().await?;
+        let positive = tx
+            .create_node(
+                vec!["Reading".to_string()],
+                BTreeMap::from([("level".to_string(), json!(0.0))]),
+            )
+            .await?;
+        let negative = tx
+            .create_node(
+                vec!["Reading".to_string()],
+                BTreeMap::from([("level".to_string(), json!(-0.0))]),
+            )
+            .await?;
+        tx.create_node(
+            vec!["Reading".to_string()],
+            BTreeMap::from([("level".to_string(), json!(1.5))]),
+        )
+        .await?;
+
+        // Uncommitted writes are checked row by row.
+        for zero in [json!(0.0), json!(-0.0)] {
+            let found = tx.find_nodes_by_property("level", &zero).await?;
+            let ids = found.iter().map(|node| node.id).collect::<BTreeSet<_>>();
+            assert_eq!(ids, BTreeSet::from([positive.id, negative.id]));
+        }
+        tx.commit().await?;
+        (positive.id, negative.id)
+    };
+
+    // Committed nodes are looked up in the property index.
+    for zero in [json!(0.0), json!(-0.0)] {
+        let mut tx = backend.begin_tx().await?;
+        let found = tx.find_nodes_by_property("level", &zero).await?;
+        let ids = found.iter().map(|node| node.id).collect::<BTreeSet<_>>();
+        assert_eq!(
+            ids,
+            BTreeSet::from([positive, negative]),
+            "find_nodes_by_property level={zero}"
+        );
+
+        let query = GraphQuery {
+            matches: vec![MatchClause::Node(NodeMatch {
+                var: VarId(0),
+                labels: &["Reading"],
+                id_filter: None,
+                property_filters: vec![PropertyFilter {
+                    key: "level",
+                    op: CompareOp::Eq,
+                    value: zero.clone(),
+                }],
+            })],
+            where_: vec![],
+            ret: Return::Node(VarId(0)),
+            limit: None,
+            offset: None,
+        };
+        let result = tx.execute_graph(&query).await?;
+        let ids = result
+            .rows
+            .iter()
+            .map(|row| row.get_returned(&query).unwrap().as_node().unwrap().id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            ids,
+            BTreeSet::from([positive, negative]),
+            "graph query level={zero}"
+        );
+        tx.commit().await?;
+    }
+
+    let mut tx = backend.begin_tx().await?;
+    let stored = tx.find_node_by_id(negative).await?.unwrap();
+    let level = stored.props["level"].as_f64().unwrap();
+    assert!(level == 0.0 && level.is_sign_negative());
+    tx.commit().await?;
+
+    Ok(())
+}
