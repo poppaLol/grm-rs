@@ -2489,3 +2489,163 @@ async fn generated_grpc_open_refuses_a_workspace_another_session_holds() {
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Issue #190: an end or edge filter picks the paths that match, and the
+/// returned nodes or edges come from those paths. Session `a` links to grm-rs
+/// (45 minutes) and then sygnal (15); session `b` links to grm-rs (60).
+#[tokio::test]
+async fn workspace_traversal_filters_pick_matching_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
+        temp.path(),
+        svc::ServiceSecurityConfig::anonymous_local(),
+    )
+    .into_server();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = svc::GrpcWorkspaceClient::connect(
+        format!("http://{addr}"),
+        "traversal-filter-paths",
+        svc::GrpcWorkspaceMode::Create,
+    )
+    .await
+    .unwrap();
+
+    let field = |name: &str, value_type| grm_rs::FieldSpec {
+        name: name.into(),
+        value_type,
+        required: true,
+    };
+    client
+        .define_node(grm_rs::DefineNodeRequest {
+            name: "WorkSession".into(),
+            id_field: "sessionId".into(),
+            fields: vec![field("label", grm_rs::FieldValueType::String)],
+        })
+        .await
+        .unwrap();
+    client
+        .define_node(grm_rs::DefineNodeRequest {
+            name: "Project".into(),
+            id_field: "projectId".into(),
+            fields: vec![field("name", grm_rs::FieldValueType::String)],
+        })
+        .await
+        .unwrap();
+    client
+        .define_edge(grm_rs::DefineEdgeRequest {
+            name: "WORKED_ON".into(),
+            from_model: "WorkSession".into(),
+            to_model: "Project".into(),
+            id_field: "workedOnId".into(),
+            fields: vec![field("minutes", grm_rs::FieldValueType::Int)],
+        })
+        .await
+        .unwrap();
+
+    let mut node_ids = [0; 4];
+    for (slot, (model, key, value)) in [
+        ("WorkSession", "label", "a"),
+        ("WorkSession", "label", "b"),
+        ("Project", "name", "grm-rs"),
+        ("Project", "name", "sygnal"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        node_ids[slot] = client
+            .create_node(grm_rs::NodeCreateRequest {
+                model: model.into(),
+                props: [(key.to_string(), json!(value))].into_iter().collect(),
+            })
+            .await
+            .unwrap()
+            .id;
+    }
+    let [a, b, grm_rs_project, sygnal] = node_ids;
+    for (from, to, minutes) in [
+        (a, grm_rs_project, 45),
+        (a, sygnal, 15),
+        (b, grm_rs_project, 60),
+    ] {
+        client
+            .create_edge(grm_rs::EdgeCreateRequest {
+                model: "WORKED_ON".into(),
+                from,
+                to,
+                props: [("minutes".to_string(), json!(minutes))]
+                    .into_iter()
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let worked_on = |return_mode| grm_rs::NodeFindRequest {
+        model: "WorkSession".into(),
+        traversals: vec![grm_rs::TraversalStepRequest {
+            direction: grm_rs::TraversalDirection::Out,
+            edge_model: Some("WORKED_ON".into()),
+            end_model: "Project".into(),
+        }],
+        return_mode: Some(return_mode),
+        ..Default::default()
+    };
+    let predicate = |field: &str, op, value| grm_rs::PropertyPredicate {
+        field: field.into(),
+        op,
+        value,
+    };
+    let ids = |nodes: Vec<grm_rs::StoredNode>| nodes.into_iter().map(|n| n.id).collect::<Vec<_>>();
+
+    // `a` reaches sygnal on its second link.
+    let mut root_by_end = worked_on(grm_rs::TraversalReturn::Root);
+    root_by_end.end_predicates = vec![predicate("name", grm_rs::PredicateOp::Eq, json!("sygnal"))];
+    let found = client.find_nodes(root_by_end).await.unwrap();
+    assert_eq!(ids(found.nodes), [a]);
+
+    // grm-rs is first reached by the 45 minute link, then by the 60 one.
+    let mut end_by_edge = worked_on(grm_rs::TraversalReturn::End);
+    end_by_edge.edge_predicates = vec![predicate("minutes", grm_rs::PredicateOp::Ge, json!(60))];
+    let found = client.find_nodes(end_by_edge).await.unwrap();
+    assert_eq!(ids(found.nodes), [grm_rs_project]);
+
+    let mut root_by_edge = worked_on(grm_rs::TraversalReturn::Root);
+    root_by_edge.edge_predicates = vec![predicate("minutes", grm_rs::PredicateOp::Le, json!(15))];
+    let found = client.find_nodes(root_by_edge).await.unwrap();
+    assert_eq!(ids(found.nodes), [a]);
+
+    let mut edge_by_end = worked_on(grm_rs::TraversalReturn::Edge);
+    edge_by_end.end_predicates = vec![predicate("name", grm_rs::PredicateOp::Eq, json!("sygnal"))];
+    let found = client.find_node_results(edge_by_end).await.unwrap();
+    assert!(found.nodes.is_empty());
+    assert_eq!(found.edges.len(), 1);
+    assert_eq!((found.edges[0].from, found.edges[0].to), (a, sygnal));
+
+    // Paging counts the roots that passed the filter.
+    let mut paged = worked_on(grm_rs::TraversalReturn::Root);
+    paged.edge_predicates = vec![predicate("minutes", grm_rs::PredicateOp::Ge, json!(45))];
+    paged.order = vec![grm_rs::OrderSpec {
+        field: "label".into(),
+        direction: grm_rs::OrderDirection::Desc,
+    }];
+    let found = client.find_nodes(paged.clone()).await.unwrap();
+    assert_eq!(ids(found.nodes), [b, a]);
+    paged.offset = Some(1);
+    paged.limit = Some(1);
+    let found = client.find_nodes(paged).await.unwrap();
+    assert_eq!(ids(found.nodes), [a]);
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

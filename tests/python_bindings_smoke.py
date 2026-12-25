@@ -648,6 +648,80 @@ def main() -> None:
         assert reloaded.node_find("User") == []
 
 
+def check_traversal_filters_pick_matching_paths() -> None:
+    """End and edge filters pick matching paths before nodes are returned.
+
+    Session `a` links to grm-rs (45 minutes) and then sygnal (15); session `b`
+    links to grm-rs (60). In each query the returned node's first path is not
+    the matching one (issue #190).
+    """
+    session = Session()
+    session.model_create(
+        "WorkSession", "sessionId", [{"name": "label", "type": "string", "required": True}]
+    )
+    session.model_create(
+        "Project", "projectId", [{"name": "name", "type": "string", "required": True}]
+    )
+    session.link_create(
+        "WORKED_ON",
+        "WorkSession",
+        "Project",
+        "workedOnId",
+        [{"name": "minutes", "type": "int", "required": True}],
+    )
+    a = session.node_create("WorkSession", {"label": "a"})["id"]
+    b = session.node_create("WorkSession", {"label": "b"})["id"]
+    grm_rs_project = session.node_create("Project", {"name": "grm-rs"})["id"]
+    sygnal = session.node_create("Project", {"name": "sygnal"})["id"]
+    session.edge_create("WORKED_ON", a, grm_rs_project, {"minutes": 45})
+    session.edge_create("WORKED_ON", a, sygnal, {"minutes": 15})
+    session.edge_create("WORKED_ON", b, grm_rs_project, {"minutes": 60})
+
+    via = [{"dir": "out", "link": "WORKED_ON", "model": "Project"}]
+
+    def ids(rows: list[dict[str, Any]]) -> list[Any]:
+        return [row["id"] for row in rows]
+
+    roots = session.node_find(
+        "WorkSession", via=via, end_filters={"name": "sygnal"}, return_="root"
+    )
+    assert ids(roots) == [a], roots
+
+    ends = session.node_find(
+        "WorkSession", via=via, edge_filters={"minutes>=": 60}, return_="end"
+    )
+    assert ids(ends) == [grm_rs_project], ends
+
+    roots = session.node_find(
+        "WorkSession", via=via, edge_filters={"minutes<=": 15}, return_="root"
+    )
+    assert ids(roots) == [a], roots
+
+    edges = session.node_find(
+        "WorkSession", via=via, end_filters={"name": "sygnal"}, return_="edge"
+    )
+    assert [(edge["from"], edge["to"]) for edge in edges] == [(a, sygnal)], edges
+
+    paged = session.node_find(
+        "WorkSession",
+        via=via,
+        edge_filters={"minutes>=": 45},
+        return_="root",
+        order="label:desc",
+    )
+    assert ids(paged) == [b, a], paged
+    paged = session.node_find(
+        "WorkSession",
+        via=via,
+        edge_filters={"minutes>=": 45},
+        return_="root",
+        order="label:desc",
+        offset=1,
+        limit=1,
+    )
+    assert ids(paged) == [a], paged
+
+
 def check_failed_autocommit_save(autocommit_format: str) -> None:
     with TemporaryDirectory() as tmpdir:
         path = Path(tmpdir) / "session"
@@ -792,6 +866,7 @@ def check_storage_format_version_option(autocommit_format: str) -> None:
 
 if __name__ == "__main__":
     main()
+    check_traversal_filters_pick_matching_paths()
     check_failed_autocommit_save("json")
     check_failed_autocommit_save("binary")
     check_storage_format_version_option("json")

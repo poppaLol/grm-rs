@@ -3638,3 +3638,149 @@ async fn grpc_mcp_create_mode_can_create_a_storage_format_version_1_workspace() 
         .unwrap()
         .unwrap();
 }
+
+/// Seeds two work sessions and two projects through `grm_batch_write` and
+/// checks traversal filters where the returned node's first path is not the
+/// matching one (issue #190). Session `a` links to grm-rs (45 minutes) and
+/// then sygnal (15); session `b` links to grm-rs (60).
+async fn assert_traversal_filters_pick_matching_paths(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) {
+    let node = |reference: &str, model: &str, key: &str, value: &str| {
+        json!({
+            "op": "node_create",
+            "args": { "ref": reference, "model": model, "props": { key: value } }
+        })
+    };
+    let edge = |from: &str, to: &str, minutes: i64| {
+        json!({
+            "op": "edge_create",
+            "args": {
+                "model": "FILTER_WORKED_ON",
+                "from": from,
+                "to": to,
+                "props": { "minutes": minutes }
+            }
+        })
+    };
+    let seeded = call(
+        client,
+        "grm_batch_write",
+        json!({
+            "atomic": true,
+            "response": "detailed",
+            "ops": [
+                {
+                    "op": "schema_define_node",
+                    "args": {
+                        "name": "FilterSession",
+                        "id_field": "sessionId",
+                        "fields": [{ "name": "label", "type": "string", "required": true }]
+                    }
+                },
+                {
+                    "op": "schema_define_node",
+                    "args": {
+                        "name": "FilterProject",
+                        "id_field": "projectId",
+                        "fields": [{ "name": "name", "type": "string", "required": true }]
+                    }
+                },
+                {
+                    "op": "schema_define_edge",
+                    "args": {
+                        "name": "FILTER_WORKED_ON",
+                        "from_model": "FilterSession",
+                        "to_model": "FilterProject",
+                        "id_field": "workedOnId",
+                        "fields": [{ "name": "minutes", "type": "int", "required": true }]
+                    }
+                },
+                node("a", "FilterSession", "label", "a"),
+                node("b", "FilterSession", "label", "b"),
+                node("grm_rs", "FilterProject", "name", "grm-rs"),
+                node("sygnal", "FilterProject", "name", "sygnal"),
+                edge("a", "grm_rs", 45),
+                edge("a", "sygnal", 15),
+                edge("b", "grm_rs", 60)
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(seeded["applied"], json!(true));
+    let a = seeded["ids"][0]["id"].clone();
+    let b = seeded["ids"][1]["id"].clone();
+    let grm_rs = seeded["ids"][2]["id"].clone();
+    let sygnal = seeded["ids"][3]["id"].clone();
+
+    let find = |extra: Value| {
+        let mut args = json!({
+            "model": "FilterSession",
+            "via": ["out:FILTER_WORKED_ON:FilterProject"]
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        async move { call(client, "grm_node_find", args).await }
+    };
+    let node_ids = |found: &Value| {
+        found["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["id"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // `a` reaches sygnal on its second link.
+    let roots = find(json!({ "end_filters": { "name": "sygnal" }, "return": "root" })).await;
+    assert_eq!(node_ids(&roots), vec![a.clone()]);
+
+    // grm-rs is first reached by the 45 minute link, then by the 60 one.
+    let ends = find(json!({ "edge_filters": { "minutes>=": 60 }, "return": "end" })).await;
+    assert_eq!(node_ids(&ends), vec![grm_rs]);
+
+    let roots = find(json!({ "edge_filters": { "minutes<=": 15 }, "return": "root" })).await;
+    assert_eq!(node_ids(&roots), vec![a.clone()]);
+
+    let edges = find(json!({ "end_filters": { "name": "sygnal" }, "return": "edge" })).await;
+    assert_eq!(edges["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edges["edges"][0]["from"], a);
+    assert_eq!(edges["edges"][0]["to"], sygnal);
+
+    // Paging counts the roots that passed the filter.
+    let paged = find(json!({
+        "edge_filters": { "minutes>=": 45 },
+        "return": "root",
+        "order": "label:desc"
+    }))
+    .await;
+    assert_eq!(node_ids(&paged), vec![b, a.clone()]);
+    let paged = find(json!({
+        "edge_filters": { "minutes>=": 45 },
+        "return": "root",
+        "order": "label:desc",
+        "offset": 1,
+        "limit": 1
+    }))
+    .await;
+    assert_eq!(node_ids(&paged), vec![a]);
+}
+
+#[tokio::test]
+async fn local_mode_traversal_filters_pick_matching_paths() {
+    let client = client(&[]).await;
+    assert_traversal_filters_pick_matching_paths(&client).await;
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn grpc_service_mode_traversal_filters_pick_matching_paths() {
+    let temp = tempdir().unwrap();
+    let (endpoint, service) = grpc_service(temp.path().to_path_buf()).await;
+    let workspace_ref = unique_smoke_id();
+    let client = grpc_mcp_client(&endpoint, &workspace_ref, "create").await;
+    assert_traversal_filters_pick_matching_paths(&client).await;
+    client.cancel().await.unwrap();
+    service.abort();
+}
