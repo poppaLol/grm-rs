@@ -231,8 +231,8 @@ If `GRM_SERVICE_WORKSPACE_MODE` is omitted, the CLI uses `open`.
 
 In this mode, `model.define`, `link.define`, node/edge CRUD, simple find,
 traversal-capable `node.find` for node/root/end/edge results, typed
-`session.explain/profile node.find|edge.find`, `model.list`, `link.list`, and
-`session.describe` use `ExecuteWorkspace`.
+`session.explain/profile node.find|edge.find`, `model.list`, `link.list`,
+`model.show`, `link.show`, and `session.describe` use `ExecuteWorkspace`.
 The CLI also supports `--script <path>` by parsing the file locally and routing
 the supported commands through `ExecuteWorkspace`. Local session file loading,
 transactions, free-form query parity, and import/export remain local-only or

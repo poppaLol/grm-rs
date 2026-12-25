@@ -141,7 +141,7 @@ async fn service_mode_rejects_unknown_field_type_keywords() {
     .await;
     for (section, keyword) in run.sections.iter().zip(["money", "timestamp"]) {
         assert!(
-            section.contains(&format!("unsupported field type '{keyword}'")),
+            section.contains(&format!("invalid field type '{keyword}'")),
             "{section}"
         );
         for expected in ["date", "datetime", "decimal", "duration", "uuid", "bytes"] {
@@ -190,9 +190,9 @@ async fn service_mode_node_create_and_update_write_every_field_type() {
             "ref": typed(PrimitiveKind::Uuid, REF_A),
         })]
     );
-    // The write commands print the stored node too.
+    // The write commands print the stored node too, typed values as their text.
     assert!(
-        run.sections[1].contains(r#"day={"$grm_type":"date","value":"2026-10-09"}"#),
+        run.sections[1].contains("day=2026-10-09"),
         "{}",
         run.sections[1]
     );
@@ -543,13 +543,13 @@ async fn service_mode_unknown_and_missing_write_fields_are_still_reported() {
     let expected = [
         (3, "unknown field 'nope' for model 'Sample'"),
         (4, "missing required field 'day'"),
-        (5, "not found"),
+        (5, "unknown model 'Missing'"),
         (8, "unknown field 'nope' for model 'Sample'"),
         (9, "unknown field 'nope'"),
         (10, "missing required field 'since'"),
         (11, "edge.create requires from=<id>"),
-        (12, "from must be an integer id"),
-        (13, "not found"),
+        (12, "unknown binding 'nobody' for edge.create from"),
+        (13, "unknown link 'MISSING'"),
     ];
     for (index, needle) in expected {
         assert!(

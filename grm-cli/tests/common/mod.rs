@@ -6,6 +6,8 @@
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use grm_service_api as svc;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -18,6 +20,7 @@ pub const LOCAL_PROMPT: &str = "grm(session)> ";
 /// workspaces in a temporary directory.
 pub struct ServiceHarness {
     pub endpoint: String,
+    requests: Arc<AtomicUsize>,
     _temp: tempfile::TempDir,
     shutdown: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
@@ -39,6 +42,15 @@ impl ServiceHarness {
             svc::ServiceSecurityConfig::anonymous_local(),
         )
         .into_server();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let service = tonic::service::interceptor::InterceptedService::new(
+            service,
+            move |request: tonic::Request<()>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(request)
+            },
+        );
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             Server::builder()
@@ -50,32 +62,46 @@ impl ServiceHarness {
         });
         Self {
             endpoint,
+            requests,
             _temp: temp,
             shutdown,
             server,
         }
     }
 
+    /// How many gRPC requests the service has received so far.
+    pub fn request_count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    /// A service-mode `grm session` command on `workspace`, opened with `mode`
+    /// (`create` or `open`), not yet started.
+    pub fn session_command(&self, workspace: &str, mode: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_grm"));
+        command
+            .arg("session")
+            .env("GRM_BACKEND", "grpc")
+            .env("GRM_SERVICE_ENDPOINT", &self.endpoint)
+            .env("GRM_WORKSPACE_REF", workspace)
+            .env("GRM_SERVICE_WORKSPACE_MODE", mode);
+        command
+    }
+
     /// Runs each command in one service-mode `grm session` on `workspace`, opened
     /// with `mode` (`create` or `open`).
     pub async fn run_session(&self, workspace: &str, mode: &str, commands: &[&str]) -> SessionRun {
-        let endpoint = self.endpoint.clone();
-        let workspace = workspace.to_string();
-        let mode = mode.to_string();
-        let input = session_input(commands);
-        let output = tokio::task::spawn_blocking(move || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_grm"));
-            command
-                .arg("session")
-                .env("GRM_BACKEND", "grpc")
-                .env("GRM_SERVICE_ENDPOINT", &endpoint)
-                .env("GRM_WORKSPACE_REF", &workspace)
-                .env("GRM_SERVICE_WORKSPACE_MODE", &mode);
-            run_with_input(command, &input)
-        })
-        .await
-        .unwrap();
+        let output = self
+            .run_raw_session(workspace, mode, session_input(commands))
+            .await;
         session_run(output, SERVICE_PROMPT, commands.len())
+    }
+
+    /// Runs one service-mode `grm session` with `input` as its whole stdin.
+    pub async fn run_raw_session(&self, workspace: &str, mode: &str, input: String) -> Output {
+        let command = self.session_command(workspace, mode);
+        tokio::task::spawn_blocking(move || run_with_input(command, &input))
+            .await
+            .unwrap()
     }
 
     pub async fn stop(self) {
@@ -86,21 +112,26 @@ impl ServiceHarness {
 
 /// Runs each command in one local in-memory `grm session`.
 pub fn run_local_session(commands: &[&str]) -> SessionRun {
+    let output = run_raw_local_session(&session_input(commands));
+    session_run(output, LOCAL_PROMPT, commands.len())
+}
+
+/// Runs one local in-memory `grm session` with `input` as its whole stdin.
+pub fn run_raw_local_session(input: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_grm"));
     command
         .arg("session")
         .env_remove("GRM_BACKEND")
         .env_remove("GRM_SERVICE_ENDPOINT")
         .env_remove("GRM_WORKSPACE_REF");
-    let output = run_with_input(command, &session_input(commands));
-    session_run(output, LOCAL_PROMPT, commands.len())
+    run_with_input(command, input)
 }
 
-fn session_input(commands: &[&str]) -> String {
+pub fn session_input(commands: &[&str]) -> String {
     format!("{}\nsession.exit\n", commands.join("\n"))
 }
 
-fn run_with_input(mut command: Command, input: &str) -> Output {
+pub fn run_with_input(mut command: Command, input: &str) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

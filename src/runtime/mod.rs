@@ -1,6 +1,7 @@
 mod autocommit;
 mod batch;
 mod catalog;
+mod command_input;
 mod durability;
 mod format_migration;
 #[cfg(feature = "neo4j")]
@@ -26,6 +27,11 @@ pub use batch::{
 pub use catalog::{
     RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeSchemaOrigin, RuntimeValueType,
     SessionModelCatalog, parse_required_flag, validate_field_name, validate_model_name,
+};
+pub use command_input::{
+    ensure_binding_available, parse_field_spec, parse_int_id, parse_link_define_args,
+    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
+    unknown_link_error, unknown_model_error,
 };
 pub use durability::DurableOperation;
 pub use format_migration::{
@@ -55,7 +61,10 @@ pub use ops::{
 pub use parser::{
     KeyValueArg, QueryTerm, SessionCommand, parse_command_line, parse_query_terms_from_strs,
 };
-pub use session::{CliSession, SessionCompactSummary, SessionFindResult, SessionState};
+pub use session::{
+    CliSession, SessionCompactSummary, SessionFindResult, SessionState, write_link_show,
+    write_model_show,
+};
 pub use storage_layout::StorageFormat;
 pub use value::{
     PrimitiveKind, compare_typed_value_order, compare_typed_values, parse_typed_value,
