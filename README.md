@@ -307,7 +307,7 @@ docker run -d --name grm-neo4j-test -p 127.0.0.1:17687:7687 \
 NEO4J_URI=127.0.0.1:17687 \
 NEO4J_USER=neo4j \
 NEO4J_PASSWORD=grm-test-throwaway \
-cargo test --workspace --tests -- --ignored
+cargo test --workspace --tests -- --ignored neo4j
 ```
 
 Each test tags what it writes with its own id, so the suite can be repeated on
