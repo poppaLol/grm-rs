@@ -115,6 +115,10 @@ Edge = TypedDict(
 
 
 GraphEntity = Union[Node, Edge]
+# One value of a native query row: a scalar result as its JSON value, a node or
+# a relationship as the dict the other session methods return.
+NativeQueryValue = Union[JsonValue, Node, Edge]
+NativeQueryRow = List[NativeQueryValue]
 
 
 class TraversalStep(TypedDict):
@@ -458,6 +462,10 @@ class Neo4jNativeQueryCapability(Protocol):
         self, query_text: str, params: Optional[JsonObject] = None
     ) -> int: ...
 
+    def execute_query_rows(
+        self, query_text: str, params: Optional[JsonObject] = None
+    ) -> List[NativeQueryRow]: ...
+
 
 @runtime_checkable
 class GraphSession(
@@ -570,6 +578,10 @@ class AsyncNeo4jGraphSession(Protocol):
     async def execute_query(
         self, query_text: str, params: Optional[JsonObject] = None
     ) -> int: ...
+
+    async def execute_query_rows(
+        self, query_text: str, params: Optional[JsonObject] = None
+    ) -> List[NativeQueryRow]: ...
 
     @overload
     async def node_create(

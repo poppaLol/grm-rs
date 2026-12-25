@@ -55,6 +55,8 @@ where
     rollback_discards_writes_updates_and_deletes(backend.clone(), &config).await?;
     execute_graph_row_shape(backend.clone(), &config).await?;
     traversal_query_returning_node_and_relationship(backend.clone(), &config).await?;
+    stored_property_values_round_trip(backend.clone(), &config).await?;
+    native_query_value_fidelity(backend.clone(), &config).await?;
     native_query_behavior(backend, &config).await?;
     Ok(())
 }
@@ -418,6 +420,385 @@ where
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Every value a backend accepts as a property reads back as the value that
+/// was written, with its JSON type, through each read path.
+async fn stored_property_values_round_trip<B>(
+    backend: B,
+    config: &BackendBehaviorConfig,
+) -> Result<()>
+where
+    B: GraphBackend + Clone,
+{
+    let smoke_id = unique_smoke_id();
+    // Integers from -16 to -1 are left out: the Neo4j driver (neo4rs 0.8.0)
+    // reads them back as 240 to 255.
+    let written = props([
+        ("text", json!("Zo\u{eb} \u{2603} \"quoted\"")),
+        ("empty_text", json!("")),
+        ("zero", json!(0)),
+        ("int_127", json!(127)),
+        ("int_128", json!(128)),
+        ("int_240", json!(240)),
+        ("int_255", json!(255)),
+        ("int_minus_17", json!(-17)),
+        ("int_minus_129", json!(-129)),
+        ("int_max", json!(i64::MAX)),
+        ("int_min", json!(i64::MIN)),
+        ("whole_float", json!(1.0)),
+        ("negative_float", json!(-0.5)),
+        ("large_float", json!(1e300)),
+        ("yes", json!(true)),
+        ("no", json!(false)),
+    ]);
+    let mut node_props = written.clone();
+    node_props.insert("smoke_id".to_string(), json!(smoke_id.clone()));
+    node_props.insert(BEHAVIOR_RUN_ID_PROP.to_string(), json!(config.run_id));
+
+    let assert_written = |what: &str, actual: &BTreeMap<String, Value>| {
+        for (key, expected) in &written {
+            assert_eq!(actual.get(key), Some(expected), "{what}: property '{key}'");
+        }
+    };
+
+    let mut tx = backend.begin_tx().await?;
+    let start = tx
+        .create_node(
+            vec!["GrmBehaviorValueStart".to_string()],
+            props_with_run(config, []),
+        )
+        .await?;
+    let node = tx
+        .create_node(vec!["GrmBehaviorValue".to_string()], node_props.clone())
+        .await?;
+    assert_written("created node", &node.props);
+    let rel = tx
+        .create_relationship(start.id, node.id, "GRM_BEHAVIOR_VALUE", written.clone())
+        .await?;
+    assert_written("created relationship", &rel.props);
+    tx.commit().await?;
+
+    let mut tx = backend.begin_tx().await?;
+    let by_id = tx.find_node_by_id(node.id).await?.expect("node by id");
+    assert_written("node by id", &by_id.props);
+    let by_property = tx
+        .find_nodes_by_property("smoke_id", &json!(smoke_id))
+        .await?;
+    assert_eq!(by_property.len(), 1);
+    assert_written("node by property", &by_property[0].props);
+    let outgoing = tx.outgoing(start.id, Some("GRM_BEHAVIOR_VALUE")).await?;
+    assert_eq!(outgoing.len(), 1);
+    assert_written("outgoing relationship", &outgoing[0].0.props);
+    assert_written("outgoing node", &outgoing[0].1.props);
+
+    let (root_var, rel_var, end_var) = (VarId(0), VarId(1), VarId(2));
+    let query = GraphQuery {
+        matches: vec![
+            MatchClause::Node(NodeMatch {
+                var: root_var,
+                labels: &["GrmBehaviorValueStart"],
+                id_filter: None,
+                property_filters: vec![PropertyFilter {
+                    key: BEHAVIOR_RUN_ID_PROP,
+                    op: CompareOp::Eq,
+                    value: json!(config.run_id),
+                }],
+            }),
+            MatchClause::Hop(HopMatch {
+                start: root_var,
+                rel_type: Some("GRM_BEHAVIOR_VALUE"),
+                rel_var,
+                dir: Direction::Out,
+                end: end_var,
+                end_labels: &["GrmBehaviorValue"],
+            }),
+        ],
+        where_: vec![],
+        ret: Return::Node(end_var),
+        limit: None,
+        offset: None,
+    };
+    let result = tx.execute_graph(&query).await?;
+    let row = result
+        .rows
+        .iter()
+        .find(|row| matches!(row.get(&end_var), Some(KernelValue::Node(found)) if found.id == node.id))
+        .expect("graph query row for the value node");
+    match (row.get(&rel_var), row.get(&end_var)) {
+        (Some(KernelValue::Rel(found_rel)), Some(KernelValue::Node(found_node))) => {
+            assert_written("graph query relationship", &found_rel.props);
+            assert_written("graph query node", &found_node.props);
+        }
+        other => panic!("expected a relationship and a node, got {other:?}"),
+    }
+    tx.commit().await
+}
+
+/// A backend with native queries returns each native value without dropping
+/// what it carries, and reads it the same from a query result, from a stored
+/// property, and from inside an entity.
+async fn native_query_value_fidelity<B>(backend: B, config: &BackendBehaviorConfig) -> Result<()>
+where
+    B: GraphBackend + Clone,
+{
+    if !matches!(config.native_query, NativeQueryExpectation::Supported) {
+        return Ok(());
+    }
+    let smoke_id = unique_smoke_id();
+    let params = json!({ "run_id": config.run_id, "smoke_id": smoke_id });
+
+    // (property name, Cypher expression, expected value)
+    let cases = [
+        // A time keeps its offset.
+        ("time_utc", "time('03:04:05Z')", json!("03:04:05+00:00")),
+        (
+            "time_east",
+            "time('03:04:05.123+01:00')",
+            json!("03:04:05.123+01:00"),
+        ),
+        (
+            "time_west",
+            "time('03:04:05-08:30')",
+            json!("03:04:05-08:30"),
+        ),
+        // A datetime in a named zone keeps the zone as well as the offset.
+        (
+            "zoned_summer",
+            "datetime('2024-06-01T03:04:05[Europe/London]')",
+            json!("2024-06-01T03:04:05+01:00[Europe/London]"),
+        ),
+        (
+            "zoned_winter",
+            "datetime('2024-01-01T03:04:05.5[Europe/London]')",
+            json!("2024-01-01T03:04:05.500+00:00[Europe/London]"),
+        ),
+        // The temporal kinds that were already complete stay as they were.
+        (
+            "datetime_offset",
+            "datetime('2024-06-01T03:04:05.123456789+02:00')",
+            json!("2024-06-01T03:04:05.123456789+02:00"),
+        ),
+        (
+            "datetime_utc",
+            "datetime('2024-06-01T03:04:05Z')",
+            json!("2024-06-01T03:04:05+00:00"),
+        ),
+        (
+            "local_datetime",
+            "localdatetime('2024-06-01T03:04:05')",
+            json!("2024-06-01T03:04:05"),
+        ),
+        (
+            "local_time",
+            "localtime('03:04:05.5')",
+            json!("03:04:05.500"),
+        ),
+        ("day", "date('2024-06-01')", json!("2024-06-01")),
+        ("int_list", "[1, 2, 300]", json!([1, 2, 300])),
+        ("text_list", "['a', 'b']", json!(["a", "b"])),
+        ("float_list", "[1.0, 2.5]", json!([1.0, 2.5])),
+    ];
+
+    let scalar = |text: String| {
+        let backend = backend.clone();
+        let params = params.clone();
+        async move {
+            let result = backend.execute_query(&text, params).await?;
+            assert_eq!(result.rows.len(), 1, "{text}");
+            let mut values = result.rows.into_iter().next().unwrap().values.into_values();
+            match (values.next(), values.next()) {
+                (Some(KernelValue::Scalar(value)), None) => Ok::<_, GrmError>(value),
+                other => panic!("{text}: expected one scalar, got {other:?}"),
+            }
+        }
+    };
+
+    // As a query result.
+    for (name, expression, expected) in &cases {
+        assert_eq!(
+            &scalar(format!("RETURN {expression} AS v")).await?,
+            expected,
+            "query result {name}: {expression}"
+        );
+    }
+    // Inside a list and a map.
+    assert_eq!(
+        scalar("RETURN [time('03:04:05+01:00'), {at: datetime('2024-06-01T03:04:05[Europe/London]')}, null] AS v".to_string()).await?,
+        json!(["03:04:05+01:00", { "at": "2024-06-01T03:04:05+01:00[Europe/London]" }, null])
+    );
+
+    // As stored properties, on a node and on a relationship.
+    let assignments = cases
+        .iter()
+        .map(|(name, expression, _)| format!("{name}: {expression}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    backend
+        .execute_query(
+            &format!(
+                "CREATE (a:GrmBehaviorNativeValue {{{run}: $run_id, smoke_id: $smoke_id, name: 'a', {assignments}}})\
+                 -[:GRM_BEHAVIOR_NATIVE_VALUE {{{run}: $run_id, {assignments}}}]->\
+                 (b:GrmBehaviorNativeValue {{{run}: $run_id, smoke_id: $smoke_id, name: 'b'}})",
+                run = BEHAVIOR_RUN_ID_PROP
+            ),
+            params.clone(),
+        )
+        .await?;
+    let assert_cases = |what: &str, actual: &dyn Fn(&str) -> Option<Value>| {
+        for (name, expression, expected) in &cases {
+            assert_eq!(
+                actual(name).as_ref(),
+                Some(expected),
+                "{what} {name}: {expression}"
+            );
+        }
+    };
+
+    let mut tx = backend.begin_tx().await?;
+    let stored = tx
+        .find_nodes_by_property("smoke_id", &json!(smoke_id))
+        .await?;
+    let node_a = stored
+        .iter()
+        .find(|node| node.props.get("name") == Some(&json!("a")))
+        .expect("stored node a");
+    let node_b = stored
+        .iter()
+        .find(|node| node.props.get("name") == Some(&json!("b")))
+        .expect("stored node b");
+    assert_cases("stored node property", &|name| {
+        node_a.props.get(name).cloned()
+    });
+    let outgoing = tx
+        .outgoing(node_a.id, Some("GRM_BEHAVIOR_NATIVE_VALUE"))
+        .await?;
+    assert_eq!(outgoing.len(), 1);
+    let stored_rel = &outgoing[0].0;
+    assert_cases("stored relationship property", &|name| {
+        stored_rel.props.get(name).cloned()
+    });
+    tx.commit().await?;
+
+    let match_a = "MATCH (a:GrmBehaviorNativeValue {smoke_id: $smoke_id, name: 'a'})";
+    for (name, expression, expected) in &cases {
+        assert_eq!(
+            &scalar(format!("{match_a} RETURN a.{name} AS v")).await?,
+            expected,
+            "property read by a query {name}: {expression}"
+        );
+    }
+    let property_map = scalar(format!("{match_a} RETURN properties(a) AS v")).await?;
+    assert_cases("properties() map", &|name| property_map.get(name).cloned());
+
+    // A node or relationship inside a list or map keeps its identity as well
+    // as its properties.
+    let nested = scalar(format!(
+        "{match_a}-[x]->(b) RETURN {{nodes: [a, b], rel: x}} AS v"
+    ))
+    .await?;
+    assert_eq!(nested["nodes"][0]["id"], json!(node_a.id));
+    assert_eq!(
+        nested["nodes"][0]["labels"],
+        json!(["GrmBehaviorNativeValue"])
+    );
+    assert_cases("nested node property", &|name| {
+        nested["nodes"][0]["props"].get(name).cloned()
+    });
+    assert_eq!(nested["nodes"][1]["id"], json!(node_b.id));
+    assert_eq!(nested["nodes"][1]["props"]["name"], json!("b"));
+    assert_eq!(nested["rel"]["id"], json!(stored_rel.id));
+    assert_eq!(nested["rel"]["type"], json!("GRM_BEHAVIOR_NATIVE_VALUE"));
+    assert_eq!(nested["rel"]["from"], json!(node_a.id));
+    assert_eq!(nested["rel"]["to"], json!(node_b.id));
+    assert_cases("nested relationship property", &|name| {
+        nested["rel"]["props"].get(name).cloned()
+    });
+
+    // A path keeps every node and relationship it walks, in order, and each
+    // relationship keeps its own direction whichever way it is walked.
+    for (text, walk) in [
+        (
+            "MATCH p = (a:GrmBehaviorNativeValue {smoke_id: $smoke_id, name: 'a'})-[]->(b) RETURN p"
+                .to_string(),
+            [node_a.id, node_b.id],
+        ),
+        (
+            "MATCH p = (b:GrmBehaviorNativeValue {smoke_id: $smoke_id, name: 'b'})<-[]-(a) RETURN p"
+                .to_string(),
+            [node_b.id, node_a.id],
+        ),
+    ] {
+        let path = scalar(text.clone()).await?;
+        let nodes = path["nodes"].as_array().expect("path nodes");
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(walk[0]), json!(walk[1])],
+            "{text}"
+        );
+        for node in nodes {
+            assert_eq!(node["labels"], json!(["GrmBehaviorNativeValue"]), "{text}");
+            let expected = if node["id"] == json!(node_a.id) {
+                "a"
+            } else {
+                "b"
+            };
+            assert_eq!(node["props"]["name"], json!(expected), "{text}");
+        }
+        let rels = path["relationships"]
+            .as_array()
+            .expect("path relationships");
+        assert_eq!(rels.len(), 1, "{text}");
+        assert_eq!(rels[0]["id"], json!(stored_rel.id), "{text}");
+        assert_eq!(
+            rels[0]["type"],
+            json!("GRM_BEHAVIOR_NATIVE_VALUE"),
+            "{text}"
+        );
+        assert_eq!(rels[0]["from"], json!(node_a.id), "{text}");
+        assert_eq!(rels[0]["to"], json!(node_b.id), "{text}");
+        assert_cases("path relationship property", &|name| {
+            rels[0]["props"].get(name).cloned()
+        });
+    }
+    // A value with no mapping is an error that names the kind: as a stored
+    // property, as a result and inside a list.
+    backend
+        .execute_query(
+            &format!(
+                "CREATE (:GrmBehaviorNativePoint {{{run}: $run_id, point_smoke_id: $smoke_id, place: point({{x: 1.0, y: 2.0}})}})",
+                run = BEHAVIOR_RUN_ID_PROP
+            ),
+            params.clone(),
+        )
+        .await?;
+    let mut tx = backend.begin_tx().await?;
+    let err = tx
+        .find_nodes_by_property("point_smoke_id", &json!(smoke_id))
+        .await
+        .expect_err("a point property has no mapping");
+    assert!(
+        matches!(&err, GrmError::Mapping(message) if message.contains("point values are not supported")),
+        "{err:?}"
+    );
+    tx.rollback().await?;
+    for text in [
+        "RETURN point({x: 1.0, y: 2.0}) AS place",
+        "RETURN [point({x: 1.0, y: 2.0, z: 3.0})] AS place",
+    ] {
+        let err = backend
+            .execute_query(text, json!({}))
+            .await
+            .expect_err("a point has no mapping");
+        assert!(
+            matches!(&err, GrmError::Mapping(message) if message.contains("'place'") && message.contains("point")),
+            "{text}: {err:?}"
+        );
     }
     Ok(())
 }

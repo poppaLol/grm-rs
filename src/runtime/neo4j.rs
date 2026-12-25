@@ -954,6 +954,13 @@ fn decode_props(props: &mut BTreeMap<String, Value>, fields: &[RuntimeField]) ->
                         field.value_type.keyword()
                     ))
                 })?;
+                // A native Neo4j datetime in a named zone reads as
+                // `<RFC 3339>[<zone>]`. A GRM datetime is an instant, so the
+                // zone name is not part of it.
+                let raw = match field.value_type {
+                    RuntimeValueType::DateTime => without_zone_name(raw),
+                    _ => raw,
+                };
                 parse_typed_value(PrimitiveKind::from(field.value_type), raw)?
             }
         };
@@ -962,9 +969,38 @@ fn decode_props(props: &mut BTreeMap<String, Value>, fields: &[RuntimeField]) ->
     Ok(())
 }
 
+fn without_zone_name(raw: &str) -> &str {
+    match raw.strip_suffix(']').and_then(|rest| rest.rsplit_once('[')) {
+        Some((datetime, zone)) if !zone.is_empty() => datetime,
+        _ => raw,
+    }
+}
+
 #[cfg(test)]
 mod primitive_support_tests {
     use super::*;
+
+    #[test]
+    fn native_zoned_datetime_decodes_to_the_same_instant_as_its_offset_form() {
+        let fields = vec![RuntimeField {
+            name: "seen_at".into(),
+            value_type: RuntimeValueType::DateTime,
+            required: true,
+        }];
+        let expected = parse_typed_value(PrimitiveKind::DateTime, "2024-06-01T02:04:05Z").unwrap();
+        for stored in [
+            "2024-06-01T03:04:05+01:00",
+            "2024-06-01T03:04:05+01:00[Europe/London]",
+        ] {
+            let mut props = BTreeMap::from([("seen_at".into(), json!(stored))]);
+            decode_props(&mut props, &fields).unwrap();
+            assert_eq!(props["seen_at"], expected, "{stored}");
+        }
+        for stored in ["2024-06-01T03:04:05+01:00[]", "[Europe/London]"] {
+            let mut props = BTreeMap::from([("seen_at".into(), json!(stored))]);
+            assert!(decode_props(&mut props, &fields).is_err(), "{stored}");
+        }
+    }
 
     #[test]
     fn extended_soml_primitives_encode_to_scalars_and_decode_to_tagged_values() {

@@ -12,8 +12,8 @@ use grm_rs::{
     neo4j_edge_update, neo4j_node_create, neo4j_node_delete, neo4j_node_find, neo4j_node_update,
     Autocommit, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat, DurableOperation,
     EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
-    ExplainRequest, FieldSpec, FieldValueType, GraphClient, MigrationOperator, Neo4jBackend,
-    Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
+    ExplainRequest, FieldSpec, FieldValueType, GraphClient, KernelValue, MigrationOperator,
+    Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
     NodeUpdateRequest, OrderDirection, OrderSpec, PredicateOp, ProfileRequest, PropertyPredicate,
     QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
     RuntimeResponse, RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState,
@@ -1172,6 +1172,29 @@ impl PyNeo4jSession {
         Ok(result.rows.len())
     }
 
+    /// Run a native query and return its rows, each a list of the row's
+    /// values: a scalar as its Python value, a node or relationship as the
+    /// dict the other session methods return.
+    #[pyo3(signature = (query_text, params=None))]
+    fn execute_query_rows(
+        &self,
+        py: Python<'_>,
+        query_text: &str,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyObject> {
+        let params = py_dict_to_json_object(params)?;
+        let result = block_on(py, self.client.backend().execute_query(query_text, params))?;
+        let rows = PyList::empty_bound(py);
+        for row in &result.rows {
+            let values = PyList::empty_bound(py);
+            for value in row.values.values() {
+                values.append(kernel_value_to_py(py, value)?)?;
+            }
+            rows.append(values)?;
+        }
+        Ok(rows.into())
+    }
+
     fn model_create(
         &mut self,
         name: &str,
@@ -1954,6 +1977,28 @@ fn runtime_field_to_py(py: Python<'_>, field: &RuntimeField) -> PyResult<PyObjec
     dict.set_item("type", field.value_type.keyword())?;
     dict.set_item("required", field.required)?;
     Ok(dict.into())
+}
+
+fn kernel_value_to_py(py: Python<'_>, value: &KernelValue) -> PyResult<PyObject> {
+    match value {
+        KernelValue::Scalar(value) => json_value_to_py(py, value),
+        KernelValue::Node(node) => {
+            let dict = PyDict::new_bound(py);
+            dict.set_item("id", node.id)?;
+            dict.set_item("labels", node.labels.clone())?;
+            dict.set_item("props", json_object_to_py(py, &node.props)?)?;
+            Ok(dict.into())
+        }
+        KernelValue::Rel(rel) => {
+            let dict = PyDict::new_bound(py);
+            dict.set_item("id", rel.id)?;
+            dict.set_item("type", &rel.ty)?;
+            dict.set_item("from", rel.from)?;
+            dict.set_item("to", rel.to)?;
+            dict.set_item("props", json_object_to_py(py, &rel.props)?)?;
+            Ok(dict.into())
+        }
+    }
 }
 
 fn stored_node_to_py(py: Python<'_>, node: &StoredNode) -> PyResult<PyObject> {

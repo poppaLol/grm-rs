@@ -102,7 +102,8 @@ edge, while structured runtime requests remain the operation contract.
 `WorkspaceGraphSession` adds traversal and explain/profile capabilities.
 Its `WorkspaceBatchCapability` also adds non-atomic batching; the portable
 `GraphSession.batch()` signature deliberately does not accept `atomic=False`.
-`Neo4jGraphSession` adds native `execute_query`; native Cypher is intentionally
+`Neo4jGraphSession` adds native `execute_query` (row count) and
+`execute_query_rows` (the rows' values); native Cypher is intentionally
 outside the portable contract.
 
 Neo4j schema memory remains GRM-owned session/catalog state and is not written

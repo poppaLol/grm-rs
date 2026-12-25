@@ -19,6 +19,7 @@ from .typing import (
     IdType,
     JsonObject,
     LinkModelDescription,
+    NativeQueryRow,
     Node,
     NodeModelDescription,
     ProfileResult,
@@ -522,3 +523,11 @@ class Neo4jSession(_SyncGraphAdapter):
         self, query_text: str, params: Optional[JsonObject] = None
     ) -> int:
         return cast(int, self._native.execute_query(query_text, params))
+
+    def execute_query_rows(
+        self, query_text: str, params: Optional[JsonObject] = None
+    ) -> List[NativeQueryRow]:
+        return cast(
+            List[NativeQueryRow],
+            self._native.execute_query_rows(query_text, params),
+        )
