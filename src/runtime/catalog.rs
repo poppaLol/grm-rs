@@ -86,6 +86,32 @@ pub struct RuntimeField {
     pub required: bool,
 }
 
+impl RuntimeField {
+    /// Parses the text a user typed for this field with its declared type. Text
+    /// that does not parse is rejected with the field, its owner, the expected
+    /// type and the reason. `role` is `field` for a written value and
+    /// `predicate field` for a filter; `owner_kind` is `model` or `link`.
+    pub fn parse_text(
+        &self,
+        raw: &str,
+        role: &str,
+        owner_kind: &str,
+        owner_name: &str,
+    ) -> Result<Value> {
+        self.value_type.parse_value(raw).map_err(|error| {
+            let detail = match error {
+                GrmError::Constraint(detail) => detail,
+                other => other.to_string(),
+            };
+            GrmError::Constraint(format!(
+                "{role} '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
+                self.name,
+                self.value_type.keyword(),
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSchemaOrigin {
@@ -177,7 +203,7 @@ impl RuntimeNodeModel {
         for field in &self.fields {
             match raw_values.get(&field.name) {
                 Some(value) => {
-                    let parsed = field.value_type.parse_value(value)?;
+                    let parsed = field.parse_text(value, "field", "model", &self.name)?;
                     props.insert(field.name.clone(), parsed);
                 }
                 None if field.required => {
@@ -191,6 +217,15 @@ impl RuntimeNodeModel {
         }
 
         Ok(props)
+    }
+
+    /// Types the `key=value` text of an update from the declared field types.
+    /// Only declared fields can be assigned: the id is not one of them.
+    pub fn validate_update_input(
+        &self,
+        raw_values: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Value>> {
+        update_input_for_fields("model", &self.name, &self.fields, raw_values)
     }
 
     pub fn validate_instance_props(
@@ -266,7 +301,7 @@ impl RuntimeRelModel {
         for field in &self.fields {
             match raw_values.get(&field.name) {
                 Some(value) => {
-                    let parsed = field.value_type.parse_value(value)?;
+                    let parsed = field.parse_text(value, "field", "link", &self.name)?;
                     props.insert(field.name.clone(), parsed);
                 }
                 None if field.required => {
@@ -282,12 +317,42 @@ impl RuntimeRelModel {
         Ok(props)
     }
 
+    /// Types the `key=value` text of an update from the declared field types.
+    /// Only declared fields can be assigned: the id and the endpoints are not.
+    pub fn validate_update_input(
+        &self,
+        raw_values: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Value>> {
+        update_input_for_fields("link", &self.name, &self.fields, raw_values)
+    }
+
     pub fn validate_instance_props(
         &self,
         values: &BTreeMap<String, Value>,
     ) -> Result<BTreeMap<String, Value>> {
         validate_props_for_fields("relationship model", &self.name, &self.fields, values)
     }
+}
+
+fn update_input_for_fields(
+    kind: &str,
+    owner_name: &str,
+    fields: &[RuntimeField],
+    raw_values: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>> {
+    let mut props = BTreeMap::new();
+    for (key, raw) in raw_values {
+        let Some(field) = fields.iter().find(|field| field.name == *key) else {
+            return Err(GrmError::Constraint(format!(
+                "unknown field '{key}' for {kind} '{owner_name}'"
+            )));
+        };
+        props.insert(
+            key.clone(),
+            field.parse_text(raw, "field", kind, owner_name)?,
+        );
+    }
+    Ok(props)
 }
 
 fn validate_props_for_fields(

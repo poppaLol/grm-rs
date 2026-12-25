@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
+use super::command_input::{
+    ensure_binding_available, field_spec_from_runtime, parse_int_id, parse_link_define_args,
+    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
+    unknown_link_error, unknown_model_error,
+};
 use super::format_migration::{MigrationOperator, StorageCounts, WorkspaceCreateOptions};
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
 use super::{DurabilityFormat, DurableOperation};
@@ -26,14 +31,14 @@ use crate::runtime::durability;
 use crate::runtime::{
     AdminRequest, BatchRequest, DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest,
     EdgeDeleteRequest, EdgeFindRequest, EdgeRequest, EdgeResponse, EdgeUpdateRequest,
-    ExplainRequest, FieldSpec, FieldValueType, NodeCreateRequest, NodeDeleteRequest,
-    NodeFindRequest, NodeRequest, NodeResponse, NodeUpdateRequest, OrderDirection, PredicateOp,
-    ProfileRequest, PropertyPredicate, QueryRequest, RuntimeBatchResponse, RuntimeDelete,
-    RuntimeDispatchOutcome, RuntimeEdgeDeleteOutcome, RuntimeEdgeFindResponse, RuntimeEdgeOutcome,
-    RuntimeModelCount, RuntimeNodeDeleteOutcome, RuntimeNodeFindResponse, RuntimeNodeOutcome,
-    RuntimeOperationOutcome, RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse,
-    RuntimeSummaryResponse, SchemaRequest, SchemaResponse, TraversalDirection, TraversalReturn,
-    compare_typed_value_order, compare_typed_values, validate_value_for_kind,
+    ExplainRequest, FieldSpec, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeRequest,
+    NodeResponse, NodeUpdateRequest, OrderDirection, PredicateOp, ProfileRequest,
+    PropertyPredicate, QueryRequest, RuntimeBatchResponse, RuntimeDelete, RuntimeDispatchOutcome,
+    RuntimeEdgeDeleteOutcome, RuntimeEdgeFindResponse, RuntimeEdgeOutcome, RuntimeModelCount,
+    RuntimeNodeDeleteOutcome, RuntimeNodeFindResponse, RuntimeNodeOutcome, RuntimeOperationOutcome,
+    RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse, RuntimeSummaryResponse,
+    SchemaRequest, SchemaResponse, TraversalDirection, TraversalReturn, compare_typed_value_order,
+    compare_typed_values, typed_value_payload, validate_value_for_kind,
 };
 use crate::runtime::{KeyValueArg, QueryTerm, SessionCommand, parse_command_line};
 use crate::runtime::{parse_required_flag, validate_field_name, validate_model_name};
@@ -1302,7 +1307,7 @@ impl SessionState {
             .get_node_model(model_name)
             .ok_or(crate::GrmError::NotFound)?;
         let raw_id = self.parse_backend_id(id, self.node_id_type(), "node id")?;
-        let props = self.parse_model_filters(raw_values, model)?;
+        let props = model.validate_update_input(raw_values)?;
 
         let mut tx = self.client.transaction().await?;
         let existing =
@@ -1393,7 +1398,7 @@ impl SessionState {
             .get_rel_model(model_name)
             .ok_or(crate::GrmError::NotFound)?;
         let raw_id = self.parse_backend_id(id, self.rel_id_type(), "edge id")?;
-        let props = self.parse_rel_filters(raw_values, model)?;
+        let props = model.validate_update_input(raw_values)?;
 
         let existing = self
             .find_relationships(
@@ -2579,29 +2584,6 @@ impl SessionState {
         Ok(parsed)
     }
 
-    fn parse_model_filters(
-        &self,
-        filters: &BTreeMap<String, String>,
-        model: &RuntimeNodeModel,
-    ) -> Result<BTreeMap<String, Value>> {
-        let mut parsed = BTreeMap::new();
-        for (key, raw) in filters {
-            if key == "id" || key == &model.id_field_name {
-                continue;
-            }
-
-            let Some(field) = model.field(key) else {
-                return Err(crate::GrmError::Constraint(format!(
-                    "unknown field '{}' for model '{}'",
-                    key, model.name
-                )));
-            };
-
-            parsed.insert(key.clone(), field.value_type.parse_value(raw)?);
-        }
-        Ok(parsed)
-    }
-
     fn parse_rel_predicates(
         &self,
         predicates: &[SessionPredicate],
@@ -2624,29 +2606,6 @@ impl SessionState {
                 &model.name,
             )?;
             parsed.push((predicate.field.clone(), predicate.op, value));
-        }
-        Ok(parsed)
-    }
-
-    fn parse_rel_filters(
-        &self,
-        filters: &BTreeMap<String, String>,
-        model: &RuntimeRelModel,
-    ) -> Result<BTreeMap<String, Value>> {
-        let mut parsed = BTreeMap::new();
-        for (key, raw) in filters {
-            if key == "id" || key == &model.id_field_name || key == "from" || key == "to" {
-                continue;
-            }
-
-            let Some(field) = model.field(key) else {
-                return Err(crate::GrmError::Constraint(format!(
-                    "unknown field '{}' for link '{}'",
-                    key, model.name
-                )));
-            };
-
-            parsed.insert(key.clone(), field.value_type.parse_value(raw)?);
         }
         Ok(parsed)
     }
@@ -2812,10 +2771,7 @@ impl SessionState {
         subject: &str,
     ) -> Result<i64> {
         match id_type {
-            crate::BackendIdType::Int64 => raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| crate::GrmError::Constraint(format!("{subject} must be an int id"))),
+            crate::BackendIdType::Int64 => parse_int_id(raw, subject),
             crate::BackendIdType::Uuid => Err(crate::GrmError::NotSupported(
                 "uuid runtime session ids are not supported by this backend yet",
             )),
@@ -3495,6 +3451,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 if let Some(binding) = &binding {
                     self.ensure_binding_available(binding)?;
                 }
+                self.require_model(&model_name)?;
                 let created = self
                     .handle_node_create_parsed(&model_name, &assignments)
                     .await?;
@@ -3503,18 +3460,23 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 }
             }
             SessionCommand::NodeFind { model_name, terms } => {
+                self.require_model(&model_name)?;
                 self.handle_node_find_parsed(&model_name, &terms).await?
             }
             SessionCommand::SessionExplainNodeFind {
                 model_name,
                 terms,
                 verbose,
-            } => self.handle_session_explain_node_find(&model_name, &terms, verbose)?,
+            } => {
+                self.require_model(&model_name)?;
+                self.handle_session_explain_node_find(&model_name, &terms, verbose)?
+            }
             SessionCommand::SessionProfileNodeFind {
                 model_name,
                 terms,
                 verbose,
             } => {
+                self.require_model(&model_name)?;
                 self.handle_session_profile_node_find(&model_name, &terms, verbose)
                     .await?
             }
@@ -3523,41 +3485,53 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 id,
                 assignments,
             } => {
+                self.require_model(&model_name)?;
                 self.handle_node_update_parsed(&model_name, &id, &assignments)
                     .await?
             }
             SessionCommand::NodeDelete { model_name, id } => {
+                self.require_model(&model_name)?;
                 self.handle_node_delete_parsed(&model_name, &id).await?
             }
             SessionCommand::EdgeCreate {
                 model_name,
                 assignments,
             } => {
+                self.require_link(&model_name)?;
                 self.handle_edge_create_parsed(&model_name, &assignments)
                     .await?
             }
             SessionCommand::EdgeFind { model_name, terms } => {
+                self.require_link(&model_name)?;
                 self.handle_edge_find_parsed(&model_name, &terms)?
             }
             SessionCommand::SessionExplainEdgeFind {
                 model_name,
                 terms,
                 verbose,
-            } => self.handle_session_explain_edge_find(&model_name, &terms, verbose)?,
+            } => {
+                self.require_link(&model_name)?;
+                self.handle_session_explain_edge_find(&model_name, &terms, verbose)?
+            }
             SessionCommand::SessionProfileEdgeFind {
                 model_name,
                 terms,
                 verbose,
-            } => self.handle_session_profile_edge_find(&model_name, &terms, verbose)?,
+            } => {
+                self.require_link(&model_name)?;
+                self.handle_session_profile_edge_find(&model_name, &terms, verbose)?
+            }
             SessionCommand::EdgeUpdate {
                 model_name,
                 id,
                 assignments,
             } => {
+                self.require_link(&model_name)?;
                 self.handle_edge_update_parsed(&model_name, &id, &assignments)
                     .await?
             }
             SessionCommand::EdgeDelete { model_name, id } => {
+                self.require_link(&model_name)?;
                 self.handle_edge_delete_parsed(&model_name, &id).await?
             }
             SessionCommand::SessionSave { args } => {
@@ -3585,6 +3559,22 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
 
         Ok(false)
+    }
+
+    /// Rejects a command on a node model this session does not define, naming it.
+    fn require_model(&self, name: &str) -> Result<()> {
+        match self.state.model(name) {
+            Some(_) => Ok(()),
+            None => Err(unknown_model_error(name)),
+        }
+    }
+
+    /// Rejects a command on a link this session does not define, naming it.
+    fn require_link(&self, name: &str) -> Result<()> {
+        match self.state.rel_model(name) {
+            Some(_) => Ok(()),
+            None => Err(unknown_link_error(name)),
+        }
     }
 
     fn write_prompt(&mut self) -> Result<()> {
@@ -3767,135 +3757,22 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         if self.output_mode == SessionOutputMode::Script {
             return Ok(());
         }
-        let Some(model) = self.state.model(name) else {
-            writeln!(self.writer, "Model '{name}' not found.")?;
-            return Ok(());
-        };
-
-        writeln!(self.writer, "Model: {}", model.name)?;
-        writeln!(self.writer, "Label: {}", model.label)?;
-        writeln!(
-            self.writer,
-            "Id: {} ({})",
-            model.id_field_name,
-            model.id_type.keyword()
-        )?;
-        if model.fields.is_empty() {
-            writeln!(self.writer, "Fields: none")?;
-            return Ok(());
-        }
-
-        writeln!(self.writer, "Fields:")?;
-        for field in &model.fields {
-            let req = if field.required {
-                "required"
-            } else {
-                "optional"
-            };
-            writeln!(
-                self.writer,
-                "  {}: {} ({})",
-                field.name,
-                field.value_type.keyword(),
-                req
-            )?;
-        }
-
-        Ok(())
+        let model = self.state.model(name);
+        write_model_show(&mut self.writer, name, model)
     }
 
     fn write_rel_model_show(&mut self, name: &str) -> Result<()> {
         if self.output_mode == SessionOutputMode::Script {
             return Ok(());
         }
-        let Some(model) = self.state.rel_model(name) else {
-            writeln!(self.writer, "Link '{name}' not found.")?;
-            return Ok(());
-        };
-
-        writeln!(self.writer, "Link: {}", model.name)?;
-        writeln!(self.writer, "Type: {}", model.rel_type)?;
-        writeln!(self.writer, "From: {}", model.from_model)?;
-        writeln!(self.writer, "To: {}", model.to_model)?;
-        writeln!(
-            self.writer,
-            "Id: {} ({})",
-            model.id_field_name,
-            model.id_type.keyword()
-        )?;
-        if model.fields.is_empty() {
-            writeln!(self.writer, "Fields: none")?;
-            return Ok(());
-        }
-
-        writeln!(self.writer, "Fields:")?;
-        for field in &model.fields {
-            let req = if field.required {
-                "required"
-            } else {
-                "optional"
-            };
-            writeln!(
-                self.writer,
-                "  {}: {} ({})",
-                field.name,
-                field.value_type.keyword(),
-                req
-            )?;
-        }
-
-        Ok(())
+        let model = self.state.rel_model(name);
+        write_link_show(&mut self.writer, name, model)
     }
 
     fn handle_model_define_args(&mut self, parts: &[&str]) -> Result<()> {
-        if parts.len() < 2 {
-            return Err(crate::GrmError::Constraint(
-                "usage: model.define <Name> <id_field> [field:type:required|optional ...]".into(),
-            ));
-        }
-
-        let name = parts[0];
-        let id_field_name = parts[1];
-        let mut fields = Vec::new();
-
-        for field_spec in &parts[2..] {
-            let segments: Vec<&str> = field_spec.split(':').collect();
-            if segments.len() != 3 {
-                return Err(crate::GrmError::Constraint(format!(
-                    "invalid field spec '{field_spec}'; expected name:type:required|optional"
-                )));
-            }
-
-            let value_type = RuntimeValueType::parse_keyword(segments[1]).ok_or_else(|| {
-                crate::GrmError::Constraint(format!(
-                    "invalid field type '{}' in '{}'",
-                    segments[1], field_spec
-                ))
-            })?;
-
-            let required = match segments[2] {
-                "required" => true,
-                "optional" => false,
-                _ => {
-                    return Err(crate::GrmError::Constraint(format!(
-                        "invalid field requirement '{}' in '{}'",
-                        segments[2], field_spec
-                    )));
-                }
-            };
-
-            fields.push(RuntimeField {
-                name: segments[0].to_string(),
-                value_type,
-                required,
-            });
-        }
-
-        let outcome = self.state.apply_define_node(DefineNodeRequest {
-            name: name.to_string(),
-            id_field: id_field_name.to_string(),
-            fields: field_specs_from_runtime(fields),
-        })?;
+        let outcome = self
+            .state
+            .apply_define_node(parse_model_define_args(parts)?)?;
         let model = outcome.value;
         self.script_summary
             .created_node_types
@@ -3908,29 +3785,9 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 
     fn handle_link_define_args(&mut self, parts: &[&str]) -> Result<()> {
-        if parts.len() < 4 {
-            return Err(crate::GrmError::Constraint(
-                "usage: link.define <Name> <from_model> <to_model> <id_field> [field:type:required|optional ...]".into(),
-            ));
-        }
-
-        let name = parts[0];
-        let from_model = parts[1];
-        let to_model = parts[2];
-        let id_field_name = parts[3];
-        let mut fields = Vec::new();
-
-        for field_spec in &parts[4..] {
-            fields.push(self.parse_field_spec(field_spec)?);
-        }
-
-        let outcome = self.state.apply_define_edge(DefineEdgeRequest {
-            name: name.to_string(),
-            from_model: from_model.to_string(),
-            to_model: to_model.to_string(),
-            id_field: id_field_name.to_string(),
-            fields: field_specs_from_runtime(fields),
-        })?;
+        let outcome = self
+            .state
+            .apply_define_edge(parse_link_define_args(parts)?)?;
         let model = outcome.value;
         self.script_summary
             .created_link_types
@@ -4045,30 +3902,11 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     }
 
     fn ensure_binding_available(&self, binding: &str) -> Result<()> {
-        if self.bindings.contains_key(binding) {
-            return Err(crate::GrmError::Constraint(format!(
-                "binding '{binding}' is already defined"
-            )));
-        }
-        Ok(())
+        ensure_binding_available(&self.bindings, binding)
     }
 
     fn resolve_binding_or_id(&self, raw: &str, field: &str) -> Result<String> {
-        if let Some(id) = self.bindings.get(raw) {
-            return Ok(id.to_string());
-        }
-
-        if raw.parse::<i64>().is_ok() {
-            return Ok(raw.to_string());
-        }
-
-        if is_binding_name_like(raw) {
-            return Err(crate::GrmError::Constraint(format!(
-                "unknown binding '{raw}' for edge.create {field}"
-            )));
-        }
-
-        Ok(raw.to_string())
+        resolve_binding_or_id(&self.bindings, raw, field)
     }
 
     async fn handle_node_update_parsed(
@@ -5271,39 +5109,6 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
     }
 
-    fn parse_field_spec(&self, field_spec: &str) -> Result<RuntimeField> {
-        let segments: Vec<&str> = field_spec.split(':').collect();
-        if segments.len() != 3 {
-            return Err(crate::GrmError::Constraint(format!(
-                "invalid field spec '{field_spec}'; expected name:type:required|optional"
-            )));
-        }
-
-        let value_type = RuntimeValueType::parse_keyword(segments[1]).ok_or_else(|| {
-            crate::GrmError::Constraint(format!(
-                "invalid field type '{}' in '{}'",
-                segments[1], field_spec
-            ))
-        })?;
-
-        let required = match segments[2] {
-            "required" => true,
-            "optional" => false,
-            _ => {
-                return Err(crate::GrmError::Constraint(format!(
-                    "invalid field requirement '{}' in '{}'",
-                    segments[2], field_spec
-                )));
-            }
-        };
-
-        Ok(RuntimeField {
-            name: segments[0].to_string(),
-            value_type,
-            required,
-        })
-    }
-
     /// Reload the session if the last autocommit save failed, so that no command
     /// reads or builds on a change that was not saved.
     fn recover_failed_save(&mut self) -> Result<()> {
@@ -6259,6 +6064,78 @@ fn access_path_for_index_name(index: &str) -> Option<AccessPath> {
     }
 }
 
+/// Writes what `model.show <name>` prints for `model`, or that there is no such
+/// model. The local session and the service-mode CLI both print through this.
+pub fn write_model_show<W: Write>(
+    writer: &mut W,
+    name: &str,
+    model: Option<&RuntimeNodeModel>,
+) -> Result<()> {
+    let Some(model) = model else {
+        writeln!(writer, "Model '{name}' not found.")?;
+        return Ok(());
+    };
+
+    writeln!(writer, "Model: {}", model.name)?;
+    writeln!(writer, "Label: {}", model.label)?;
+    writeln!(
+        writer,
+        "Id: {} ({})",
+        model.id_field_name,
+        model.id_type.keyword()
+    )?;
+    write_shown_fields(writer, &model.fields)
+}
+
+/// Writes what `link.show <name>` prints for `model`, or that there is no such
+/// link. The local session and the service-mode CLI both print through this.
+pub fn write_link_show<W: Write>(
+    writer: &mut W,
+    name: &str,
+    model: Option<&RuntimeRelModel>,
+) -> Result<()> {
+    let Some(model) = model else {
+        writeln!(writer, "Link '{name}' not found.")?;
+        return Ok(());
+    };
+
+    writeln!(writer, "Link: {}", model.name)?;
+    writeln!(writer, "Type: {}", model.rel_type)?;
+    writeln!(writer, "From: {}", model.from_model)?;
+    writeln!(writer, "To: {}", model.to_model)?;
+    writeln!(
+        writer,
+        "Id: {} ({})",
+        model.id_field_name,
+        model.id_type.keyword()
+    )?;
+    write_shown_fields(writer, &model.fields)
+}
+
+fn write_shown_fields<W: Write>(writer: &mut W, fields: &[RuntimeField]) -> Result<()> {
+    if fields.is_empty() {
+        writeln!(writer, "Fields: none")?;
+        return Ok(());
+    }
+
+    writeln!(writer, "Fields:")?;
+    for field in fields {
+        let req = if field.required {
+            "required"
+        } else {
+            "optional"
+        };
+        writeln!(
+            writer,
+            "  {}: {} ({})",
+            field.name,
+            field.value_type.keyword(),
+            req
+        )?;
+    }
+    Ok(())
+}
+
 fn format_props(props: &BTreeMap<String, Value>, colors: &SessionColors) -> String {
     if props.is_empty() {
         return "{}".into();
@@ -6295,6 +6172,9 @@ fn format_graph_props(
 }
 
 fn format_value(value: &Value, colors: &SessionColors) -> String {
+    if let Some(text) = typed_value_payload(value) {
+        return text.to_string();
+    }
     match value {
         Value::String(s) => {
             if s.contains(char::is_whitespace) {
@@ -6882,7 +6762,12 @@ fn predicate_value(
     model_name: &str,
 ) -> Result<Value> {
     match value {
-        SessionPredicateValue::Lexical(raw) => value_type.parse_value(raw),
+        SessionPredicateValue::Lexical(raw) => RuntimeField {
+            name: field.to_string(),
+            value_type,
+            required: false,
+        }
+        .parse_text(raw, "predicate field", model_kind, model_name),
         SessionPredicateValue::Typed(value)
             if validate_value_for_kind(value_type.into(), value) =>
         {
@@ -7247,39 +7132,7 @@ fn collect_assignments(assignments: &[KeyValueArg]) -> BTreeMap<String, String> 
 }
 
 fn field_specs_from_runtime(fields: Vec<RuntimeField>) -> Vec<FieldSpec> {
-    fields
-        .into_iter()
-        .map(|field| FieldSpec {
-            name: field.name,
-            value_type: field_value_type_from_runtime(field.value_type),
-            required: field.required,
-        })
-        .collect()
-}
-
-fn field_value_type_from_runtime(value_type: RuntimeValueType) -> FieldValueType {
-    match value_type {
-        RuntimeValueType::String => FieldValueType::String,
-        RuntimeValueType::Int => FieldValueType::Int,
-        RuntimeValueType::Float => FieldValueType::Float,
-        RuntimeValueType::Bool => FieldValueType::Bool,
-        RuntimeValueType::Bytes => FieldValueType::Bytes,
-        RuntimeValueType::Decimal => FieldValueType::Decimal,
-        RuntimeValueType::Date => FieldValueType::Date,
-        RuntimeValueType::DateTime => FieldValueType::DateTime,
-        RuntimeValueType::Duration => FieldValueType::Duration,
-        RuntimeValueType::Uuid => FieldValueType::Uuid,
-    }
-}
-
-fn is_binding_name_like(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    fields.into_iter().map(field_spec_from_runtime).collect()
 }
 
 fn collect_query_terms(terms: &[QueryTerm]) -> BTreeMap<String, String> {
@@ -7287,16 +7140,6 @@ fn collect_query_terms(terms: &[QueryTerm]) -> BTreeMap<String, String> {
         .iter()
         .map(|term| (term.key.clone(), term.value.clone()))
         .collect()
-}
-
-fn reject_introspection_format_terms(terms: &[QueryTerm]) -> Result<()> {
-    if terms.iter().any(|term| term.key == "format") {
-        return Err(crate::GrmError::Constraint(
-            "format= is not supported with session.explain or session.profile; introspection output is always text"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 fn explain_value(command: &str, target: &str, plan: &ExecutionPlan) -> Value {

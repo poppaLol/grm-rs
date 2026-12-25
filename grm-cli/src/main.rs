@@ -3,16 +3,21 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 
-use grm_rs::runtime::{KeyValueArg, SessionCommand, parse_command_line};
+use grm_rs::runtime::{
+    KeyValueArg, SessionCommand, ensure_binding_available, parse_command_line, parse_int_id,
+    parse_link_define_args, parse_model_define_args, reject_introspection_format_terms,
+    resolve_binding_or_id, typed_value_payload, unknown_link_error, unknown_model_error,
+    write_link_show, write_model_show,
+};
 use grm_rs::{
-    CliSession, DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, EdgeDeleteRequest,
-    EdgeFindRequest, EdgeUpdateRequest, ExplainRequest, FieldSpec, FieldValueType,
-    NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest, ProfileRequest,
-    PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel,
-    RuntimeSchemaListResponse, RuntimeValueType, StoredNode, StoredRel, TraversalDirection,
+    CliSession, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
+    ExplainRequest, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest,
+    ProfileRequest, PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel,
+    RuntimeRelModel, RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection,
 };
 use grm_service_api::{
-    DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode, proto,
+    DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
+    GrpcWorkspaceMode, proto,
 };
 use serde_json::{Value, json};
 
@@ -448,7 +453,7 @@ async fn run_service_session<R: BufRead, W: Write>(
         tls,
     )
     .await
-    .map_err(service_error)?;
+    .map_err(|error| grm_rs::GrmError::Backend(error.to_string()))?;
 
     writeln!(
         writer,
@@ -555,8 +560,44 @@ struct ServiceCliSession<'a> {
     info: ServiceSessionInfo,
     bindings: BTreeMap<String, i64>,
     colors: CliColors,
+    /// The schema as last read, kept so that a script of writes does not read it
+    /// again before every command. Models and links cannot be redefined, so a
+    /// model found here is current; one not found here is looked for again in a
+    /// fresh read before it is reported as unknown.
+    schema: Option<RuntimeSchemaListResponse>,
     /// Whether this session has already warned that the schema could not be read.
     schema_warning_shown: bool,
+}
+
+/// What a service-mode command failed with: an error raised by this CLI, or the
+/// message the service answered with.
+#[derive(Debug)]
+enum ServiceCliError {
+    Runtime(grm_rs::GrmError),
+    Service(String),
+}
+
+type ServiceCliResult<T> = std::result::Result<T, ServiceCliError>;
+
+impl std::fmt::Display for ServiceCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceCliError::Runtime(error) => write!(f, "{error}"),
+            ServiceCliError::Service(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl From<grm_rs::GrmError> for ServiceCliError {
+    fn from(error: grm_rs::GrmError) -> Self {
+        ServiceCliError::Runtime(error)
+    }
+}
+
+impl From<io::Error> for ServiceCliError {
+    fn from(error: io::Error) -> Self {
+        ServiceCliError::Runtime(error.into())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +627,7 @@ impl<'a> ServiceCliSession<'a> {
             info,
             bindings: BTreeMap::new(),
             colors: CliColors::for_terminal(color_enabled),
+            schema: None,
             schema_warning_shown: false,
         }
     }
@@ -595,7 +637,7 @@ impl<'a> ServiceCliSession<'a> {
         writer: &mut W,
         line: &str,
         fail_fast: bool,
-    ) -> grm_rs::Result<bool> {
+    ) -> ServiceCliResult<bool> {
         match parse_command_line(line)? {
             SessionCommand::Help => write_service_help(writer, &self.colors)?,
             SessionCommand::Exit => return Ok(true),
@@ -603,16 +645,23 @@ impl<'a> ServiceCliSession<'a> {
                 self.write_summary(writer, verbose).await?;
             }
             SessionCommand::ModelList | SessionCommand::LinkList => {
-                let schema = self.client.schema_list().await.map_err(service_error)?;
-                write_service_schema(
-                    writer,
-                    &schema.node_models,
-                    &schema.edge_models,
-                    &self.colors,
-                )?;
+                let colors = self.colors;
+                let schema = self.read_schema().await?;
+                write_service_schema(writer, &schema.node_models, &schema.edge_models, &colors)?;
+            }
+            SessionCommand::ModelShow { name } => {
+                let schema = self.read_schema().await?;
+                let model = schema.node_models.iter().find(|model| model.name == name);
+                write_model_show(writer, &name, model)?;
+            }
+            SessionCommand::LinkShow { name } => {
+                let schema = self.read_schema().await?;
+                let link = schema.edge_models.iter().find(|link| link.name == name);
+                write_link_show(writer, &name, link)?;
             }
             SessionCommand::ModelDefine { args } => {
-                let request = parse_model_define_args(args)?;
+                let request = parse_model_define_args(&args)?;
+                self.schema = None;
                 self.client
                     .define_node(request)
                     .await
@@ -620,7 +669,8 @@ impl<'a> ServiceCliSession<'a> {
                 writeln!(writer, "Defined node model")?;
             }
             SessionCommand::LinkDefine { args } => {
-                let request = parse_link_define_args(args)?;
+                let request = parse_link_define_args(&args)?;
+                self.schema = None;
                 self.client
                     .define_edge(request)
                     .await
@@ -635,9 +685,10 @@ impl<'a> ServiceCliSession<'a> {
                 if let Some(binding) = &binding {
                     ensure_binding_available(&self.bindings, binding)?;
                 }
-                let props = self
-                    .typed_assignments(FieldOwner::Model, &model_name, assignments)
-                    .await?;
+                let props = match self.known_model(&model_name).await? {
+                    Some(model) => model.validate_instance_input(&assignment_text(assignments))?,
+                    None => guessed_assignments(assignments),
+                };
                 let node = self
                     .client
                     .create_node(NodeCreateRequest {
@@ -652,11 +703,13 @@ impl<'a> ServiceCliSession<'a> {
                 write_node(writer, &node, &self.colors)?;
             }
             SessionCommand::NodeFind { model_name, terms } => {
+                self.known_model(&model_name).await?;
                 let format = service_output_format(&terms)?;
                 if format == ServiceOutputFormat::Graph {
                     return Err(grm_rs::GrmError::NotSupported(
                         "format=graph is not supported in gRPC CLI mode because the service response does not currently include traversal path rows",
-                    ));
+                    )
+                    .into());
                 }
                 let request = self.node_find_request(model_name, terms).await?;
                 let found = self
@@ -677,10 +730,12 @@ impl<'a> ServiceCliSession<'a> {
                 id,
                 assignments,
             } => {
-                let id = parse_i64_or_binding(&id, "node id", &self.bindings)?;
-                let props = self
-                    .typed_assignments(FieldOwner::Model, &model_name, assignments)
-                    .await?;
+                let model = self.known_model(&model_name).await?;
+                let id = self.id_or_binding(&id, "node id")?;
+                let props = match model {
+                    Some(model) => model.validate_update_input(&assignment_text(assignments))?,
+                    None => guessed_assignments(assignments),
+                };
                 let node = self
                     .client
                     .update_node(NodeUpdateRequest {
@@ -693,11 +748,12 @@ impl<'a> ServiceCliSession<'a> {
                 write_node(writer, &node, &self.colors)?;
             }
             SessionCommand::NodeDelete { model_name, id } => {
+                self.known_model(&model_name).await?;
                 let deleted = self
                     .client
                     .delete_node(NodeDeleteRequest {
                         model: model_name,
-                        id: parse_i64_or_binding(&id, "node id", &self.bindings)?,
+                        id: self.id_or_binding(&id, "node id")?,
                     })
                     .await
                     .map_err(service_error)?;
@@ -707,12 +763,24 @@ impl<'a> ServiceCliSession<'a> {
                 model_name,
                 assignments,
             } => {
-                let mut assignments = assignments;
-                let from = take_required_id_or_binding(&mut assignments, "from", &self.bindings)?;
-                let to = take_required_id_or_binding(&mut assignments, "to", &self.bindings)?;
-                let props = self
-                    .typed_assignments(FieldOwner::Link, &model_name, assignments)
-                    .await?;
+                let link = self.known_link(&model_name).await?;
+                // Read in the order the local session reads them, so a command
+                // with more than one mistake reports the same one in both modes.
+                let mut values = assignment_text(assignments);
+                let from = values.remove("from").ok_or_else(|| {
+                    grm_rs::GrmError::Constraint("edge.create requires from=<id>".into())
+                })?;
+                let to = values.remove("to").ok_or_else(|| {
+                    grm_rs::GrmError::Constraint("edge.create requires to=<id>".into())
+                })?;
+                let from = resolve_binding_or_id(&self.bindings, &from, "from")?;
+                let to = resolve_binding_or_id(&self.bindings, &to, "to")?;
+                let from = parse_int_id(&from, "from node")?;
+                let to = parse_int_id(&to, "to node")?;
+                let props = match link {
+                    Some(link) => link.validate_instance_input(&values)?,
+                    None => guessed_values(values),
+                };
                 let edge = self
                     .client
                     .create_edge(EdgeCreateRequest {
@@ -726,11 +794,13 @@ impl<'a> ServiceCliSession<'a> {
                 write_edge(writer, &edge, &self.colors)?;
             }
             SessionCommand::EdgeFind { model_name, terms } => {
+                self.known_link(&model_name).await?;
                 let format = service_output_format(&terms)?;
                 if format == ServiceOutputFormat::Graph {
                     return Err(grm_rs::GrmError::NotSupported(
                         "format=graph is only supported for graph-shaped node.find results and is not available in gRPC CLI mode",
-                    ));
+                    )
+                    .into());
                 }
                 let request = self.edge_find_request(model_name, terms).await?;
                 let found = self
@@ -745,10 +815,12 @@ impl<'a> ServiceCliSession<'a> {
                 id,
                 assignments,
             } => {
-                let id = parse_i64_or_binding(&id, "edge id", &self.bindings)?;
-                let props = self
-                    .typed_assignments(FieldOwner::Link, &model_name, assignments)
-                    .await?;
+                let link = self.known_link(&model_name).await?;
+                let id = self.id_or_binding(&id, "edge id")?;
+                let props = match link {
+                    Some(link) => link.validate_update_input(&assignment_text(assignments))?,
+                    None => guessed_assignments(assignments),
+                };
                 let edge = self
                     .client
                     .update_edge(EdgeUpdateRequest {
@@ -761,11 +833,12 @@ impl<'a> ServiceCliSession<'a> {
                 write_edge(writer, &edge, &self.colors)?;
             }
             SessionCommand::EdgeDelete { model_name, id } => {
+                self.known_link(&model_name).await?;
                 let deleted = self
                     .client
                     .delete_edge(EdgeDeleteRequest {
                         model: model_name,
-                        id: parse_i64_or_binding(&id, "edge id", &self.bindings)?,
+                        id: self.id_or_binding(&id, "edge id")?,
                     })
                     .await
                     .map_err(service_error)?;
@@ -776,6 +849,8 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
+                self.known_model(&model_name).await?;
+                reject_introspection_format_terms(&terms)?;
                 let request = self.node_find_request(model_name, terms).await?;
                 let explain = self
                     .client
@@ -791,6 +866,8 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
+                self.known_model(&model_name).await?;
+                reject_introspection_format_terms(&terms)?;
                 let request = self.node_find_request(model_name, terms).await?;
                 let profile = self
                     .client
@@ -806,6 +883,8 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
+                self.known_link(&model_name).await?;
+                reject_introspection_format_terms(&terms)?;
                 let request = self.edge_find_request(model_name, terms).await?;
                 let explain = self
                     .client
@@ -821,6 +900,8 @@ impl<'a> ServiceCliSession<'a> {
                 terms,
                 verbose: _,
             } => {
+                self.known_link(&model_name).await?;
+                reject_introspection_format_terms(&terms)?;
                 let request = self.edge_find_request(model_name, terms).await?;
                 let profile = self
                     .client
@@ -832,9 +913,9 @@ impl<'a> ServiceCliSession<'a> {
                 write_service_profile(writer, &profile)?;
             }
             SessionCommand::Unknown { .. } if fail_fast => {
-                return Err(grm_rs::GrmError::Constraint(format!(
-                    "unknown command: {line}"
-                )));
+                return Err(
+                    grm_rs::GrmError::Constraint(format!("unknown command: {line}")).into(),
+                );
             }
             SessionCommand::Unknown { .. } => writeln!(writer, "Unknown command: {line}")?,
             SessionCommand::SessionSave { args: _ }
@@ -845,12 +926,10 @@ impl<'a> ServiceCliSession<'a> {
             | SessionCommand::SessionAutocommit { args: _ }
             | SessionCommand::SessionIndexes { .. }
             | SessionCommand::TxBegin
-            | SessionCommand::TxCommit
-            | SessionCommand::ModelShow { .. }
-            | SessionCommand::LinkShow { .. } => {
+            | SessionCommand::TxCommit => {
                 let message = "command is local-only or not supported in gRPC service CLI mode yet";
                 if fail_fast {
-                    return Err(grm_rs::GrmError::NotSupported(message));
+                    return Err(grm_rs::GrmError::NotSupported(message).into());
                 }
                 writeln!(
                     writer,
@@ -859,6 +938,56 @@ impl<'a> ServiceCliSession<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// A node or edge id given as an integer or as a binding of this session.
+    fn id_or_binding(&self, raw: &str, subject: &str) -> grm_rs::Result<i64> {
+        match self.bindings.get(raw) {
+            Some(id) => Ok(*id),
+            None => parse_int_id(raw, subject),
+        }
+    }
+
+    /// The node model a command names. A name the schema does not define is an
+    /// error naming it, as in the local session. `None` means the schema could not
+    /// be read, so the command is sent for the service to judge.
+    async fn known_model(&mut self, name: &str) -> grm_rs::Result<Option<RuntimeNodeModel>> {
+        let find = |schema: &RuntimeSchemaListResponse| {
+            schema
+                .node_models
+                .iter()
+                .find(|model| model.name == name)
+                .cloned()
+        };
+        if let Some(model) = self.schema.as_ref().and_then(find) {
+            return Ok(Some(model));
+        }
+        match self.fresh_schema_for_typing().await {
+            Some(schema) => find(schema)
+                .map(Some)
+                .ok_or_else(|| unknown_model_error(name)),
+            None => Ok(None),
+        }
+    }
+
+    /// The link a command names; see `known_model`.
+    async fn known_link(&mut self, name: &str) -> grm_rs::Result<Option<RuntimeRelModel>> {
+        let find = |schema: &RuntimeSchemaListResponse| {
+            schema
+                .edge_models
+                .iter()
+                .find(|link| link.name == name)
+                .cloned()
+        };
+        if let Some(link) = self.schema.as_ref().and_then(find) {
+            return Ok(Some(link));
+        }
+        match self.fresh_schema_for_typing().await {
+            Some(schema) => find(schema)
+                .map(Some)
+                .ok_or_else(|| unknown_link_error(name)),
+            None => Ok(None),
+        }
     }
 
     /// Builds a `node.find` request whose filter values carry the schema's field types.
@@ -872,7 +1001,7 @@ impl<'a> ServiceCliSession<'a> {
             && request.end_predicates.is_empty()
             && request.edge_predicates.is_empty());
         if has_predicates && let Some(schema) = self.schema_for_typing().await {
-            type_node_find_predicates(&mut request, &schema)?;
+            type_node_find_predicates(&mut request, schema)?;
         }
         Ok(request)
     }
@@ -891,7 +1020,7 @@ impl<'a> ServiceCliSession<'a> {
             return Ok(request);
         }
         match self.schema_for_typing().await {
-            Some(schema) => type_edge_find_predicates(&mut request, &schema)?,
+            Some(schema) => type_edge_find_predicates(&mut request, schema)?,
             // Without the schema, keep the earlier guess from the text alone so
             // int, float and bool filters go on working for such a principal.
             None => {
@@ -905,30 +1034,31 @@ impl<'a> ServiceCliSession<'a> {
         Ok(request)
     }
 
-    /// Types the `key=value` assignments of a service-mode write from the declared
-    /// field types of the model or link being written; see `type_assignments`.
-    async fn typed_assignments(
-        &mut self,
-        owner: FieldOwner,
-        owner_name: &str,
-        assignments: Vec<KeyValueArg>,
-    ) -> grm_rs::Result<BTreeMap<String, Value>> {
-        if assignments.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let schema = self.schema_for_typing().await;
-        type_assignments(assignments, schema.as_ref(), owner, owner_name)
+    /// Reads the schema from the service for a command that shows it, and keeps it.
+    async fn read_schema(&mut self) -> ServiceCliResult<&RuntimeSchemaListResponse> {
+        let schema = self.client.schema_list().await.map_err(service_error)?;
+        Ok(self.schema.insert(schema))
     }
 
-    /// The schema used to type filter and assignment text. When it cannot be read
-    /// (for example a principal without schema-inspect permission) values are sent
-    /// as they were before schema typing existed, and the service answers under its
-    /// strict contract. The first such failure in a session prints a warning to
-    /// stderr, so a rejected typed value is not a mystery.
-    async fn schema_for_typing(&mut self) -> Option<RuntimeSchemaListResponse> {
+    /// The schema used to type filter and assignment text: the one this session
+    /// last read, or a fresh read if it has none. See `fresh_schema_for_typing`.
+    async fn schema_for_typing(&mut self) -> Option<&RuntimeSchemaListResponse> {
+        if self.schema.is_none() {
+            return self.fresh_schema_for_typing().await;
+        }
+        self.schema.as_ref()
+    }
+
+    /// Reads the schema again for typing. When it cannot be read (for example a
+    /// principal without schema-inspect permission) values are sent as they were
+    /// before schema typing existed, and the service answers under its strict
+    /// contract. The first such failure in a session prints a warning to stderr,
+    /// so a rejected typed value is not a mystery.
+    async fn fresh_schema_for_typing(&mut self) -> Option<&RuntimeSchemaListResponse> {
         match self.client.schema_list().await {
-            Ok(schema) => Some(schema),
+            Ok(schema) => Some(self.schema.insert(schema)),
             Err(err) => {
+                self.schema = None;
                 if !self.schema_warning_shown {
                     self.schema_warning_shown = true;
                     eprintln!(
@@ -946,8 +1076,8 @@ impl<'a> ServiceCliSession<'a> {
         &mut self,
         writer: &mut W,
         verbose: bool,
-    ) -> grm_rs::Result<()> {
-        let schema = self.client.schema_list().await.map_err(service_error)?;
+    ) -> ServiceCliResult<()> {
+        let schema = self.read_schema().await?.clone();
         writeln!(writer, "Session Summary")?;
         writeln!(writer, "Backend: gRPC workspace storage")?;
         writeln!(writer, "Endpoint: {}", self.info.endpoint)?;
@@ -995,7 +1125,8 @@ impl<'a> ServiceCliSession<'a> {
         {
             return Err(grm_rs::GrmError::Constraint(
                 "service summary model metadata did not match schema".into(),
-            ));
+            )
+            .into());
         }
 
         let node_counts = summary
@@ -1132,6 +1263,12 @@ fn write_service_help<W: Write>(writer: &mut W, colors: &CliColors) -> grm_rs::R
     )?;
     writeln!(
         writer,
+        "  {} <name> | {} <name>",
+        colors.property_name("model.show"),
+        colors.property_name("link.show")
+    )?;
+    writeln!(
+        writer,
         "  {} <ModelName> [field=value ...]",
         colors.property_name("node.create")
     )?;
@@ -1185,7 +1322,7 @@ fn write_service_help<W: Write>(writer: &mut W, colors: &CliColors) -> grm_rs::R
     writeln!(writer)?;
     writeln!(
         writer,
-        "Local-only or unsupported in gRPC service mode: session.save/load/import/export, session.autocommit, session.compact, tx.begin/commit, free-form query parity, session.indexes, model.show, and link.show."
+        "Local-only or unsupported in gRPC service mode: session.save/load/import/export, session.autocommit, session.compact, tx.begin/commit, free-form query parity, and session.indexes."
     )?;
     Ok(())
 }
@@ -1472,6 +1609,9 @@ fn props_display(props: &BTreeMap<String, Value>, colors: &CliColors) -> String 
 }
 
 fn scalar_display(value: &Value, colors: &CliColors) -> String {
+    if let Some(text) = typed_value_payload(value) {
+        return text.to_string();
+    }
     match value {
         Value::String(value) if value.contains(char::is_whitespace) => {
             colors.string_value(&format!("\"{value}\""))
@@ -1631,169 +1771,30 @@ fn visible_width(text: &str) -> usize {
     width
 }
 
-fn parse_model_define_args(args: Vec<String>) -> grm_rs::Result<DefineNodeRequest> {
-    if args.len() < 2 {
-        return Err(grm_rs::GrmError::Constraint(
-            "usage: model.define <Name> <id_field> [field:type:required|optional ...]".into(),
-        ));
-    }
-    Ok(DefineNodeRequest {
-        name: args[0].clone(),
-        id_field: args[1].clone(),
-        fields: parse_field_args(&args[2..])?,
-    })
-}
-
-fn parse_link_define_args(args: Vec<String>) -> grm_rs::Result<DefineEdgeRequest> {
-    if args.len() < 4 {
-        return Err(grm_rs::GrmError::Constraint(
-            "usage: link.define <Name> <from_model> <to_model> <id_field> [field:type:required|optional ...]".into(),
-        ));
-    }
-    Ok(DefineEdgeRequest {
-        name: args[0].clone(),
-        from_model: args[1].clone(),
-        to_model: args[2].clone(),
-        id_field: args[3].clone(),
-        fields: parse_field_args(&args[4..])?,
-    })
-}
-
-fn parse_field_args(args: &[String]) -> grm_rs::Result<Vec<FieldSpec>> {
-    args.iter()
-        .map(|arg| {
-            let parts = arg.split(':').collect::<Vec<_>>();
-            if parts.len() != 3 {
-                return Err(grm_rs::GrmError::Constraint(format!(
-                    "field spec '{arg}' must be name:type:required|optional"
-                )));
-            }
-            Ok(FieldSpec {
-                name: parts[0].to_string(),
-                value_type: field_value_type(parts[1]).ok_or_else(|| {
-                    grm_rs::GrmError::Constraint(format!(
-                        "unsupported field type '{}' in '{arg}'; expected string, int, float, \
-                         bool, bytes, decimal, date, datetime, duration, or uuid",
-                        parts[1]
-                    ))
-                })?,
-                required: match parts[2] {
-                    "required" => true,
-                    "optional" => false,
-                    other => {
-                        return Err(grm_rs::GrmError::Constraint(format!(
-                            "unsupported field requirement '{other}'"
-                        )));
-                    }
-                },
-            })
-        })
+/// The `key=value` text of a write; a later assignment to the same key replaces an
+/// earlier one.
+fn assignment_text(assignments: Vec<KeyValueArg>) -> BTreeMap<String, String> {
+    assignments
+        .into_iter()
+        .map(|assignment| (assignment.key, assignment.value))
         .collect()
 }
 
-/// The field type a `model.define` or `link.define` keyword names. Keywords are
-/// read by `RuntimeValueType::parse_keyword`, as the local session reads them.
-fn field_value_type(keyword: &str) -> Option<FieldValueType> {
-    Some(match RuntimeValueType::parse_keyword(keyword)? {
-        RuntimeValueType::String => FieldValueType::String,
-        RuntimeValueType::Int => FieldValueType::Int,
-        RuntimeValueType::Float => FieldValueType::Float,
-        RuntimeValueType::Bool => FieldValueType::Bool,
-        RuntimeValueType::Bytes => FieldValueType::Bytes,
-        RuntimeValueType::Decimal => FieldValueType::Decimal,
-        RuntimeValueType::Date => FieldValueType::Date,
-        RuntimeValueType::DateTime => FieldValueType::DateTime,
-        RuntimeValueType::Duration => FieldValueType::Duration,
-        RuntimeValueType::Uuid => FieldValueType::Uuid,
-    })
+/// Assignment values typed by guessing from the text alone. Used only when the
+/// schema could not be read; the service then reports whatever is wrong under its
+/// strict contract.
+fn guessed_assignments(assignments: Vec<KeyValueArg>) -> BTreeMap<String, Value> {
+    guessed_values(assignment_text(assignments))
 }
 
-/// Whether a write's assignments belong to a node model or to a link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FieldOwner {
-    Model,
-    Link,
-}
-
-impl FieldOwner {
-    fn kind(self) -> &'static str {
-        match self {
-            FieldOwner::Model => "model",
-            FieldOwner::Link => "link",
-        }
-    }
-
-    fn fields<'a>(
-        self,
-        schema: &'a RuntimeSchemaListResponse,
-        name: &str,
-    ) -> Option<&'a [RuntimeField]> {
-        match self {
-            FieldOwner::Model => schema
-                .node_models
-                .iter()
-                .find(|model| model.name == name)
-                .map(|model| model.fields.as_slice()),
-            FieldOwner::Link => schema
-                .edge_models
-                .iter()
-                .find(|model| model.name == name)
-                .map(|model| model.fields.as_slice()),
-        }
-    }
-}
-
-/// Types the `key=value` assignments of a service-mode `node.create`, `node.update`,
-/// `edge.create` or `edge.update` from the declared field types, as the local
-/// session does, so the service receives canonical typed values. A later
-/// assignment to the same field replaces an earlier one.
-///
-/// Without the schema, and for a model, link or field the schema does not know,
-/// the type is guessed from the text alone as before, and the service reports
-/// whatever is wrong under its strict contract.
-fn type_assignments(
-    assignments: Vec<KeyValueArg>,
-    schema: Option<&RuntimeSchemaListResponse>,
-    owner: FieldOwner,
-    owner_name: &str,
-) -> grm_rs::Result<BTreeMap<String, Value>> {
-    let fields = schema
-        .and_then(|schema| owner.fields(schema, owner_name))
-        .unwrap_or_default();
-    let mut props = BTreeMap::new();
-    for assignment in assignments {
-        let value = match fields.iter().find(|field| field.name == assignment.key) {
-            Some(field) => {
-                parse_field_text(field, &assignment.value, "field", owner.kind(), owner_name)?
-            }
-            None => parse_scalar(&assignment.value),
-        };
-        props.insert(assignment.key, value);
-    }
-    Ok(props)
-}
-
-/// Parses `raw` with the field's declared type through the shared
-/// `parse_typed_value` rules the local session applies. A value that does not parse
-/// is rejected with the field, its owner, the expected type and the reason.
-fn parse_field_text(
-    field: &RuntimeField,
-    raw: &str,
-    role: &str,
-    owner_kind: &str,
-    owner_name: &str,
-) -> grm_rs::Result<Value> {
-    field.value_type.parse_value(raw).map_err(|error| {
-        let detail = match error {
-            grm_rs::GrmError::Constraint(detail) => detail,
-            other => other.to_string(),
-        };
-        grm_rs::GrmError::Constraint(format!(
-            "{role} '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
-            field.name,
-            field.value_type.keyword(),
-        ))
-    })
+fn guessed_values(values: BTreeMap<String, String>) -> BTreeMap<String, Value> {
+    values
+        .into_iter()
+        .map(|(key, raw)| {
+            let value = parse_scalar(&raw);
+            (key, value)
+        })
+        .collect()
 }
 
 /// Turns `edge.find` terms into the adapter filter map. Values stay as the text the
@@ -1916,7 +1917,7 @@ fn type_lexical_predicates(
         let Some(field) = fields.iter().find(|field| field.name == predicate.field) else {
             continue;
         };
-        predicate.value = parse_field_text(field, raw, "predicate field", owner_kind, owner_name)?;
+        predicate.value = field.parse_text(raw, "predicate field", owner_kind, owner_name)?;
     }
     Ok(())
 }
@@ -1935,63 +1936,34 @@ fn parse_scalar(raw: &str) -> Value {
     }
 }
 
-/// Takes the last `key=<id or binding>` out of an `edge.create`'s assignments.
-fn take_required_id_or_binding(
-    assignments: &mut Vec<KeyValueArg>,
-    key: &str,
-    bindings: &BTreeMap<String, i64>,
-) -> grm_rs::Result<i64> {
-    let mut raw = None;
-    assignments.retain(|assignment| {
-        if assignment.key == key {
-            raw = Some(assignment.value.clone());
-            false
-        } else {
-            true
-        }
-    });
-    let raw = raw
-        .ok_or_else(|| grm_rs::GrmError::Constraint(format!("edge.create requires {key}=<id>")))?;
-    bindings
-        .get(&raw)
-        .copied()
-        .or_else(|| raw.parse::<i64>().ok())
-        .ok_or_else(|| grm_rs::GrmError::Constraint(format!("{key} must be an integer id")))
-}
-
-fn parse_i64(raw: &str, name: &str) -> grm_rs::Result<i64> {
-    raw.parse::<i64>()
-        .map_err(|_| grm_rs::GrmError::Constraint(format!("{name} must be an integer")))
-}
-
-fn parse_i64_or_binding(
-    raw: &str,
-    name: &str,
-    bindings: &BTreeMap<String, i64>,
-) -> grm_rs::Result<i64> {
-    bindings
-        .get(raw)
-        .copied()
-        .map(Ok)
-        .unwrap_or_else(|| parse_i64(raw, name))
-}
-
-fn ensure_binding_available(bindings: &BTreeMap<String, i64>, binding: &str) -> grm_rs::Result<()> {
-    if bindings.contains_key(binding) {
-        return Err(grm_rs::GrmError::Constraint(format!(
-            "binding '{binding}' already exists"
-        )));
-    }
-    Ok(())
-}
-
 fn required_env(name: &str) -> grm_rs::Result<String> {
     std::env::var(name)
         .map_err(|_| grm_rs::GrmError::Constraint(format!("{name} must be set in gRPC mode")))
 }
 
-fn service_error(error: grm_service_api::GrpcWorkspaceClientError) -> grm_rs::GrmError {
-    grm_rs::GrmError::Backend(error.to_string())
+/// What to print for a failed service call. The service answers a rejected command
+/// with the engine's own error text, which is printed as the local session prints
+/// it; the gRPC status wrapping and its metadata are not shown.
+fn service_error(error: GrpcWorkspaceClientError) -> ServiceCliError {
+    match error {
+        GrpcWorkspaceClientError::Status(status) => {
+            ServiceCliError::Service(service_status_text(&status))
+        }
+        GrpcWorkspaceClientError::Runtime(error) => ServiceCliError::Runtime(error),
+        other => ServiceCliError::Runtime(grm_rs::GrmError::Backend(other.to_string())),
+    }
+}
+
+fn service_status_text(status: &tonic::Status) -> String {
+    let message = status.message();
+    match status.code() {
+        // The message is the engine error as the local session would print it.
+        tonic::Code::InvalidArgument if !message.is_empty() => message.to_string(),
+        // The service sends an unsupported operation as its bare reason.
+        tonic::Code::Unimplemented => format!("operation not supported by backend: {message}"),
+        code if message.is_empty() => format!("service error ({code:?})"),
+        code => format!("service error ({code:?}): {message}"),
+    }
 }
 
 #[cfg(test)]
@@ -2209,122 +2181,52 @@ mod tests {
         assert!(tempdir.path().join("cli-service-smoke.bin").exists());
     }
 
-    fn assignment(key: &str, value: &str) -> KeyValueArg {
-        KeyValueArg {
+    #[test]
+    fn guessed_assignments_type_from_the_text_alone() {
+        let assignment = |key: &str, value: &str| KeyValueArg {
             key: key.to_string(),
             value: value.to_string(),
-        }
-    }
-
-    fn schema_with_event_model() -> RuntimeSchemaListResponse {
-        let field = |name: &str, value_type| RuntimeField {
-            name: name.to_string(),
-            value_type,
-            required: false,
         };
-        let model = RuntimeNodeModel::new(
-            "Event",
-            "eventId",
-            grm_rs::BackendIdType::Int64,
-            vec![
-                field("day", RuntimeValueType::Date),
-                field("note", RuntimeValueType::String),
-            ],
-        )
-        .unwrap();
-        RuntimeSchemaListResponse {
-            node_models: vec![model],
-            edge_models: Vec::new(),
-            backend_id_type: grm_rs::BackendIdType::Int64,
-        }
-    }
-
-    #[test]
-    fn assignments_use_declared_field_types_when_the_schema_is_known() {
-        let schema = schema_with_event_model();
-        let props = type_assignments(
-            vec![
+        assert_eq!(
+            guessed_assignments(vec![
                 assignment("day", "2026-10-09"),
                 assignment("note", "1"),
-                assignment("note", "2026"),
-                assignment("undeclared", "7"),
-            ],
-            Some(&schema),
-            FieldOwner::Model,
-            "Event",
-        )
-        .unwrap();
-        assert_eq!(
-            props,
-            BTreeMap::from([
-                (
-                    "day".to_string(),
-                    grm_rs::parse_typed_value(grm_rs::PrimitiveKind::Date, "2026-10-09").unwrap()
-                ),
-                // A string field keeps numeric-looking text; the last assignment wins.
-                ("note".to_string(), json!("2026")),
-                // A field the schema does not know is left for the service to report.
-                ("undeclared".to_string(), json!(7)),
-            ])
-        );
-
-        let error = type_assignments(
-            vec![assignment("day", "tomorrow")],
-            Some(&schema),
-            FieldOwner::Model,
-            "Event",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("field 'day' for model 'Event' must be date")
-                && error.contains("got 'tomorrow'"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn assignments_fall_back_to_guessed_types_without_the_schema() {
-        let assignments = || {
-            vec![
-                assignment("day", "2026-10-09"),
+                // The last assignment to a key wins.
                 assignment("note", "2026"),
                 assignment("score", "1.5"),
                 assignment("done", "true"),
-            ]
-        };
-        let guessed = BTreeMap::from([
-            ("day".to_string(), json!("2026-10-09")),
-            ("note".to_string(), json!(2026)),
-            ("score".to_string(), json!(1.5)),
-            ("done".to_string(), json!(true)),
-        ]);
-        // The schema could not be read.
-        assert_eq!(
-            type_assignments(assignments(), None, FieldOwner::Model, "Event").unwrap(),
-            guessed
+            ]),
+            BTreeMap::from([
+                ("day".to_string(), json!("2026-10-09")),
+                ("note".to_string(), json!(2026)),
+                ("score".to_string(), json!(1.5)),
+                ("done".to_string(), json!(true)),
+            ])
         );
-        // The schema does not know the model or link; the service reports it.
-        let schema = schema_with_event_model();
-        for (owner, name) in [(FieldOwner::Model, "Other"), (FieldOwner::Link, "Event")] {
-            assert_eq!(
-                type_assignments(assignments(), Some(&schema), owner, name).unwrap(),
-                guessed
-            );
-        }
     }
 
     #[test]
-    fn field_type_keywords_cover_every_declared_type() {
-        for keyword in [
-            "string", "int", "float", "bool", "bytes", "decimal", "date", "datetime", "duration",
-            "uuid",
-        ] {
-            let value_type = field_value_type(keyword).unwrap();
-            assert_eq!(RuntimeValueType::from(value_type).keyword(), keyword);
-        }
-        assert_eq!(field_value_type("DateTime"), Some(FieldValueType::DateTime));
-        assert_eq!(field_value_type("timestamp"), None);
+    fn service_errors_print_the_message_without_the_grpc_status() {
+        let text = |status| service_error(GrpcWorkspaceClientError::Status(Box::new(status)));
+        assert_eq!(
+            text(tonic::Status::invalid_argument(
+                "constraint violation: missing required field 'when'"
+            ))
+            .to_string(),
+            "constraint violation: missing required field 'when'"
+        );
+        assert_eq!(
+            text(tonic::Status::unimplemented("no graph rows")).to_string(),
+            grm_rs::GrmError::NotSupported("no graph rows").to_string()
+        );
+        assert_eq!(
+            text(tonic::Status::permission_denied("schema inspect denied")).to_string(),
+            "service error (PermissionDenied): schema inspect denied"
+        );
+        assert_eq!(
+            text(tonic::Status::unavailable("")).to_string(),
+            "service error (Unavailable)"
+        );
     }
 
     #[test]
