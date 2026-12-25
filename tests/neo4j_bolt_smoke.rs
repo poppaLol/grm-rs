@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grm_rs::dsl::{Direction, GraphQuery, HopMatch, MatchClause, NodeMatch, Return, VarId};
@@ -774,5 +775,223 @@ fn unique_smoke_id() -> String {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos();
-    format!("grm-rs-smoke-{nanos}")
+    // The clock alone does not separate tests that start together.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("grm-rs-smoke-{nanos}-{}-{sequence}", std::process::id())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Neo4j test endpoint and NEO4J_* env vars"]
+async fn neo4j_native_query_returns_scalar_results() {
+    let backend = connect_backend().await;
+    let smoke_id = unique_smoke_id();
+    let params = json!({ "smoke_id": smoke_id });
+
+    // An aggregate over no matches still returns its one row.
+    assert_eq!(
+        scalar_rows(
+            &backend,
+            "MATCH (n {smoke_id: $smoke_id}) RETURN count(n)",
+            &params
+        )
+        .await,
+        vec![json!(0)]
+    );
+
+    backend
+        .execute_query(
+            "CREATE (:ScalarSmoke {smoke_id: $smoke_id, rank: 1, name: 'a'}), \
+             (:ScalarSmoke {smoke_id: $smoke_id, rank: 2, name: 'b'})",
+            params.clone(),
+        )
+        .await
+        .expect("seed scalar smoke graph");
+
+    for (text, expected) in [
+        ("RETURN 1", vec![json!(1)]),
+        ("RETURN 1 AS x", vec![json!(1)]),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN count(n)",
+            vec![json!(2)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN count(n) AS total",
+            vec![json!(2)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN count(*)",
+            vec![json!(2)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN sum(n.rank)",
+            vec![json!(3)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN avg(n.rank)",
+            vec![json!(1.5)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN max(n.name)",
+            vec![json!("b")],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN count(n) > 1",
+            vec![json!(true)],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN max(n.missing)",
+            vec![Value::Null],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) WITH n ORDER BY n.rank RETURN collect(n.name)",
+            vec![json!(["a", "b"])],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN {total: count(n), top: max(n.rank)}",
+            vec![json!({ "total": 2, "top": 2 })],
+        ),
+        // A map shaped like an entity is still a scalar.
+        (
+            "RETURN {id: 1, labels: ['ScalarSmoke'], properties: {name: 'a'}} AS lookalike",
+            vec![json!({ "id": 1, "labels": ["ScalarSmoke"], "properties": { "name": "a" } })],
+        ),
+        (
+            "RETURN {id: 1, type: 'T', start_node_id: 1, end_node_id: 2, properties: {}} AS v",
+            vec![
+                json!({ "id": 1, "type": "T", "start_node_id": 1, "end_node_id": 2, "properties": {} }),
+            ],
+        ),
+        // One scalar row per match, in order.
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN n.name ORDER BY n.rank",
+            vec![json!("a"), json!("b")],
+        ),
+        (
+            "MATCH (n {smoke_id: $smoke_id}) RETURN n.rank AS rank ORDER BY rank DESC",
+            vec![json!(2), json!(1)],
+        ),
+    ] {
+        assert_eq!(
+            scalar_rows(&backend, text, &params).await,
+            expected,
+            "{text}"
+        );
+    }
+
+    // A value the driver cannot decode is an error, not an empty row.
+    let err = backend
+        .execute_query("RETURN point({x: 1.0, y: 2.0}) AS place", json!({}))
+        .await
+        .expect_err("a point has no scalar mapping");
+    assert!(
+        matches!(&err, grm_rs::GrmError::Mapping(message) if message.contains("'place'")),
+        "{err:?}"
+    );
+
+    backend
+        .execute_query(
+            "MATCH (n {smoke_id: $smoke_id}) DETACH DELETE n",
+            params.clone(),
+        )
+        .await
+        .expect("clean scalar smoke graph");
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Neo4j test endpoint and NEO4J_* env vars"]
+async fn neo4j_native_query_keeps_node_and_relationship_rows() {
+    let backend = connect_backend().await;
+    let smoke_id = unique_smoke_id();
+    let params = json!({ "smoke_id": smoke_id });
+    backend
+        .execute_query(
+            "CREATE (:RowSmoke {smoke_id: $smoke_id, name: 'a'})\
+             -[:ROW_SMOKE {smoke_id: $smoke_id}]->\
+             (:RowSmoke {smoke_id: $smoke_id, name: 'b'})",
+            params.clone(),
+        )
+        .await
+        .expect("seed row smoke graph");
+
+    let first_value = |text: &'static str| {
+        let backend = backend.clone();
+        let params = params.clone();
+        async move {
+            let result = backend
+                .execute_query(text, params)
+                .await
+                .unwrap_or_else(|err| panic!("{text}: {err:?}"));
+            assert_eq!(result.rows.len(), 1, "{text}");
+            let values = &result.rows[0].values;
+            assert_eq!(values.len(), 1, "{text}");
+            values.get(&VarId(0)).cloned().expect("value at VarId(0)")
+        }
+    };
+
+    // `n` and `r` are the row's value, with or without other columns.
+    for text in [
+        "MATCH (n {smoke_id: $smoke_id, name: 'a'}) RETURN n",
+        "MATCH (n {smoke_id: $smoke_id, name: 'a'}) RETURN count(*) AS total, n",
+    ] {
+        assert!(
+            matches!(first_value(text).await, grm_rs::KernelValue::Node(node) if node.props["name"] == json!("a")),
+            "{text}"
+        );
+    }
+    for text in [
+        "MATCH ()-[r {smoke_id: $smoke_id}]->() RETURN r",
+        "MATCH ()-[r {smoke_id: $smoke_id}]->() RETURN r, count(*) AS total",
+    ] {
+        assert!(
+            matches!(first_value(text).await, grm_rs::KernelValue::Rel(rel) if rel.ty == "ROW_SMOKE"),
+            "{text}"
+        );
+    }
+
+    // A lone node or relationship column under another name is still an entity.
+    assert!(matches!(
+        first_value("MATCH (m {smoke_id: $smoke_id, name: 'b'}) RETURN m").await,
+        grm_rs::KernelValue::Node(node) if node.props["name"] == json!("b")
+    ));
+    assert!(matches!(
+        first_value("MATCH ()-[e {smoke_id: $smoke_id}]->() RETURN e").await,
+        grm_rs::KernelValue::Rel(rel) if rel.ty == "ROW_SMOKE"
+    ));
+
+    // Several columns with no `n`/`r` have no VarId mapping: the row has no values.
+    let result = backend
+        .execute_query(
+            "MATCH (m {smoke_id: $smoke_id}) RETURN count(m) AS total, max(m.name) AS top",
+            params.clone(),
+        )
+        .await
+        .expect("multi-column scalar query");
+    assert_eq!(result.rows.len(), 1);
+    assert!(result.rows[0].values.is_empty());
+
+    backend
+        .execute_query(
+            "MATCH (n {smoke_id: $smoke_id}) DETACH DELETE n",
+            params.clone(),
+        )
+        .await
+        .expect("clean row smoke graph");
+}
+
+async fn scalar_rows(backend: &Neo4jBackend, text: &str, params: &Value) -> Vec<Value> {
+    backend
+        .execute_query(text, params.clone())
+        .await
+        .unwrap_or_else(|err| panic!("{text}: {err:?}"))
+        .rows
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.values.len(), 1, "{text}");
+            match row.values.get(&VarId(0)) {
+                Some(grm_rs::KernelValue::Scalar(value)) => value.clone(),
+                other => panic!("{text}: expected a scalar at VarId(0), got {other:?}"),
+            }
+        })
+        .collect()
 }

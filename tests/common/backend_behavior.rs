@@ -405,7 +405,17 @@ where
             );
         }
         NativeQueryExpectation::Supported => {
-            backend.execute_query("RETURN 1", json!({})).await?;
+            // The value itself, not only the absence of an error: a scalar
+            // result must not come back as a row with no values.
+            for text in ["RETURN 1", "RETURN 1 AS x"] {
+                let result = backend.execute_query(text, json!({})).await?;
+                assert_eq!(result.rows.len(), 1, "{text}");
+                let values = result.rows[0].values.values().collect::<Vec<_>>();
+                assert!(
+                    matches!(values.as_slice(), [KernelValue::Scalar(value)] if *value == json!(1)),
+                    "{text}: expected one scalar 1, got {values:?}"
+                );
+            }
         }
     }
     Ok(())

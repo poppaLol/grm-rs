@@ -395,20 +395,55 @@ fn graph_query_row(q: &GraphQuery, row: Row) -> Result<QueryRow> {
     Ok(QueryRow { values })
 }
 
+/// Map one row of a native string query to a `QueryRow`.
+///
+/// A column named `n` holding a node, or failing that a column named `r`
+/// holding a relationship, is the row's value, whatever else is returned.
+/// Otherwise a row with exactly one column carries that column: a node, a
+/// relationship, or any other value as `KernelValue::Scalar` (for example
+/// `RETURN count(n)`). The value is keyed by `VarId(0)`. A scalar is decoded
+/// the way node and relationship properties are; a value the driver cannot
+/// decode that way is a mapping error, not an empty row.
+///
+/// `QueryRow` is keyed by `VarId`, not by column name, and the driver does not
+/// keep column order, so a row with several columns and no `n`/`r` has no
+/// defined mapping and still comes back with no values.
 fn single_value_row(row: Row) -> Result<QueryRow> {
     if let Ok(node) = row.get::<Node>("n") {
-        return Ok(QueryRow {
-            values: BTreeMap::from([(VarId(0), KernelValue::Node(node_value(node)?))]),
-        });
+        return Ok(single_value(KernelValue::Node(node_value(node)?)));
     }
     if let Ok(rel) = row.get::<Relation>("r") {
-        return Ok(QueryRow {
-            values: BTreeMap::from([(VarId(0), KernelValue::Rel(rel_value(rel)?))]),
-        });
+        return Ok(single_value(KernelValue::Rel(rel_value(rel)?)));
     }
-    Ok(QueryRow {
-        values: BTreeMap::new(),
-    })
+
+    // The driver exposes neither the column names nor their order directly.
+    let columns = row
+        .to_strict::<BTreeMap<String, serde::de::IgnoredAny>>()
+        .map_err(neo4j_value_err)?;
+    let mut names = columns.into_keys();
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return Ok(QueryRow {
+            values: BTreeMap::new(),
+        });
+    };
+    let value = if let Ok(node) = row.get::<Node>(&name) {
+        KernelValue::Node(node_value(node)?)
+    } else if let Ok(rel) = row.get::<Relation>(&name) {
+        KernelValue::Rel(rel_value(rel)?)
+    } else {
+        KernelValue::Scalar(row.get::<Value>(&name).map_err(|err| {
+            GrmError::Mapping(format!(
+                "Neo4j result column '{name}' could not be mapped to a scalar: {err}"
+            ))
+        })?)
+    };
+    Ok(single_value(value))
+}
+
+fn single_value(value: KernelValue) -> QueryRow {
+    QueryRow {
+        values: BTreeMap::from([(VarId(0), value)]),
+    }
 }
 
 fn stored_node(node: Node) -> Result<StoredNode> {
