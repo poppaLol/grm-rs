@@ -223,19 +223,21 @@ class _SyncGraphAdapter:
         limit: Optional[int] = None,
         offset: Optional[int] = None,
     ) -> List[GraphEntity]:
+        # Only the options the caller gave are passed on: the Neo4j session finds
+        # by model and filters alone, and takes none of these keywords.
+        options = {
+            "via": via,
+            "end_filters": end_filters,
+            "edge_filters": edge_filters,
+            "return_": return_,
+            "order": order,
+            "limit": limit,
+            "offset": offset,
+        }
+        given = {name: value for name, value in options.items() if value is not None}
         return cast(
             List[GraphEntity],
-            self._native.node_find(
-                model_name,
-                filters,
-                via=via,
-                end_filters=end_filters,
-                edge_filters=edge_filters,
-                return_=return_,
-                order=order,
-                limit=limit,
-                offset=offset,
-            ),
+            self._native.node_find(model_name, filters, **given),
         )
 
     def edge_update(

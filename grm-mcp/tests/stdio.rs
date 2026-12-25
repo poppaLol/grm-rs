@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -113,37 +114,53 @@ async fn http_client_with_args(
     unreachable!("every attempt returns, retries, or panics")
 }
 
-async fn neo4j_client() -> Option<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
+/// A `NEO4J_*` setting. The Neo4j tests are ignored by default, so one that runs
+/// was asked for: a missing setting fails it, where a skip would read as a pass.
+fn neo4j_env(name: &str) -> String {
+    env::var(name).unwrap_or_else(|_| {
+        panic!("set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD to run the Neo4j MCP tests; {name} is not set")
+    })
+}
+
+fn neo4j_config() -> Neo4jConfig {
+    Neo4jConfig {
+        uri: neo4j_env("NEO4J_URI"),
+        user: neo4j_env("NEO4J_USER"),
+        password: neo4j_env("NEO4J_PASSWORD"),
+    }
+}
+
+async fn neo4j_client() -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
     neo4j_client_with_schema_template(None).await
 }
 
 /// A Neo4j-mode server that keeps its schema memory in the local file `template`.
 async fn neo4j_client_with_schema_template(
     template: Option<&Path>,
-) -> Option<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
-    let uri = env::var("NEO4J_URI").ok()?;
-    let user = env::var("NEO4J_USER").ok()?;
-    let password = env::var("NEO4J_PASSWORD").ok()?;
+) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    let Neo4jConfig {
+        uri,
+        user,
+        password,
+    } = neo4j_config();
     let command = Command::new(env!("CARGO_BIN_EXE_grm-mcp"));
 
-    Some(
-        ().serve(
-            TokioChildProcess::new(command.configure(|cmd| {
-                cmd.kill_on_drop(true)
-                    .env("GRM_BACKEND", "neo4j")
-                    .env("NEO4J_URI", uri)
-                    .env("NEO4J_USER", user)
-                    .env("NEO4J_PASSWORD", password);
-                match template {
-                    Some(template) => cmd.env("GRM_SCHEMA_TEMPLATE", template),
-                    None => cmd.env_remove("GRM_SCHEMA_TEMPLATE"),
-                };
-            }))
-            .expect("spawn grm-mcp in Neo4j mode"),
-        )
-        .await
-        .expect("connect to grm-mcp"),
+    ().serve(
+        TokioChildProcess::new(command.configure(|cmd| {
+            cmd.kill_on_drop(true)
+                .env("GRM_BACKEND", "neo4j")
+                .env("NEO4J_URI", uri)
+                .env("NEO4J_USER", user)
+                .env("NEO4J_PASSWORD", password);
+            match template {
+                Some(template) => cmd.env("GRM_SCHEMA_TEMPLATE", template),
+                None => cmd.env_remove("GRM_SCHEMA_TEMPLATE"),
+            };
+        }))
+        .expect("spawn grm-mcp in Neo4j mode"),
     )
+    .await
+    .expect("connect to grm-mcp")
 }
 
 async fn grpc_service(root: PathBuf) -> (String, JoinHandle<()>) {
@@ -731,53 +748,81 @@ fn unique_smoke_id() -> String {
         .duration_since(UNIX_EPOCH)
         .expect("system clock after epoch")
         .as_nanos();
-    format!("grm-mcp-neo4j-batch-{nanos}")
+    // The clock alone does not separate tests that start together: two of them
+    // sharing an id delete each other's Neo4j data when the first one cleans up.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "grm-mcp-neo4j-batch-{nanos}-{}-{sequence}",
+        std::process::id()
+    )
 }
 
 async fn cleanup_neo4j_smoke_graph(smoke_id: &str) {
-    let Ok(uri) = env::var("NEO4J_URI") else {
-        return;
-    };
-    let Ok(user) = env::var("NEO4J_USER") else {
-        return;
-    };
-    let Ok(password) = env::var("NEO4J_PASSWORD") else {
-        return;
-    };
-    let backend = Neo4jBackend::connect(Neo4jConfig {
-        uri,
-        user,
-        password,
-    })
-    .await
-    .expect("connect Neo4j for smoke cleanup");
-    backend
-        .execute_query(
-            "MATCH (n) WHERE n.smoke_id = $smoke_id DETACH DELETE n",
-            json!({ "smoke_id": smoke_id }),
-        )
+    try_cleanup_neo4j_smoke_graph(smoke_id)
         .await
         .expect("cleanup Neo4j MCP smoke graph");
 }
 
-/// Count the Neo4j nodes a smoke test wrote, read from Neo4j directly.
-async fn count_neo4j_smoke_nodes(smoke_id: &str) -> usize {
-    let backend = Neo4jBackend::connect(Neo4jConfig {
-        uri: env::var("NEO4J_URI").expect("NEO4J_URI"),
-        user: env::var("NEO4J_USER").expect("NEO4J_USER"),
-        password: env::var("NEO4J_PASSWORD").expect("NEO4J_PASSWORD"),
-    })
-    .await
-    .expect("connect Neo4j for smoke count");
-    backend
+async fn try_cleanup_neo4j_smoke_graph(smoke_id: &str) -> grm_rs::Result<()> {
+    Neo4jBackend::connect(neo4j_config())
+        .await?
         .execute_query(
-            "MATCH (n) WHERE n.smoke_id = $smoke_id RETURN n",
+            "MATCH (n) WHERE n.smoke_id = $smoke_id DETACH DELETE n",
             json!({ "smoke_id": smoke_id }),
         )
+        .await?;
+    Ok(())
+}
+
+/// Deletes a Neo4j test's data when the test ends, including when it fails, so a
+/// failed run leaves nothing behind for the next run on the same database.
+struct Neo4jSmokeCleanup(String);
+
+impl Drop for Neo4jSmokeCleanup {
+    fn drop(&mut self) {
+        let smoke_id = self.0.clone();
+        // Drop cannot await, and the test's runtime may be unwinding: use another.
+        let cleanup = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|runtime| runtime.block_on(try_cleanup_neo4j_smoke_graph(&smoke_id)))
+        });
+        if !matches!(cleanup.join(), Ok(Ok(Ok(())))) {
+            eprintln!("could not clean up Neo4j smoke data {}", self.0);
+        }
+    }
+}
+
+/// Count the Neo4j nodes carrying `label`, read from Neo4j directly.
+async fn count_neo4j_label_nodes(label: &str) -> usize {
+    neo4j_rows(&format!("MATCH (n:{label}) RETURN n"), json!({})).await
+}
+
+/// Count the Neo4j relationships of type `rel_type`, read from Neo4j directly.
+async fn count_neo4j_typed_edges(rel_type: &str) -> usize {
+    neo4j_rows(&format!("MATCH ()-[r:{rel_type}]->() RETURN r"), json!({})).await
+}
+
+async fn neo4j_rows(cypher: &str, params: Value) -> usize {
+    Neo4jBackend::connect(neo4j_config())
         .await
-        .expect("find Neo4j MCP smoke nodes")
+        .expect("connect Neo4j for smoke count")
+        .execute_query(cypher, params)
+        .await
+        .expect("count Neo4j MCP smoke records")
         .rows
         .len()
+}
+
+/// Count the Neo4j nodes a smoke test wrote, read from Neo4j directly.
+async fn count_neo4j_smoke_nodes(smoke_id: &str) -> usize {
+    neo4j_rows(
+        "MATCH (n) WHERE n.smoke_id = $smoke_id RETURN n",
+        json!({ "smoke_id": smoke_id }),
+    )
+    .await
 }
 
 /// The node and edge model names `grm_schema_list` reports.
@@ -1265,11 +1310,9 @@ async fn grpc_service_mode_create_or_open_reuses_existing_workspace() {
 #[tokio::test]
 #[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
 async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
-    let Some(client) = neo4j_client().await else {
-        eprintln!("skipping Neo4j MCP smoke test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD");
-        return;
-    };
+    let client = neo4j_client().await;
     let smoke_id = unique_smoke_id();
+    let _cleanup = Neo4jSmokeCleanup(smoke_id.clone());
 
     let schema = call(&client, "grm_schema_list", json!({})).await;
     assert_eq!(schema["backend"]["mode"], json!("neo4j"));
@@ -1399,7 +1442,7 @@ async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
     .await;
     assert_eq!(found_nodes["nodes"].as_array().unwrap().len(), 1);
 
-    call(
+    let zoe = call(
         &client,
         "grm_node_create",
         json!({
@@ -1408,6 +1451,9 @@ async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
         }),
     )
     .await;
+    let zoe_id = zoe["id"].as_i64().unwrap();
+    // Neo4j hands a freed internal id to the next record created, so the later
+    // node can hold the lower id: ordering by the id field is not creation order.
     let paged_nodes = call(
         &client,
         "grm_node_find",
@@ -1418,6 +1464,18 @@ async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
     )
     .await;
     assert_eq!(paged_nodes["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(paged_nodes["nodes"][0]["id"], json!(user_id.min(zoe_id)));
+    let paged_nodes = call(
+        &client,
+        "grm_node_find",
+        json!({
+            "model": "GrmMcpSmokeUser",
+            "filters": { "smoke_id": smoke_id, "order": "name:asc", "limit": 1 }
+        }),
+    )
+    .await;
+    assert_eq!(paged_nodes["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(paged_nodes["nodes"][0]["id"], json!(user_id));
     assert_eq!(
         paged_nodes["nodes"][0]["props"]["name"],
         json!("Alice Updated")
@@ -1458,11 +1516,23 @@ async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
         summary["backend"]["scope"],
         json!("session-local runtime schema models")
     );
-    assert_eq!(summary["nodes"]["by_model"]["GrmMcpSmokeUser"], json!(2));
-    assert_eq!(summary["nodes"]["by_model"]["GrmMcpSmokePost"], json!(1));
+    // The summary counts every record of a model, whichever run wrote it, so
+    // what it should say is what Neo4j holds, not what this run created.
+    let users = count_neo4j_label_nodes("GrmMcpSmokeUser").await;
+    let posts = count_neo4j_label_nodes("GrmMcpSmokePost").await;
+    let authored = count_neo4j_typed_edges("GRM_MCP_SMOKE_AUTHORED").await;
+    assert!(users >= 2 && posts >= 1 && authored >= 1);
+    assert_eq!(
+        summary["nodes"]["by_model"]["GrmMcpSmokeUser"],
+        json!(users)
+    );
+    assert_eq!(
+        summary["nodes"]["by_model"]["GrmMcpSmokePost"],
+        json!(posts)
+    );
     assert_eq!(
         summary["edges"]["by_model"]["GRM_MCP_SMOKE_AUTHORED"],
-        json!(1)
+        json!(authored)
     );
 
     let paged_edges = call(
@@ -1637,13 +1707,9 @@ async fn neo4j_batch_defines_schema_creates_graph_and_finds_records() {
 #[tokio::test]
 #[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
 async fn neo4j_mcp_round_trips_extended_primitives() {
-    let Some(client) = neo4j_client().await else {
-        eprintln!(
-            "skipping Neo4j MCP primitive smoke test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD"
-        );
-        return;
-    };
+    let client = neo4j_client().await;
     let smoke_id = unique_smoke_id();
+    let _cleanup = Neo4jSmokeCleanup(smoke_id.clone());
     let event_id = json!({ "$grm_type": "uuid", "value": "123e4567-e89b-12d3-a456-426614174000" });
 
     let result = call(
@@ -1801,13 +1867,9 @@ async fn neo4j_failed_schema_save_does_not_keep_the_model_defined() {
     let template = temp.path().join("schema.json");
     let log = temp.path().join("schema.json.log");
     let kept = temp.path().join("kept");
-    let Some(client) = neo4j_client_with_schema_template(Some(&template)).await else {
-        eprintln!(
-            "skipping Neo4j MCP schema save test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD"
-        );
-        return;
-    };
+    let client = neo4j_client_with_schema_template(Some(&template)).await;
     let smoke_id = unique_smoke_id();
+    let _cleanup = Neo4jSmokeCleanup(smoke_id.clone());
     let define_node = |name: &str| {
         json!({
             "name": name,
@@ -1904,9 +1966,7 @@ async fn neo4j_failed_schema_save_does_not_keep_the_model_defined() {
     );
     client.cancel().await.unwrap();
 
-    let restarted = neo4j_client_with_schema_template(Some(&template))
-        .await
-        .expect("restart grm-mcp in Neo4j mode");
+    let restarted = neo4j_client_with_schema_template(Some(&template)).await;
     let schema = call(&restarted, "grm_schema_list", json!({})).await;
     assert_eq!(schema_model_names(&schema), defined);
     restarted.cancel().await.unwrap();
@@ -1919,13 +1979,9 @@ async fn neo4j_batch_with_a_failed_schema_save_writes_nothing_to_neo4j() {
     let temp = tempdir().unwrap();
     let template = temp.path().join("schema.json");
     let log = temp.path().join("schema.json.log");
-    let Some(client) = neo4j_client_with_schema_template(Some(&template)).await else {
-        eprintln!(
-            "skipping Neo4j MCP batch schema save test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD"
-        );
-        return;
-    };
+    let client = neo4j_client_with_schema_template(Some(&template)).await;
     let smoke_id = unique_smoke_id();
+    let _cleanup = Neo4jSmokeCleanup(smoke_id.clone());
     let batch = json!({
         "atomic": true,
         "ops": [
@@ -1978,9 +2034,7 @@ async fn neo4j_batch_with_a_failed_schema_save_writes_nothing_to_neo4j() {
     client.cancel().await.unwrap();
 
     // Both definitions were saved, and a restarted server recovers them.
-    let restarted = neo4j_client_with_schema_template(Some(&template))
-        .await
-        .expect("restart grm-mcp in Neo4j mode");
+    let restarted = neo4j_client_with_schema_template(Some(&template)).await;
     let schema = call(&restarted, "grm_schema_list", json!({})).await;
     assert_eq!(
         schema_model_names(&schema),

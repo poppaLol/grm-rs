@@ -14,10 +14,10 @@ async fn in_memory_backend_satisfies_shared_behavior() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
 async fn neo4j_backend_satisfies_shared_behavior_when_env_is_set() -> Result<()> {
-    let Some(config) = neo4j_config_from_env() else {
-        eprintln!("skipping Neo4j behavior test; set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD");
-        return Ok(());
-    };
+    // This test is ignored by default, so a run was asked for: missing settings
+    // fail it, where a skip would read as a pass.
+    let config = neo4j_config_from_env()
+        .expect("set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD to run the Neo4j behavior test");
 
     let run_id = unique_behavior_run_id();
     let graph = Graph::new(&config.uri, &config.user, &config.password)
@@ -67,5 +67,5 @@ fn unique_behavior_run_id() -> String {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos();
-    format!("grm-rs-behavior-{nanos}")
+    format!("grm-rs-behavior-{nanos}-{}", std::process::id())
 }

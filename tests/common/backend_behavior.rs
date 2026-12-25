@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grm_rs::dsl::{Direction, HopMatch, MatchClause, NodeMatch, Return, VarId};
@@ -521,5 +522,8 @@ fn unique_smoke_id() -> String {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos();
-    format!("grm-rs-behavior-{nanos}")
+    // The clock alone does not separate ids taken close together.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("grm-rs-behavior-{nanos}-{}-{sequence}", std::process::id())
 }
