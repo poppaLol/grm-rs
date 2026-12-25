@@ -894,8 +894,11 @@ async fn guided_model_creation_and_listing_work() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(state.model("User").is_some());
-    assert!(output.contains("Model 'User' created."));
-    assert!(output.contains("Session models:"));
+    assert!(output.contains("Defined node model User\n"));
+    assert!(
+        output.contains("Models\n+-------+----------+--------+\n| model | id field | fields |\n")
+    );
+    assert!(output.contains("| User  | userId   | 2      |\n"));
     assert!(output.contains("Id: userId (int)"));
     assert!(output.contains("name: string (required)"));
     assert!(output.contains("age: int (optional)"));
@@ -930,8 +933,7 @@ async fn choosing_first_instance_launches_creation_flow() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(output.contains("Creating instance of 'User'."));
-    assert!(output.contains("Created node"));
-    assert!(output.contains("userId="));
+    assert!(output.contains("Node User userId=1 {name=Alice}\n"));
 }
 
 #[tokio::test]
@@ -1210,8 +1212,9 @@ async fn guided_relationship_model_creation_and_listing_work() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(state.rel_model("Authored").is_some());
-    assert!(output.contains("Link 'Authored' created."));
-    assert!(output.contains("Session links:"));
+    assert!(output.contains("Defined edge model Authored\n"));
+    assert!(output.contains("Links\n+----------+------------+--------------+--------+\n"));
+    assert!(output.contains("| Authored | authoredId | User -> Post | 1      |\n"));
     assert!(output.contains("Type: Authored"));
     assert!(output.contains("From: User"));
     assert!(output.contains("To: Post"));
@@ -1229,6 +1232,8 @@ async fn node_find_uses_dotted_query_syntax() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("Node User userId=1 {age=42 name=Alice}"));
     assert!(!output.contains("userId=2 {name=Bob}"));
@@ -1262,6 +1267,8 @@ async fn node_find_supports_quoted_values_with_spaces() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("1 nodes matched model 'User'."));
     assert!(output.contains("Node User userId=1 {name=\"Alice Jones\"}"));
@@ -1297,6 +1304,8 @@ async fn node_find_traverses_to_related_end_nodes() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("1 nodes matched model 'Post'."));
     assert!(output.contains("Node Post postId=3"));
@@ -1316,6 +1325,8 @@ async fn node_find_traversal_supports_edge_filters_and_return_edge() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("1 edges matched link 'Accessed'."));
     assert!(output.contains("Edge Accessed accessedId=1 from=1 to=2 {accessedOn=2026-04-20}"));
@@ -3083,6 +3094,8 @@ async fn node_find_supports_order_limit_and_offset() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("2 nodes matched model 'User'."));
     assert!(output.contains("Node User userId=1 {age=42 name=Alice}"));
@@ -3102,6 +3115,8 @@ async fn node_find_supports_multi_field_ordering() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     let alice_pos = output
         .find("Node User userId=2 {age=42 name=Alice}")
@@ -3127,6 +3142,8 @@ async fn edge_find_supports_endpoint_filters_and_comparison_operators() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     assert!(output.contains("1 edges matched link 'Authored'."));
     assert!(output.contains("Edge Authored authoredId=2 from=1 to=3 {year=2025}"));
@@ -3145,6 +3162,8 @@ async fn edge_find_supports_multi_field_ordering() {
 
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
+    // Creates print their rows too, so look only at what the find printed.
+    let output = last_command_output(&output);
 
     let rel_2025 = output
         .find("Edge Authored authoredId=3 from=1 to=4 {year=2025}")
@@ -3291,9 +3310,11 @@ async fn node_update_and_delete_work() {
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
 
-    assert!(output.contains("Updated node User userId=1 {age=43 name=Alice}"));
-    assert!(output.contains("Node User userId=1 {age=43 name=Alice}"));
-    assert!(output.contains("Deleted node User 1."));
+    assert!(output.contains("grm(session)> Node User userId=1 {age=43 name=Alice}\n"));
+    assert!(
+        output.contains("1 nodes matched model 'User'.\nNode User userId=1 {age=43 name=Alice}\n")
+    );
+    assert!(output.contains("Deleted node User userId=1\n"));
     assert!(output.contains("No nodes matched model 'User'."));
 }
 
@@ -3310,8 +3331,10 @@ async fn node_update_supports_quoted_strings_and_multiple_fields() {
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
 
-    assert!(output.contains("Updated node User userId=1 {age=43 name=\"Alice Johnson\"}"));
-    assert!(output.contains("Node User userId=1 {age=43 name=\"Alice Johnson\"}"));
+    assert!(output.contains("grm(session)> Node User userId=1 {age=43 name=\"Alice Johnson\"}\n"));
+    assert!(output.contains(
+        "1 nodes matched model 'User'.\nNode User userId=1 {age=43 name=\"Alice Johnson\"}\n"
+    ));
 }
 
 #[tokio::test]
@@ -3327,9 +3350,11 @@ async fn edge_update_and_delete_work() {
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
 
-    assert!(output.contains("Updated edge Authored authoredId=1 from=1 to=2 {year=2025}"));
-    assert!(output.contains("Edge Authored authoredId=1 from=1 to=2 {year=2025}"));
-    assert!(output.contains("Deleted edge Authored 1."));
+    assert!(output.contains("grm(session)> Edge Authored authoredId=1 from=1 to=2 {year=2025}\n"));
+    assert!(output.contains(
+        "1 edges matched link 'Authored'.\nEdge Authored authoredId=1 from=1 to=2 {year=2025}\n"
+    ));
+    assert!(output.contains("Deleted edge Authored authoredId=1\n"));
     assert!(output.contains("No edges matched link 'Authored'."));
 }
 
@@ -3346,10 +3371,12 @@ async fn edge_update_supports_string_date_properties() {
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
 
-    assert!(
-        output.contains("Updated edge Authored authoredId=1 from=1 to=2 {authoredOn=2026-04-12}")
-    );
-    assert!(output.contains("Edge Authored authoredId=1 from=1 to=2 {authoredOn=2026-04-12}"));
+    assert!(output.contains(
+        "grm(session)> Edge Authored authoredId=1 from=1 to=2 {authoredOn=2026-04-12}\n"
+    ));
+    assert!(output.contains(
+        "1 edges matched link 'Authored'.\nEdge Authored authoredId=1 from=1 to=2 {authoredOn=2026-04-12}\n"
+    ));
 }
 
 #[tokio::test]
@@ -3365,7 +3392,7 @@ async fn deleting_node_removes_attached_edges_via_session_commands() {
     let (_, _, output) = session.into_parts();
     let output = String::from_utf8(output).unwrap();
 
-    assert!(output.contains("Deleted node User 1."));
+    assert!(output.contains("Deleted node User userId=1\n"));
     assert!(output.contains("No edges matched link 'Authored'."));
 }
 
@@ -3474,8 +3501,8 @@ async fn session_import_loads_interchange_json_into_empty_session() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(output.contains("Imported graph from JSON file"));
-    assert!(output.contains("User [2 fields, label=User]"));
-    assert!(output.contains("Authored [1 fields, User -> Post, type=Authored]"));
+    assert!(output.contains("| User  | userId   | 2      |\n"));
+    assert!(output.contains("| Authored | authoredId | User -> Post | 1      |\n"));
     assert!(output.contains("1 nodes matched model 'User'."));
     assert!(output.contains("Node User userId=1 {age=42 name=Alice}"));
     assert!(output.contains("1 edges matched link 'Authored'."));
@@ -4596,4 +4623,12 @@ async fn session_describe_summarizes_current_state() {
     assert!(output.contains("| node |"));
     assert!(output.contains("| edge |"));
     assert!(output.contains("Autocommit: off"));
+}
+
+/// What the last command before `session.exit` printed in an interactive session.
+fn last_command_output(output: &str) -> &str {
+    let mut sections = output.rsplit("grm(session)> ");
+    // The last prompt is the one that read `session.exit`.
+    sections.next();
+    sections.next().unwrap()
 }

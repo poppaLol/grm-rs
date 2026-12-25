@@ -118,7 +118,7 @@ edge.create ACTEDIN from=actor to=movie role="Lead"
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Running service setup script:"));
     assert!(stdout.contains("Service setup script complete."));
-    assert!(stdout.contains("Node Movie id=2"));
+    assert!(stdout.contains("1 nodes matched model 'Movie'.\nNode Movie movieId=2"));
     assert!(stdout.contains("title=\"Graph Film\""));
     assert!(temp.path().join("cli-script-smoke.bin").exists());
 }
@@ -149,7 +149,7 @@ async fn grpc_service_session_runs_checked_in_movie_demonstrator() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Service setup script complete."));
-    assert!(stdout.contains("Edge ACTEDIN id=1 from=1 to=4"));
+    assert!(stdout.contains("Edge ACTEDIN actedInId=1 from=1 to=4"));
     assert!(stdout.contains("role=Neo"));
     assert!(temp.path().join("movies-demo.bin").exists());
 }
@@ -285,7 +285,7 @@ async fn grpc_service_session_create_open_reopen_uses_binary_workspace() {
     let stdout = String::from_utf8(opened.stdout).unwrap();
     assert!(stdout.contains("Mode: open"));
     assert!(stdout.contains("Persistence format: binary (default)"));
-    assert!(stdout.contains("Node User id=1 {name=Ada}"));
+    assert!(stdout.contains("1 nodes matched model 'User'.\nNode User userId=1 {name=Ada}"));
 
     let reopen_endpoint = endpoint.clone();
     let reopened = tokio::task::spawn_blocking(move || {
@@ -305,7 +305,7 @@ async fn grpc_service_session_create_open_reopen_uses_binary_workspace() {
     assert!(reopened.status.success());
     let stdout = String::from_utf8(reopened.stdout).unwrap();
     assert!(stdout.contains("Mode: open"));
-    assert!(stdout.contains("Node User id=1 {name=Ada}"));
+    assert!(stdout.contains("1 nodes matched model 'User'.\nNode User userId=1 {name=Ada}"));
     assert!(stdout.contains("Stored rows: 1 nodes, 0 edges"));
     assert!(stdout.contains("| node | User | 1"));
 }
@@ -334,20 +334,22 @@ async fn grpc_service_session_node_find_supports_traversal_terms() {
     assert!(stdout.contains("Service-backed workspace session ready"));
     assert!(stdout.contains("Mode: create"));
     assert!(stdout.contains("Persistence format: binary (default)"));
-    assert!(stdout.contains("Node Post id=2 {title=Traversal}"));
+    assert!(stdout.contains("1 nodes matched model 'Post'.\nNode Post postId=2 {title=Traversal}"));
     assert!(stdout.contains(
         r#"{"id":1,"kind":"node","labels":["User"],"model":"User","props":{"name":"Ada"}}"#
     ));
-    assert!(stdout.contains("| id | labels | name |"));
-    assert!(stdout.contains("Edge Authored id=1 from=1 to=2 {year=2026}"));
+    assert!(stdout.contains("| userId | name |"));
+    assert!(stdout.contains(
+        "1 edges matched link 'Authored'.\nEdge Authored authoredId=1 from=1 to=2 {year=2026}"
+    ));
     assert!(stdout.contains(
         r#"{"from":1,"id":1,"kind":"edge","model":"Authored","props":{"year":2026},"to":2,"type":"Authored"}"#
     ));
-    assert!(stdout.contains("| id | from | to | type     | year |"));
-    assert!(stdout.contains("Current logical plan for node.find"));
-    assert!(stdout.contains("Profile for node.find"));
-    assert!(stdout.contains("Current logical plan for edge.find"));
-    assert!(stdout.contains("Profile for edge.find"));
+    assert!(stdout.contains("| authoredId | from | to | type     | year |"));
+    assert!(stdout.contains("Current logical plan for node.find User\n"));
+    assert!(stdout.contains("Profile for node.find User\n"));
+    assert!(stdout.contains("Current logical plan for edge.find Authored\n"));
+    assert!(stdout.contains("Profile for edge.find Authored\n"));
     assert!(stdout.contains("ExpandOut"));
     assert!(stdout.contains("RelationshipEndpointSeek"));
     assert!(stdout.contains("Result rows: 1"));

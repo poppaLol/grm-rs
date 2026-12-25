@@ -1,19 +1,26 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use grm_rs::runtime::{
-    KeyValueArg, SessionCommand, ensure_binding_available, parse_command_line, parse_int_id,
-    parse_link_define_args, parse_model_define_args, reject_introspection_format_terms,
-    resolve_binding_or_id, typed_value_payload, unknown_link_error, unknown_model_error,
-    write_link_show, write_model_show,
+    CliColors, KeyValueArg, RowShape, SessionCommand, TableHeaderKind, binding_id_or_text,
+    ensure_binding_available, parse_command_line, parse_int_id, parse_link_define_args,
+    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
+    resolve_endpoint_filter_bindings, unknown_link_error, unknown_model_error, write_edge_deleted,
+    write_edge_model_defined, write_edge_row, write_explain_heading, write_found_edges,
+    write_found_edges_table, write_found_nodes, write_found_nodes_table, write_link_list,
+    write_link_show, write_model_list, write_model_show, write_node_deleted,
+    write_node_model_defined, write_node_row, write_plan_steps, write_profile_heading,
+    write_profile_totals, write_table,
 };
 use grm_rs::{
     CliSession, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
     ExplainRequest, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest,
     ProfileRequest, PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel,
     RuntimeRelModel, RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection,
+    TraversalReturn,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
@@ -644,10 +651,17 @@ impl<'a> ServiceCliSession<'a> {
             SessionCommand::SessionDescribe { verbose } => {
                 self.write_summary(writer, verbose).await?;
             }
-            SessionCommand::ModelList | SessionCommand::LinkList => {
+            SessionCommand::ModelList => {
                 let colors = self.colors;
                 let schema = self.read_schema().await?;
-                write_service_schema(writer, &schema.node_models, &schema.edge_models, &colors)?;
+                let models = schema.node_models.iter().collect::<Vec<_>>();
+                write_model_list(writer, &models, &colors)?;
+            }
+            SessionCommand::LinkList => {
+                let colors = self.colors;
+                let schema = self.read_schema().await?;
+                let links = schema.edge_models.iter().collect::<Vec<_>>();
+                write_link_list(writer, &links, &colors)?;
             }
             SessionCommand::ModelShow { name } => {
                 let schema = self.read_schema().await?;
@@ -660,22 +674,39 @@ impl<'a> ServiceCliSession<'a> {
                 write_link_show(writer, &name, link)?;
             }
             SessionCommand::ModelDefine { args } => {
+                if args.is_empty() {
+                    return Err(interactive_define_refusal(
+                        "model.define",
+                        "model.define <Name> <id_field> [field:type:required|optional ...]",
+                    )
+                    .into());
+                }
                 let request = parse_model_define_args(&args)?;
                 self.schema = None;
-                self.client
+                let model = self
+                    .client
                     .define_node(request)
                     .await
                     .map_err(service_error)?;
-                writeln!(writer, "Defined node model")?;
+                write_node_model_defined(writer, &model.name, &self.colors)?;
             }
             SessionCommand::LinkDefine { args } => {
+                if args.is_empty() {
+                    return Err(interactive_define_refusal(
+                        "link.define",
+                        "link.define <Name> <from_model> <to_model> <id_field> \
+                         [field:type:required|optional ...]",
+                    )
+                    .into());
+                }
                 let request = parse_link_define_args(&args)?;
                 self.schema = None;
-                self.client
+                let link = self
+                    .client
                     .define_edge(request)
                     .await
                     .map_err(service_error)?;
-                writeln!(writer, "Defined edge model")?;
+                write_edge_model_defined(writer, &link.name, &self.colors)?;
             }
             SessionCommand::NodeCreate {
                 binding,
@@ -685,7 +716,8 @@ impl<'a> ServiceCliSession<'a> {
                 if let Some(binding) = &binding {
                     ensure_binding_available(&self.bindings, binding)?;
                 }
-                let props = match self.known_model(&model_name).await? {
+                let model = self.known_model(&model_name).await?;
+                let props = match &model {
                     Some(model) => model.validate_instance_input(&assignment_text(assignments))?,
                     None => guessed_assignments(assignments),
                 };
@@ -700,7 +732,13 @@ impl<'a> ServiceCliSession<'a> {
                 if let Some(binding) = binding {
                     self.bindings.insert(binding, node.id);
                 }
-                write_node(writer, &node, &self.colors)?;
+                write_node_row(
+                    writer,
+                    &node_row_name(model.as_ref(), &node),
+                    node_id_field(model.as_ref()),
+                    &node,
+                    &self.colors,
+                )?;
             }
             SessionCommand::NodeFind { model_name, terms } => {
                 self.known_model(&model_name).await?;
@@ -712,18 +750,34 @@ impl<'a> ServiceCliSession<'a> {
                     .into());
                 }
                 let request = self.node_find_request(model_name, terms).await?;
+                let returned = node_find_returns(&request, self.schema.as_ref());
                 let found = self
                     .client
                     .find_node_results(request)
                     .await
                     .map_err(service_error)?;
-                write_service_find_results(
-                    writer,
-                    &found.nodes,
-                    &found.edges,
-                    format,
-                    &self.colors,
-                )?;
+                match returned {
+                    FindReturns::Nodes(shape) => {
+                        let shape = shape.unwrap_or_else(|| undeclared_node_shape(&found.nodes));
+                        write_service_found_nodes(
+                            writer,
+                            &shape,
+                            &found.nodes,
+                            format,
+                            &self.colors,
+                        )?;
+                    }
+                    FindReturns::Edges(shape) => {
+                        let shape = shape.unwrap_or_else(|| undeclared_edge_shape(&found.edges));
+                        write_service_found_edges(
+                            writer,
+                            &shape,
+                            &found.edges,
+                            format,
+                            &self.colors,
+                        )?;
+                    }
+                }
             }
             SessionCommand::NodeUpdate {
                 model_name,
@@ -732,7 +786,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 let model = self.known_model(&model_name).await?;
                 let id = self.id_or_binding(&id, "node id")?;
-                let props = match model {
+                let props = match &model {
                     Some(model) => model.validate_update_input(&assignment_text(assignments))?,
                     None => guessed_assignments(assignments),
                 };
@@ -745,10 +799,16 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_node(writer, &node, &self.colors)?;
+                write_node_row(
+                    writer,
+                    &node_row_name(model.as_ref(), &node),
+                    node_id_field(model.as_ref()),
+                    &node,
+                    &self.colors,
+                )?;
             }
             SessionCommand::NodeDelete { model_name, id } => {
-                self.known_model(&model_name).await?;
+                let model = self.known_model(&model_name).await?;
                 let deleted = self
                     .client
                     .delete_node(NodeDeleteRequest {
@@ -757,7 +817,13 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                writeln!(writer, "Deleted node {} id={}", deleted.model, deleted.id)?;
+                write_node_deleted(
+                    writer,
+                    &deleted.model,
+                    node_id_field(model.as_ref()),
+                    deleted.id,
+                    &self.colors,
+                )?;
             }
             SessionCommand::EdgeCreate {
                 model_name,
@@ -777,7 +843,7 @@ impl<'a> ServiceCliSession<'a> {
                 let to = resolve_binding_or_id(&self.bindings, &to, "to")?;
                 let from = parse_int_id(&from, "from node")?;
                 let to = parse_int_id(&to, "to node")?;
-                let props = match link {
+                let props = match &link {
                     Some(link) => link.validate_instance_input(&values)?,
                     None => guessed_values(values),
                 };
@@ -791,10 +857,16 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_edge(writer, &edge, &self.colors)?;
+                write_edge_row(
+                    writer,
+                    edge_link_name(link.as_ref(), &edge),
+                    edge_id_field(link.as_ref()),
+                    &edge,
+                    &self.colors,
+                )?;
             }
             SessionCommand::EdgeFind { model_name, terms } => {
-                self.known_link(&model_name).await?;
+                let link = self.known_link(&model_name).await?;
                 let format = service_output_format(&terms)?;
                 if format == ServiceOutputFormat::Graph {
                     return Err(grm_rs::GrmError::NotSupported(
@@ -808,7 +880,11 @@ impl<'a> ServiceCliSession<'a> {
                     .find_edges(request)
                     .await
                     .map_err(service_error)?;
-                write_service_find_results(writer, &[], &found.edges, format, &self.colors)?;
+                let shape = match &link {
+                    Some(link) => RowShape::from(link),
+                    None => undeclared_edge_shape(&found.edges),
+                };
+                write_service_found_edges(writer, &shape, &found.edges, format, &self.colors)?;
             }
             SessionCommand::EdgeUpdate {
                 model_name,
@@ -817,7 +893,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 let link = self.known_link(&model_name).await?;
                 let id = self.id_or_binding(&id, "edge id")?;
-                let props = match link {
+                let props = match &link {
                     Some(link) => link.validate_update_input(&assignment_text(assignments))?,
                     None => guessed_assignments(assignments),
                 };
@@ -830,10 +906,16 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_edge(writer, &edge, &self.colors)?;
+                write_edge_row(
+                    writer,
+                    edge_link_name(link.as_ref(), &edge),
+                    edge_id_field(link.as_ref()),
+                    &edge,
+                    &self.colors,
+                )?;
             }
             SessionCommand::EdgeDelete { model_name, id } => {
-                self.known_link(&model_name).await?;
+                let link = self.known_link(&model_name).await?;
                 let deleted = self
                     .client
                     .delete_edge(EdgeDeleteRequest {
@@ -842,7 +924,13 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                writeln!(writer, "Deleted edge {} id={}", deleted.model, deleted.id)?;
+                write_edge_deleted(
+                    writer,
+                    &deleted.model,
+                    edge_id_field(link.as_ref()),
+                    deleted.id,
+                    &self.colors,
+                )?;
             }
             SessionCommand::SessionExplainNodeFind {
                 model_name,
@@ -851,7 +939,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 self.known_model(&model_name).await?;
                 reject_introspection_format_terms(&terms)?;
-                let request = self.node_find_request(model_name, terms).await?;
+                let request = self.node_find_request(model_name.clone(), terms).await?;
                 let explain = self
                     .client
                     .explain(ExplainRequest {
@@ -859,7 +947,7 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_service_explain(writer, &explain)?;
+                write_service_explain(writer, &model_name, &explain)?;
             }
             SessionCommand::SessionProfileNodeFind {
                 model_name,
@@ -868,7 +956,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 self.known_model(&model_name).await?;
                 reject_introspection_format_terms(&terms)?;
-                let request = self.node_find_request(model_name, terms).await?;
+                let request = self.node_find_request(model_name.clone(), terms).await?;
                 let profile = self
                     .client
                     .profile(ProfileRequest {
@@ -876,7 +964,7 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_service_profile(writer, &profile)?;
+                write_service_profile(writer, &model_name, &profile)?;
             }
             SessionCommand::SessionExplainEdgeFind {
                 model_name,
@@ -885,7 +973,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 self.known_link(&model_name).await?;
                 reject_introspection_format_terms(&terms)?;
-                let request = self.edge_find_request(model_name, terms).await?;
+                let request = self.edge_find_request(model_name.clone(), terms).await?;
                 let explain = self
                     .client
                     .explain(ExplainRequest {
@@ -893,7 +981,7 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_service_explain(writer, &explain)?;
+                write_service_explain(writer, &model_name, &explain)?;
             }
             SessionCommand::SessionProfileEdgeFind {
                 model_name,
@@ -902,7 +990,7 @@ impl<'a> ServiceCliSession<'a> {
             } => {
                 self.known_link(&model_name).await?;
                 reject_introspection_format_terms(&terms)?;
-                let request = self.edge_find_request(model_name, terms).await?;
+                let request = self.edge_find_request(model_name.clone(), terms).await?;
                 let profile = self
                     .client
                     .profile(ProfileRequest {
@@ -910,7 +998,7 @@ impl<'a> ServiceCliSession<'a> {
                     })
                     .await
                     .map_err(service_error)?;
-                write_service_profile(writer, &profile)?;
+                write_service_profile(writer, &model_name, &profile)?;
             }
             SessionCommand::Unknown { .. } if fail_fast => {
                 return Err(
@@ -942,10 +1030,7 @@ impl<'a> ServiceCliSession<'a> {
 
     /// A node or edge id given as an integer or as a binding of this session.
     fn id_or_binding(&self, raw: &str, subject: &str) -> grm_rs::Result<i64> {
-        match self.bindings.get(raw) {
-            Some(id) => Ok(*id),
-            None => parse_int_id(raw, subject),
-        }
+        parse_int_id(&binding_id_or_text(&self.bindings, raw), subject)
     }
 
     /// The node model a command names. A name the schema does not define is an
@@ -1012,10 +1097,10 @@ impl<'a> ServiceCliSession<'a> {
         model_name: String,
         terms: Vec<QueryTerm>,
     ) -> grm_rs::Result<EdgeFindRequest> {
-        let mut request = EdgeFindRequest::from_adapter_filter_values(
-            model_name,
-            terms_to_json_filters(terms, &self.bindings, true)?,
-        )?;
+        let mut terms = terms;
+        resolve_endpoint_filter_bindings(&self.bindings, &mut terms);
+        let mut request =
+            EdgeFindRequest::from_adapter_filter_values(model_name, terms_to_json_filters(terms))?;
         if request.predicates.is_empty() {
             return Ok(request);
         }
@@ -1180,7 +1265,7 @@ impl<'a> ServiceCliSession<'a> {
         if rows.is_empty() {
             writeln!(writer, "  none")?;
         } else {
-            write_cli_table(
+            write_table(
                 writer,
                 &["kind", "type", "count"],
                 &[
@@ -1322,86 +1407,7 @@ fn write_service_help<W: Write>(writer: &mut W, colors: &CliColors) -> grm_rs::R
     writeln!(writer)?;
     writeln!(
         writer,
-        "Local-only or unsupported in gRPC service mode: session.save/load/import/export, session.autocommit, session.compact, tx.begin/commit, free-form query parity, and session.indexes."
-    )?;
-    Ok(())
-}
-
-fn write_service_schema<W: Write>(
-    writer: &mut W,
-    nodes: &[RuntimeNodeModel],
-    edges: &[RuntimeRelModel],
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    writeln!(writer, "Service Schema")?;
-    let mut rows = Vec::new();
-    for node in nodes {
-        rows.push(vec![
-            "node".to_string(),
-            colors.type_name(&node.name),
-            colors.property_name(&node.id_field_name),
-            String::new(),
-        ]);
-    }
-    for edge in edges {
-        rows.push(vec![
-            "edge".to_string(),
-            colors.type_name(&edge.name),
-            colors.property_name(&edge.id_field_name),
-            format!(
-                "{} -> {}",
-                colors.type_name(&edge.from_model),
-                colors.type_name(&edge.to_model)
-            ),
-        ]);
-    }
-    if rows.is_empty() {
-        writeln!(writer, "  none")?;
-    } else {
-        write_cli_table(
-            writer,
-            &["kind", "type", "id field", "endpoints"],
-            &[
-                TableHeaderKind::Plain,
-                TableHeaderKind::Type,
-                TableHeaderKind::Property,
-                TableHeaderKind::Plain,
-            ],
-            &rows,
-            colors,
-        )?;
-    }
-    Ok(())
-}
-
-fn write_node<W: Write>(
-    writer: &mut W,
-    node: &StoredNode,
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    writeln!(
-        writer,
-        "Node {} id={} {}",
-        colors.type_name(node.labels.first().map(String::as_str).unwrap_or("")),
-        node.id,
-        props_display(&node.props, colors)
-    )?;
-    Ok(())
-}
-
-fn write_edge<W: Write>(
-    writer: &mut W,
-    edge: &StoredRel,
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    writeln!(
-        writer,
-        "Edge {} id={} from={} to={} {}",
-        colors.type_name(&edge.rel_type),
-        edge.id,
-        edge.from,
-        edge.to,
-        props_display(&edge.props, colors)
+        "Local-only or unsupported in gRPC service mode: interactive model.define/link.define (no arguments), session.save/load/import/export, session.autocommit, session.compact, tx.begin/commit, free-form query parity, and session.indexes."
     )?;
     Ok(())
 }
@@ -1425,22 +1431,17 @@ fn service_output_format(terms: &[QueryTerm]) -> grm_rs::Result<ServiceOutputFor
     }
 }
 
-fn write_service_find_results<W: Write>(
+/// Writes the nodes a service-mode find returned, as the local session writes them.
+fn write_service_found_nodes<W: Write>(
     writer: &mut W,
+    shape: &RowShape,
     nodes: &[StoredNode],
-    edges: &[StoredRel],
     format: ServiceOutputFormat,
     colors: &CliColors,
 ) -> grm_rs::Result<()> {
     match format {
-        ServiceOutputFormat::Default => {
-            for node in nodes {
-                write_node(writer, node, colors)?;
-            }
-            for edge in edges {
-                write_edge(writer, edge, colors)?;
-            }
-        }
+        ServiceOutputFormat::Default => write_found_nodes(writer, shape, nodes, colors),
+        ServiceOutputFormat::Table => write_found_nodes_table(writer, shape, nodes, colors),
         ServiceOutputFormat::Jsonl => {
             for node in nodes {
                 writeln!(
@@ -1455,6 +1456,26 @@ fn write_service_find_results<W: Write>(
                     })
                 )?;
             }
+            Ok(())
+        }
+        ServiceOutputFormat::Graph => Err(grm_rs::GrmError::NotSupported(
+            "format=graph is not supported by flat service find responses",
+        )),
+    }
+}
+
+/// Writes the edges a service-mode find returned, as the local session writes them.
+fn write_service_found_edges<W: Write>(
+    writer: &mut W,
+    shape: &RowShape,
+    edges: &[StoredRel],
+    format: ServiceOutputFormat,
+    colors: &CliColors,
+) -> grm_rs::Result<()> {
+    match format {
+        ServiceOutputFormat::Default => write_found_edges(writer, shape, edges, colors),
+        ServiceOutputFormat::Table => write_found_edges_table(writer, shape, edges, colors),
+        ServiceOutputFormat::Jsonl => {
             for edge in edges {
                 writeln!(
                     writer,
@@ -1470,305 +1491,112 @@ fn write_service_find_results<W: Write>(
                     })
                 )?;
             }
+            Ok(())
         }
-        ServiceOutputFormat::Table => {
-            if !nodes.is_empty() {
-                write_service_node_table(writer, nodes, colors)?;
-            }
-            if !edges.is_empty() {
-                write_service_edge_table(writer, edges, colors)?;
-            }
-            if nodes.is_empty() && edges.is_empty() {
-                writeln!(writer, "No results.")?;
-            }
-        }
-        ServiceOutputFormat::Graph => {
-            return Err(grm_rs::GrmError::NotSupported(
-                "format=graph is not supported by flat service find responses",
-            ));
-        }
+        ServiceOutputFormat::Graph => Err(grm_rs::GrmError::NotSupported(
+            "format=graph is not supported by flat service find responses",
+        )),
     }
-    Ok(())
 }
 
-fn write_service_node_table<W: Write>(
-    writer: &mut W,
-    nodes: &[StoredNode],
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    let property_names = nodes
-        .iter()
-        .flat_map(|node| node.props.keys().cloned())
-        .collect::<BTreeSet<_>>();
-    let mut headers = vec!["id".to_string(), "labels".to_string()];
-    headers.extend(property_names.iter().cloned());
-    let header_refs = headers.iter().map(String::as_str).collect::<Vec<_>>();
-    let header_kinds =
-        std::iter::repeat_n(TableHeaderKind::Property, headers.len()).collect::<Vec<_>>();
-    let rows = nodes
-        .iter()
-        .map(|node| {
-            let mut row = vec![node.id.to_string(), node.labels.join(",")];
-            row.extend(
-                property_names
-                    .iter()
-                    .map(|name| service_table_value(node.props.get(name), colors)),
-            );
-            row
-        })
-        .collect::<Vec<_>>();
-    write_cli_table(writer, &header_refs, &header_kinds, &rows, colors)
+/// What a `node.find` returns: nodes of a model or edges of a link, with the
+/// shape its rows print in. The shape is `None` when the schema this session
+/// holds does not say (it could not be read, or a `*` step fits several links).
+enum FindReturns {
+    Nodes(Option<RowShape>),
+    Edges(Option<RowShape>),
 }
 
-fn write_service_edge_table<W: Write>(
-    writer: &mut W,
-    edges: &[StoredRel],
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    let property_names = edges
-        .iter()
-        .flat_map(|edge| edge.props.keys().cloned())
-        .collect::<BTreeSet<_>>();
-    let mut headers = vec![
-        "id".to_string(),
-        "from".to_string(),
-        "to".to_string(),
-        "type".to_string(),
-    ];
-    headers.extend(property_names.iter().cloned());
-    let header_refs = headers.iter().map(String::as_str).collect::<Vec<_>>();
-    let header_kinds =
-        std::iter::repeat_n(TableHeaderKind::Property, headers.len()).collect::<Vec<_>>();
-    let rows = edges
-        .iter()
-        .map(|edge| {
-            let mut row = vec![
-                edge.id.to_string(),
-                edge.from.to_string(),
-                edge.to.to_string(),
-                colors.type_name(&edge.rel_type),
-            ];
-            row.extend(
-                property_names
-                    .iter()
-                    .map(|name| service_table_value(edge.props.get(name), colors)),
-            );
-            row
-        })
-        .collect::<Vec<_>>();
-    write_cli_table(writer, &header_refs, &header_kinds, &rows, colors)
+fn node_find_returns(
+    request: &NodeFindRequest,
+    schema: Option<&RuntimeSchemaListResponse>,
+) -> FindReturns {
+    let models = schema.and_then(|schema| node_find_models(request, schema));
+    if request.traversals.is_empty() || request.return_mode == Some(TraversalReturn::Root) {
+        return FindReturns::Nodes(models.map(|models| RowShape::from(models.root)));
+    }
+    match request.return_mode {
+        Some(TraversalReturn::Edge) => FindReturns::Edges(
+            models
+                .and_then(|models| models.last_link)
+                .map(RowShape::from),
+        ),
+        _ => FindReturns::Nodes(models.and_then(|models| models.end).map(RowShape::from)),
+    }
+}
+
+/// The shape of node rows when the schema could not be read: see
+/// `RowShape::undeclared`.
+fn undeclared_node_shape(nodes: &[StoredNode]) -> RowShape {
+    let name = nodes.first().map(node_model_name).unwrap_or_default();
+    RowShape::undeclared(&name, nodes.iter().map(|node| &node.props))
+}
+
+/// The shape of edge rows when the schema could not be read: see
+/// `RowShape::undeclared`.
+fn undeclared_edge_shape(edges: &[StoredRel]) -> RowShape {
+    let name = edges.first().map_or("", |edge| edge.rel_type.as_str());
+    RowShape::undeclared(name, edges.iter().map(|edge| &edge.props))
+}
+
+fn node_model_name(node: &StoredNode) -> String {
+    node.labels.first().cloned().unwrap_or_default()
+}
+
+/// The model name a written node prints under: the model's, or the node's first
+/// label when the schema could not be read.
+fn node_row_name(model: Option<&RuntimeNodeModel>, node: &StoredNode) -> String {
+    model.map_or_else(|| node_model_name(node), |model| model.name.clone())
+}
+
+/// The name a node's id prints under: the model's id field, or `id` when the
+/// schema could not be read.
+fn node_id_field(model: Option<&RuntimeNodeModel>) -> &str {
+    model.map_or("id", |model| model.id_field_name.as_str())
+}
+
+/// The name an edge's id prints under; see `node_id_field`.
+fn edge_id_field(link: Option<&RuntimeRelModel>) -> &str {
+    link.map_or("id", |link| link.id_field_name.as_str())
+}
+
+fn edge_link_name<'a>(link: Option<&'a RuntimeRelModel>, edge: &'a StoredRel) -> &'a str {
+    link.map_or(edge.rel_type.as_str(), |link| link.name.as_str())
+}
+
+/// The refusal for a bare `model.define` or `link.define`, which starts a
+/// question-by-question wizard in the local session only.
+fn interactive_define_refusal(command: &str, one_line_form: &str) -> grm_rs::GrmError {
+    grm_rs::GrmError::Constraint(format!(
+        "interactive {command} is available in local mode only; in service mode give it on \
+         one line: {one_line_form}"
+    ))
 }
 
 fn write_service_explain<W: Write>(
     writer: &mut W,
+    target: &str,
     explain: &proto::ExplainResponse,
 ) -> grm_rs::Result<()> {
-    writeln!(writer, "Current logical plan for {}", explain.plan_kind)?;
-    write_service_plan_steps(writer, &explain.steps)?;
-    Ok(())
+    write_explain_heading(writer, &explain.plan_kind, target)?;
+    write_plan_steps(writer, &explain.steps)
 }
 
 fn write_service_profile<W: Write>(
     writer: &mut W,
+    target: &str,
     profile: &proto::ProfileResponse,
 ) -> grm_rs::Result<()> {
     let plan = profile.plan.as_ref().ok_or_else(|| {
         grm_rs::GrmError::Constraint("service profile response is missing plan".into())
     })?;
-    writeln!(writer, "Profile for {}", plan.plan_kind)?;
-    write_service_plan_steps(writer, &plan.steps)?;
-    writeln!(writer, "Result rows: {}", profile.row_count)?;
-    writeln!(writer, "Elapsed: {}us", profile.elapsed_micros)?;
-    Ok(())
-}
-
-fn write_service_plan_steps<W: Write>(writer: &mut W, steps: &[String]) -> grm_rs::Result<()> {
-    writeln!(writer, "Plan steps:")?;
-    for (index, step) in steps.iter().enumerate() {
-        writeln!(writer, "  {}. {}", index + 1, step)?;
-    }
-    Ok(())
-}
-
-fn props_display(props: &BTreeMap<String, Value>, colors: &CliColors) -> String {
-    if props.is_empty() {
-        return "{}".to_string();
-    }
-    let values = props
-        .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                colors.property_name(key),
-                scalar_display(value, colors)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("{{{values}}}")
-}
-
-fn scalar_display(value: &Value, colors: &CliColors) -> String {
-    if let Some(text) = typed_value_payload(value) {
-        return text.to_string();
-    }
-    match value {
-        Value::String(value) if value.contains(char::is_whitespace) => {
-            colors.string_value(&format!("\"{value}\""))
-        }
-        Value::String(value) => colors.string_value(value),
-        _ => value.to_string(),
-    }
-}
-
-fn service_table_value(value: Option<&Value>, colors: &CliColors) -> String {
-    value
-        .map(|value| scalar_display(value, colors))
-        .unwrap_or_default()
-}
-
-fn write_cli_table<W: Write>(
-    writer: &mut W,
-    headers: &[&str],
-    header_kinds: &[TableHeaderKind],
-    rows: &[Vec<String>],
-    colors: &CliColors,
-) -> grm_rs::Result<()> {
-    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(visible_width(cell));
-        }
-    }
-
-    let border = format_table_border(&widths);
-    writeln!(writer, "{border}")?;
-    writeln!(
+    write_profile_heading(writer, &plan.plan_kind, target)?;
+    write_plan_steps(writer, &plan.steps)?;
+    write_profile_totals(
         writer,
-        "{}",
-        format_table_header_row(headers, header_kinds, &widths, colors)
-    )?;
-    writeln!(writer, "{border}")?;
-    for row in rows {
-        writeln!(writer, "{}", format_table_row(row, &widths))?;
-    }
-    writeln!(writer, "{border}")?;
-    Ok(())
-}
-
-fn format_table_border(widths: &[usize]) -> String {
-    let mut line = String::new();
-    line.push('+');
-    for width in widths {
-        line.push_str(&"-".repeat(*width + 2));
-        line.push('+');
-    }
-    line
-}
-
-fn format_table_header_row(
-    headers: &[&str],
-    header_kinds: &[TableHeaderKind],
-    widths: &[usize],
-    colors: &CliColors,
-) -> String {
-    let styled = headers
-        .iter()
-        .zip(header_kinds.iter())
-        .map(|(header, kind)| match kind {
-            TableHeaderKind::Plain => (*header).to_string(),
-            TableHeaderKind::Property => colors.property_name(header),
-            TableHeaderKind::Type => colors.type_name(header),
-        })
-        .collect::<Vec<_>>();
-    format_table_row(&styled, widths)
-}
-
-fn format_table_row(cells: &[String], widths: &[usize]) -> String {
-    let mut line = String::new();
-    line.push('|');
-    for (cell, width) in cells.iter().zip(widths.iter()) {
-        let padding = width.saturating_sub(visible_width(cell));
-        line.push(' ');
-        line.push_str(cell);
-        line.push_str(&" ".repeat(padding));
-        line.push_str(" |");
-    }
-    line
-}
-
-#[derive(Debug, Clone, Copy)]
-enum TableHeaderKind {
-    Plain,
-    Property,
-    Type,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CliColors {
-    enabled: bool,
-}
-
-impl CliColors {
-    const GREEN: &'static str = "\x1b[32m";
-    const BLUE: &'static str = "\x1b[34m";
-    const ORANGE: &'static str = "\x1b[38;5;208m";
-    const RESET: &'static str = "\x1b[0m";
-
-    fn for_terminal(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    fn type_name(&self, text: &str) -> String {
-        self.wrap(text, Self::GREEN)
-    }
-
-    fn property_name(&self, text: &str) -> String {
-        self.wrap(text, Self::BLUE)
-    }
-
-    fn string_value(&self, text: &str) -> String {
-        self.wrap(text, Self::ORANGE)
-    }
-
-    fn wrap(&self, text: &str, color: &str) -> String {
-        if self.enabled {
-            format!("{color}{text}{}", Self::RESET)
-        } else {
-            text.to_string()
-        }
-    }
-}
-
-fn visible_width(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    let mut width = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == 0x1b {
-            index += 1;
-            if index < bytes.len() && bytes[index] == b'[' {
-                index += 1;
-                while index < bytes.len() && bytes[index] != b'm' {
-                    index += 1;
-                }
-                if index < bytes.len() {
-                    index += 1;
-                }
-                continue;
-            }
-        }
-
-        if let Some(ch) = text[index..].chars().next() {
-            width += 1;
-            index += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    width
+        profile.row_count,
+        Duration::from_micros(profile.elapsed_micros),
+    )
 }
 
 /// The `key=value` text of a write; a later assignment to the same key replaces an
@@ -1798,22 +1626,12 @@ fn guessed_values(values: BTreeMap<String, String>) -> BTreeMap<String, Value> {
 }
 
 /// Turns `edge.find` terms into the adapter filter map. Values stay as the text the
-/// user typed (`from`/`to` bindings become ids); `type_edge_find_predicates` then
-/// types property filters from the schema.
-fn terms_to_json_filters(
-    terms: Vec<grm_rs::QueryTerm>,
-    bindings: &BTreeMap<String, i64>,
-    resolve_endpoint_ids: bool,
-) -> grm_rs::Result<BTreeMap<String, Value>> {
+/// user typed; `type_edge_find_predicates` then types property filters from the
+/// schema.
+fn terms_to_json_filters(terms: Vec<grm_rs::QueryTerm>) -> BTreeMap<String, Value> {
     terms
         .into_iter()
-        .map(|term| {
-            let binding = (resolve_endpoint_ids && matches!(term.key.as_str(), "from" | "to"))
-                .then(|| bindings.get(&term.value).copied())
-                .flatten();
-            let value = binding.map_or(Value::String(term.value), Value::from);
-            Ok((term.key, value))
-        })
+        .map(|term| (term.key, Value::String(term.value)))
         .collect()
 }
 
@@ -1828,34 +1646,16 @@ fn type_node_find_predicates(
     request: &mut NodeFindRequest,
     schema: &RuntimeSchemaListResponse,
 ) -> grm_rs::Result<()> {
-    let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
-    let Some(root) = node_model(&request.model) else {
+    let Some(models) = node_find_models(request, schema) else {
         return Ok(());
     };
+    let root = models.root;
     type_lexical_predicates(&mut request.predicates, &root.fields, "model", &root.name)?;
-
-    let mut current = root;
-    let mut last_link = None;
-    for step in &request.traversals {
-        let Some(end) = node_model(&step.end_model) else {
-            return Ok(());
-        };
-        last_link = match &step.edge_model {
-            Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
-            None => sole_link_between(schema, &current.name, &end.name, step.direction),
-        };
-        current = end;
-    }
-    if request.traversals.is_empty() {
+    let Some(end) = models.end else {
         return Ok(());
-    }
-    type_lexical_predicates(
-        &mut request.end_predicates,
-        &current.fields,
-        "model",
-        &current.name,
-    )?;
-    if let Some(link) = last_link {
+    };
+    type_lexical_predicates(&mut request.end_predicates, &end.fields, "model", &end.name)?;
+    if let Some(link) = models.last_link {
         type_lexical_predicates(
             &mut request.edge_predicates,
             &link.fields,
@@ -1864,6 +1664,46 @@ fn type_node_find_predicates(
         )?;
     }
     Ok(())
+}
+
+/// The models a `node.find` names, as the schema defines them: its root model
+/// and, when it traverses and every step's end model is known, the last step's
+/// end model and link.
+struct NodeFindModels<'a> {
+    root: &'a RuntimeNodeModel,
+    end: Option<&'a RuntimeNodeModel>,
+    last_link: Option<&'a RuntimeRelModel>,
+}
+
+/// `None` when the schema does not define the root model.
+fn node_find_models<'a>(
+    request: &NodeFindRequest,
+    schema: &'a RuntimeSchemaListResponse,
+) -> Option<NodeFindModels<'a>> {
+    let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
+    let root = node_model(&request.model)?;
+    let mut models = NodeFindModels {
+        root,
+        end: None,
+        last_link: None,
+    };
+    let mut current = root;
+    let mut last_link = None;
+    for step in &request.traversals {
+        let Some(end) = node_model(&step.end_model) else {
+            return Some(models);
+        };
+        last_link = match &step.edge_model {
+            Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
+            None => sole_link_between(schema, &current.name, &end.name, step.direction),
+        };
+        current = end;
+    }
+    if !request.traversals.is_empty() {
+        models.end = Some(current);
+        models.last_link = last_link;
+    }
+    Some(models)
 }
 
 /// Types the lexical filter values of a service-mode `edge.find`; see
@@ -2154,18 +1994,21 @@ mod tests {
         server.await.unwrap().unwrap();
 
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("Defined node model"));
-        assert!(output.contains("Node User id=1 {name=Ada}"));
+        assert!(output.contains("Defined node model User\n"));
+        assert!(output.contains("Defined edge model AUTHORED\n"));
+        assert!(output.contains("Node User userId=1 {name=Ada}"));
+        assert!(output.contains("1 nodes matched model 'User'.\nNode User userId=1 {name=Ada}"));
         assert!(output.contains(
             r#"{"id":1,"kind":"node","labels":["User"],"model":"User","props":{"name":"Ada"}}"#
         ));
-        assert!(output.contains("| id | labels | name |"));
-        assert!(output.contains("Node Post id=3 {title=alice}"));
-        assert!(output.contains("Edge AUTHORED id=1 from=1 to=2 {year=2026}"));
+        assert!(output.contains("| userId | name |"));
+        assert!(output.contains("Node Post postId=3 {title=alice}"));
+        assert!(output.contains("Edge AUTHORED authoredId=1 from=1 to=2 {year=2026}"));
+        assert!(output.contains("1 edges matched link 'AUTHORED'."));
         assert!(output.contains(
             r#"{"from":1,"id":1,"kind":"edge","model":"AUTHORED","props":{"year":2026},"to":2,"type":"AUTHORED"}"#
         ));
-        assert!(output.contains("| id | from | to | type     | year |"));
+        assert!(output.contains("| authoredId | from | to | type     | year |"));
         assert!(output.contains("Session Summary"));
         assert!(output.contains("Stored rows: 3 nodes, 1 edges"));
         assert!(output.contains("+------+----------+-------+"));
@@ -2227,12 +2070,5 @@ mod tests {
             text(tonic::Status::unavailable("")).to_string(),
             "service error (Unavailable)"
         );
-    }
-
-    #[test]
-    fn visible_width_ignores_ansi_colors() {
-        let colors = CliColors::for_terminal(true);
-        assert_eq!(visible_width(&colors.type_name("User")), 4);
-        assert_eq!(visible_width(&colors.property_name("name")), 4);
     }
 }

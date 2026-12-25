@@ -87,8 +87,8 @@ async fn service_mode_defines_models_and_links_with_every_field_type() {
         )
         .await;
     assert_no_errors(&run);
-    assert!(run.sections[0].contains("Defined node model"));
-    assert!(run.sections[2].contains("Defined edge model"));
+    assert_eq!(run.sections[0], "Defined node model Sample\n");
+    assert_eq!(run.sections[2], "Defined edge model OWNS\n");
 
     // The schema the service holds, read through the structured client.
     let mut client = svc::GrpcWorkspaceClient::connect(
@@ -273,7 +273,7 @@ async fn service_mode_edge_create_and_update_write_every_field_type() {
         })]
     );
     assert!(
-        run.sections[5].contains("Edge OWNS id=1 from=1 to=2"),
+        run.sections[5].contains("Edge OWNS ownsId=1 from=1 to=2"),
         "{}",
         run.sections[5]
     );
