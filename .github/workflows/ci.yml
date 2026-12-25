@@ -166,6 +166,9 @@ jobs:
       - name: Run Python Neo4j movies smoke test
         run: python tests/python_neo4j_movies_smoke.py
 
+      - name: Run Python Neo4j native query smoke test
+        run: python tests/python_neo4j_native_query_smoke.py
+
   package-check:
     runs-on: ubuntu-latest
 
