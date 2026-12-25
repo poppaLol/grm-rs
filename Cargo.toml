@@ -11,8 +11,8 @@ license = "Apache-2.0"
 publish = false
 
 [workspace]
-members = ["grm-rs-macros", "grm-python", "grm-mcp", "grm-service-api", "grm-cli", "grm-flight-deck-gateway", "grm-attest"]
-default-members = [".", "grm-rs-macros", "grm-python", "grm-mcp", "grm-service-api", "grm-cli", "grm-attest"]
+members = ["grm-rs-macros", "grm-python", "grm-mcp", "grm-service-api", "grm-cli", "grm-flight-deck-gateway", "grm-attest", "grm-query-conformance"]
+default-members = [".", "grm-rs-macros", "grm-python", "grm-mcp", "grm-service-api", "grm-cli", "grm-attest", "grm-query-conformance"]
 
 [features]
 default = ["neo4j"]

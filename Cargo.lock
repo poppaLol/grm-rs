@@ -1019,6 +1019,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "grm-query-conformance"
+version = "0.1.1"
+dependencies = [
+ "grm-rs",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "grm-rs"
 version = "0.1.1"
 dependencies = [

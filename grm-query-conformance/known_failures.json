@@ -1,0 +1,124 @@
+{
+  "groups": [
+    {
+      "cause": "A root equality filter looks 0.0 and -0.0 up as different values",
+      "status": "engine-bug",
+      "wrong_behaviour": "`f=0.0` on the root model does not match a stored -0.0, and `f=-0.0` does not match a stored 0.0, although `!=`, the range operators and `=` in an end filter treat the two zeros as equal. A row can match neither `f=0.0` nor `f!=0.0`.",
+      "rule": "`x=v` and `x!=v` share no row and together are exactly the rows that have `x`. The evaluator compares floats as numbers, so 0.0 equals -0.0.",
+      "confidence": "High that the engine is wrong: it disagrees with itself. Apparent cause: the property index used for the first root `=` filter keys floats by their bit pattern (`ValueKey::FloatBits` in src/backend/graphstore.rs).",
+      "issue": "TODO",
+      "checks": [
+        {
+          "id": "conformance/q-048727cb56",
+          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=root"
+        },
+        {
+          "id": "conformance/q-85626029a2",
+          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=end"
+        },
+        {
+          "id": "conformance/q-8e93df56fe",
+          "repro": "node.find Item f=-0.0"
+        },
+        {
+          "id": "conformance/q-982e7ac743",
+          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=edge"
+        },
+        {
+          "id": "conformance/q-b7dcb68113",
+          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=root"
+        },
+        {
+          "id": "conformance/q-c76772db12",
+          "repro": "node.find Item f=0.0 via=out:LINKS:Item return=edge"
+        },
+        {
+          "id": "conformance/q-c9a8223d91",
+          "repro": "node.find Item f=-0.0 via=out:LINKS:Item return=end"
+        },
+        {
+          "id": "conformance/q-d3b6651261",
+          "repro": "node.find Item f=0.0"
+        }
+      ]
+    },
+    {
+      "cause": "Bytes values are ordered by their base64 text, not by their bytes",
+      "status": "open-question",
+      "wrong_behaviour": "Range filters and `order` on a bytes field compare the base64 text, so the bytes 0xfb (`+w==`) and 0xff (`/w==`) come before 0x01 (`AQ==`).",
+      "rule": "No stated rule covers how bytes are ordered. The evaluator orders them as unsigned bytes, with a prefix before anything longer.",
+      "confidence": "Medium that the engine is wrong: base64 text order looks like an accident of the storage form, but the project owner has not said what the order should be.",
+      "issue": "TODO",
+      "checks": [
+        {
+          "id": "conformance/q-002469ac30",
+          "repro": "node.find Item raw>=Ag=="
+        },
+        {
+          "id": "conformance/q-0a609d1587",
+          "repro": "node.find Item order=raw:desc"
+        },
+        {
+          "id": "conformance/q-1ad7928311",
+          "repro": "node.find Item raw<Ag== via=in:LINKS:Item via=both:LINKS:Item via=out:LINKS:Item return=end"
+        },
+        {
+          "id": "conformance/q-3f1aac8dad",
+          "repro": "node.find Item raw<=/w=="
+        },
+        {
+          "id": "conformance/q-40371fd5da",
+          "repro": "node.find Item raw>Ag== via=in:LINKS:Item edge.key~0 return=edge order=score:desc"
+        },
+        {
+          "id": "conformance/q-77129519e3",
+          "repro": "node.find Item raw>=Ag== via=both:LINKS:Item via=both:LINKS:Item via=both:LINKS:Item return=root"
+        },
+        {
+          "id": "conformance/q-82809788cc",
+          "repro": "node.find Item order=raw:asc"
+        },
+        {
+          "id": "conformance/q-95b5518c87",
+          "repro": "node.find Item raw<=Ag=="
+        },
+        {
+          "id": "conformance/q-a777d6059c",
+          "repro": "node.find Item raw>=Ag== via=out:LINKS:Item return=root"
+        },
+        {
+          "id": "conformance/q-ab481ad564",
+          "repro": "node.find Item raw>Ag== via=out:LINKS:Item via=out:LINKS:Item via=out:LINKS:Item return=edge"
+        },
+        {
+          "id": "conformance/q-ac070ea368",
+          "repro": "node.find Item via=both:LINKS:Item via=both:LINKS:Item end.raw<Ag== edge.kind~\" \" return=end"
+        },
+        {
+          "id": "conformance/q-b6782bb181",
+          "repro": "node.find Item raw>=Ag== via=out:LINKS:Item return=edge"
+        },
+        {
+          "id": "conformance/q-cbeeba49f3",
+          "repro": "node.find Item raw>=Ag== via=out:LINKS:Item return=end"
+        },
+        {
+          "id": "conformance/q-cfbf48d277",
+          "repro": "node.find Item raw>Ag=="
+        },
+        {
+          "id": "conformance/q-dc2e84e2fd",
+          "repro": "node.find Item raw>/w=="
+        },
+        {
+          "id": "conformance/q-e0d8c4eb9d",
+          "repro": "node.find Item raw<=Ag== via=out:LINKS:Item return=root"
+        },
+        {
+          "id": "conformance/q-f583800820",
+          "repro": "node.find Item raw<Ag=="
+        }
+      ]
+    }
+  ]
+}
