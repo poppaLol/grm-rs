@@ -3,20 +3,18 @@
 //! service canonical typed values. Every test drives the real `grm` binary against
 //! an in-process workspace service bound to an ephemeral loopback port.
 
-use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+mod common;
 
+use std::collections::BTreeMap;
+
+use common::ServiceHarness;
 use grm_rs::{
     DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, PrimitiveKind, parse_typed_value,
 };
 use grm_service_api as svc;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
 
-const PROMPT: &str = "grm(service)> ";
 const WORKSPACE: &str = "typed-filters";
 const ALPHA_REF: &str = "123e4567-e89b-12d3-a456-426614174000";
 const BETA_REF: &str = "123e4567-e89b-12d3-a456-426614174001";
@@ -172,74 +170,11 @@ async fn seed_workspace(endpoint: &str) {
 /// Seeds a workspace, runs each command in one service-mode `grm session`, and
 /// returns what the CLI printed for each command, in order.
 async fn run_service_commands(commands: &[&str]) -> Vec<String> {
-    let temp = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
-        temp.path(),
-        svc::ServiceSecurityConfig::anonymous_local(),
-    )
-    .into_server();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        Server::builder()
-            .add_service(service)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                let _ = shutdown_rx.await;
-            })
-            .await
-    });
-
-    seed_workspace(&endpoint).await;
-
-    let input = format!("{}\nsession.exit\n", commands.join("\n"));
-    let output = tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_grm"))
-            .arg("session")
-            .env("GRM_BACKEND", "grpc")
-            .env("GRM_SERVICE_ENDPOINT", &endpoint)
-            .env("GRM_WORKSPACE_REF", WORKSPACE)
-            .env("GRM_SERVICE_WORKSPACE_MODE", "open")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap();
-
-    shutdown_tx.send(()).unwrap();
-    server.await.unwrap().unwrap();
-
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        output.status.success(),
-        "grm session failed\nstdout: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // One section follows each prompt; the last prompt is the one that read
-    // `session.exit`, so it prints nothing.
-    let mut sections = stdout
-        .split(PROMPT)
-        .skip(1)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        sections.len(),
-        commands.len() + 1,
-        "unexpected prompt count in: {stdout}"
-    );
-    sections.pop();
-    sections
+    let service = ServiceHarness::start().await;
+    seed_workspace(&service.endpoint).await;
+    let run = service.run_session(WORKSPACE, "open", commands).await;
+    service.stop().await;
+    run.sections
 }
 
 /// Runs `commands` and checks which of the two seeded sessions (or links to them)

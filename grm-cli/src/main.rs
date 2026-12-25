@@ -9,7 +9,7 @@ use grm_rs::{
     EdgeFindRequest, EdgeUpdateRequest, ExplainRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest, ProfileRequest,
     PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel,
-    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection,
+    RuntimeSchemaListResponse, RuntimeValueType, StoredNode, StoredRel, TraversalDirection,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode, proto,
@@ -635,11 +635,14 @@ impl<'a> ServiceCliSession<'a> {
                 if let Some(binding) = &binding {
                     ensure_binding_available(&self.bindings, binding)?;
                 }
+                let props = self
+                    .typed_assignments(FieldOwner::Model, &model_name, assignments)
+                    .await?;
                 let node = self
                     .client
                     .create_node(NodeCreateRequest {
                         model: model_name,
-                        props: assignments_to_json(assignments, &self.bindings)?,
+                        props,
                     })
                     .await
                     .map_err(service_error)?;
@@ -674,12 +677,16 @@ impl<'a> ServiceCliSession<'a> {
                 id,
                 assignments,
             } => {
+                let id = parse_i64_or_binding(&id, "node id", &self.bindings)?;
+                let props = self
+                    .typed_assignments(FieldOwner::Model, &model_name, assignments)
+                    .await?;
                 let node = self
                     .client
                     .update_node(NodeUpdateRequest {
                         model: model_name,
-                        id: parse_i64_or_binding(&id, "node id", &self.bindings)?,
-                        props: assignments_to_json(assignments, &self.bindings)?,
+                        id,
+                        props,
                     })
                     .await
                     .map_err(service_error)?;
@@ -700,9 +707,12 @@ impl<'a> ServiceCliSession<'a> {
                 model_name,
                 assignments,
             } => {
-                let mut props = assignments_to_json(assignments, &self.bindings)?;
-                let from = take_required_id_or_binding(&mut props, "from", &self.bindings)?;
-                let to = take_required_id_or_binding(&mut props, "to", &self.bindings)?;
+                let mut assignments = assignments;
+                let from = take_required_id_or_binding(&mut assignments, "from", &self.bindings)?;
+                let to = take_required_id_or_binding(&mut assignments, "to", &self.bindings)?;
+                let props = self
+                    .typed_assignments(FieldOwner::Link, &model_name, assignments)
+                    .await?;
                 let edge = self
                     .client
                     .create_edge(EdgeCreateRequest {
@@ -735,12 +745,16 @@ impl<'a> ServiceCliSession<'a> {
                 id,
                 assignments,
             } => {
+                let id = parse_i64_or_binding(&id, "edge id", &self.bindings)?;
+                let props = self
+                    .typed_assignments(FieldOwner::Link, &model_name, assignments)
+                    .await?;
                 let edge = self
                     .client
                     .update_edge(EdgeUpdateRequest {
                         model: model_name,
-                        id: parse_i64_or_binding(&id, "edge id", &self.bindings)?,
-                        props: assignments_to_json(assignments, &self.bindings)?,
+                        id,
+                        props,
                     })
                     .await
                     .map_err(service_error)?;
@@ -857,7 +871,7 @@ impl<'a> ServiceCliSession<'a> {
         let has_predicates = !(request.predicates.is_empty()
             && request.end_predicates.is_empty()
             && request.edge_predicates.is_empty());
-        if has_predicates && let Some(schema) = self.schema_for_filters().await {
+        if has_predicates && let Some(schema) = self.schema_for_typing().await {
             type_node_find_predicates(&mut request, &schema)?;
         }
         Ok(request)
@@ -876,7 +890,7 @@ impl<'a> ServiceCliSession<'a> {
         if request.predicates.is_empty() {
             return Ok(request);
         }
-        match self.schema_for_filters().await {
+        match self.schema_for_typing().await {
             Some(schema) => type_edge_find_predicates(&mut request, &schema)?,
             // Without the schema, keep the earlier guess from the text alone so
             // int, float and bool filters go on working for such a principal.
@@ -891,20 +905,36 @@ impl<'a> ServiceCliSession<'a> {
         Ok(request)
     }
 
-    /// The schema used to type filter text. When it cannot be read (for example a
-    /// principal without schema-inspect permission) filters are sent as they were
-    /// before schema typing existed, and the service answers under its strict
-    /// contract. The first such failure in a session prints a warning to stderr,
-    /// so a rejected typed filter is not a mystery.
-    async fn schema_for_filters(&mut self) -> Option<RuntimeSchemaListResponse> {
+    /// Types the `key=value` assignments of a service-mode write from the declared
+    /// field types of the model or link being written; see `type_assignments`.
+    async fn typed_assignments(
+        &mut self,
+        owner: FieldOwner,
+        owner_name: &str,
+        assignments: Vec<KeyValueArg>,
+    ) -> grm_rs::Result<BTreeMap<String, Value>> {
+        if assignments.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let schema = self.schema_for_typing().await;
+        type_assignments(assignments, schema.as_ref(), owner, owner_name)
+    }
+
+    /// The schema used to type filter and assignment text. When it cannot be read
+    /// (for example a principal without schema-inspect permission) values are sent
+    /// as they were before schema typing existed, and the service answers under its
+    /// strict contract. The first such failure in a session prints a warning to
+    /// stderr, so a rejected typed value is not a mystery.
+    async fn schema_for_typing(&mut self) -> Option<RuntimeSchemaListResponse> {
         match self.client.schema_list().await {
             Ok(schema) => Some(schema),
             Err(err) => {
                 if !self.schema_warning_shown {
                     self.schema_warning_shown = true;
                     eprintln!(
-                        "warning: could not read the schema ({err}), so filter values are sent \
-                         without their field types; filters on non-string fields may be rejected"
+                        "warning: could not read the schema ({err}), so filter and assignment \
+                         values are sent without their field types; filters and writes on \
+                         non-string fields may be rejected"
                     );
                 }
                 None
@@ -1640,17 +1670,13 @@ fn parse_field_args(args: &[String]) -> grm_rs::Result<Vec<FieldSpec>> {
             }
             Ok(FieldSpec {
                 name: parts[0].to_string(),
-                value_type: match parts[1] {
-                    "string" => FieldValueType::String,
-                    "int" => FieldValueType::Int,
-                    "float" => FieldValueType::Float,
-                    "bool" => FieldValueType::Bool,
-                    other => {
-                        return Err(grm_rs::GrmError::Constraint(format!(
-                            "unsupported field type '{other}'"
-                        )));
-                    }
-                },
+                value_type: field_value_type(parts[1]).ok_or_else(|| {
+                    grm_rs::GrmError::Constraint(format!(
+                        "unsupported field type '{}' in '{arg}'; expected string, int, float, \
+                         bool, bytes, decimal, date, datetime, duration, or uuid",
+                        parts[1]
+                    ))
+                })?,
                 required: match parts[2] {
                     "required" => true,
                     "optional" => false,
@@ -1665,14 +1691,109 @@ fn parse_field_args(args: &[String]) -> grm_rs::Result<Vec<FieldSpec>> {
         .collect()
 }
 
-fn assignments_to_json(
+/// The field type a `model.define` or `link.define` keyword names. Keywords are
+/// read by `RuntimeValueType::parse_keyword`, as the local session reads them.
+fn field_value_type(keyword: &str) -> Option<FieldValueType> {
+    Some(match RuntimeValueType::parse_keyword(keyword)? {
+        RuntimeValueType::String => FieldValueType::String,
+        RuntimeValueType::Int => FieldValueType::Int,
+        RuntimeValueType::Float => FieldValueType::Float,
+        RuntimeValueType::Bool => FieldValueType::Bool,
+        RuntimeValueType::Bytes => FieldValueType::Bytes,
+        RuntimeValueType::Decimal => FieldValueType::Decimal,
+        RuntimeValueType::Date => FieldValueType::Date,
+        RuntimeValueType::DateTime => FieldValueType::DateTime,
+        RuntimeValueType::Duration => FieldValueType::Duration,
+        RuntimeValueType::Uuid => FieldValueType::Uuid,
+    })
+}
+
+/// Whether a write's assignments belong to a node model or to a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldOwner {
+    Model,
+    Link,
+}
+
+impl FieldOwner {
+    fn kind(self) -> &'static str {
+        match self {
+            FieldOwner::Model => "model",
+            FieldOwner::Link => "link",
+        }
+    }
+
+    fn fields<'a>(
+        self,
+        schema: &'a RuntimeSchemaListResponse,
+        name: &str,
+    ) -> Option<&'a [RuntimeField]> {
+        match self {
+            FieldOwner::Model => schema
+                .node_models
+                .iter()
+                .find(|model| model.name == name)
+                .map(|model| model.fields.as_slice()),
+            FieldOwner::Link => schema
+                .edge_models
+                .iter()
+                .find(|model| model.name == name)
+                .map(|model| model.fields.as_slice()),
+        }
+    }
+}
+
+/// Types the `key=value` assignments of a service-mode `node.create`, `node.update`,
+/// `edge.create` or `edge.update` from the declared field types, as the local
+/// session does, so the service receives canonical typed values. A later
+/// assignment to the same field replaces an earlier one.
+///
+/// Without the schema, and for a model, link or field the schema does not know,
+/// the type is guessed from the text alone as before, and the service reports
+/// whatever is wrong under its strict contract.
+fn type_assignments(
     assignments: Vec<KeyValueArg>,
-    _bindings: &BTreeMap<String, i64>,
+    schema: Option<&RuntimeSchemaListResponse>,
+    owner: FieldOwner,
+    owner_name: &str,
 ) -> grm_rs::Result<BTreeMap<String, Value>> {
-    assignments
-        .into_iter()
-        .map(|arg| Ok((arg.key, parse_scalar(&arg.value))))
-        .collect()
+    let fields = schema
+        .and_then(|schema| owner.fields(schema, owner_name))
+        .unwrap_or_default();
+    let mut props = BTreeMap::new();
+    for assignment in assignments {
+        let value = match fields.iter().find(|field| field.name == assignment.key) {
+            Some(field) => {
+                parse_field_text(field, &assignment.value, "field", owner.kind(), owner_name)?
+            }
+            None => parse_scalar(&assignment.value),
+        };
+        props.insert(assignment.key, value);
+    }
+    Ok(props)
+}
+
+/// Parses `raw` with the field's declared type through the shared
+/// `parse_typed_value` rules the local session applies. A value that does not parse
+/// is rejected with the field, its owner, the expected type and the reason.
+fn parse_field_text(
+    field: &RuntimeField,
+    raw: &str,
+    role: &str,
+    owner_kind: &str,
+    owner_name: &str,
+) -> grm_rs::Result<Value> {
+    field.value_type.parse_value(raw).map_err(|error| {
+        let detail = match error {
+            grm_rs::GrmError::Constraint(detail) => detail,
+            other => other.to_string(),
+        };
+        grm_rs::GrmError::Constraint(format!(
+            "{role} '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
+            field.name,
+            field.value_type.keyword(),
+        ))
+    })
 }
 
 /// Turns `edge.find` terms into the adapter filter map. Values stay as the text the
@@ -1795,17 +1916,7 @@ fn type_lexical_predicates(
         let Some(field) = fields.iter().find(|field| field.name == predicate.field) else {
             continue;
         };
-        predicate.value = field.value_type.parse_value(raw).map_err(|error| {
-            let detail = match error {
-                grm_rs::GrmError::Constraint(detail) => detail,
-                other => other.to_string(),
-            };
-            grm_rs::GrmError::Constraint(format!(
-                "predicate field '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
-                predicate.field,
-                field.value_type.keyword(),
-            ))
-        })?;
+        predicate.value = parse_field_text(field, raw, "predicate field", owner_kind, owner_name)?;
     }
     Ok(())
 }
@@ -1824,23 +1935,28 @@ fn parse_scalar(raw: &str) -> Value {
     }
 }
 
+/// Takes the last `key=<id or binding>` out of an `edge.create`'s assignments.
 fn take_required_id_or_binding(
-    props: &mut BTreeMap<String, Value>,
+    assignments: &mut Vec<KeyValueArg>,
     key: &str,
     bindings: &BTreeMap<String, i64>,
 ) -> grm_rs::Result<i64> {
-    let value = props
-        .remove(key)
+    let mut raw = None;
+    assignments.retain(|assignment| {
+        if assignment.key == key {
+            raw = Some(assignment.value.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let raw = raw
         .ok_or_else(|| grm_rs::GrmError::Constraint(format!("edge.create requires {key}=<id>")))?;
-    match value {
-        Value::String(binding) => bindings
-            .get(&binding)
-            .copied()
-            .ok_or_else(|| grm_rs::GrmError::Constraint(format!("{key} must be an integer id"))),
-        value => value
-            .as_i64()
-            .ok_or_else(|| grm_rs::GrmError::Constraint(format!("{key} must be an integer id"))),
-    }
+    bindings
+        .get(&raw)
+        .copied()
+        .or_else(|| raw.parse::<i64>().ok())
+        .ok_or_else(|| grm_rs::GrmError::Constraint(format!("{key} must be an integer id")))
 }
 
 fn parse_i64(raw: &str, name: &str) -> grm_rs::Result<i64> {
@@ -2091,6 +2207,124 @@ mod tests {
         assert!(output.contains("let <name> = node.create"));
         assert!(output.contains("edge.create <LinkName> from=<id|binding> to=<id|binding>"));
         assert!(tempdir.path().join("cli-service-smoke.bin").exists());
+    }
+
+    fn assignment(key: &str, value: &str) -> KeyValueArg {
+        KeyValueArg {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    fn schema_with_event_model() -> RuntimeSchemaListResponse {
+        let field = |name: &str, value_type| RuntimeField {
+            name: name.to_string(),
+            value_type,
+            required: false,
+        };
+        let model = RuntimeNodeModel::new(
+            "Event",
+            "eventId",
+            grm_rs::BackendIdType::Int64,
+            vec![
+                field("day", RuntimeValueType::Date),
+                field("note", RuntimeValueType::String),
+            ],
+        )
+        .unwrap();
+        RuntimeSchemaListResponse {
+            node_models: vec![model],
+            edge_models: Vec::new(),
+            backend_id_type: grm_rs::BackendIdType::Int64,
+        }
+    }
+
+    #[test]
+    fn assignments_use_declared_field_types_when_the_schema_is_known() {
+        let schema = schema_with_event_model();
+        let props = type_assignments(
+            vec![
+                assignment("day", "2026-10-09"),
+                assignment("note", "1"),
+                assignment("note", "2026"),
+                assignment("undeclared", "7"),
+            ],
+            Some(&schema),
+            FieldOwner::Model,
+            "Event",
+        )
+        .unwrap();
+        assert_eq!(
+            props,
+            BTreeMap::from([
+                (
+                    "day".to_string(),
+                    grm_rs::parse_typed_value(grm_rs::PrimitiveKind::Date, "2026-10-09").unwrap()
+                ),
+                // A string field keeps numeric-looking text; the last assignment wins.
+                ("note".to_string(), json!("2026")),
+                // A field the schema does not know is left for the service to report.
+                ("undeclared".to_string(), json!(7)),
+            ])
+        );
+
+        let error = type_assignments(
+            vec![assignment("day", "tomorrow")],
+            Some(&schema),
+            FieldOwner::Model,
+            "Event",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("field 'day' for model 'Event' must be date")
+                && error.contains("got 'tomorrow'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn assignments_fall_back_to_guessed_types_without_the_schema() {
+        let assignments = || {
+            vec![
+                assignment("day", "2026-10-09"),
+                assignment("note", "2026"),
+                assignment("score", "1.5"),
+                assignment("done", "true"),
+            ]
+        };
+        let guessed = BTreeMap::from([
+            ("day".to_string(), json!("2026-10-09")),
+            ("note".to_string(), json!(2026)),
+            ("score".to_string(), json!(1.5)),
+            ("done".to_string(), json!(true)),
+        ]);
+        // The schema could not be read.
+        assert_eq!(
+            type_assignments(assignments(), None, FieldOwner::Model, "Event").unwrap(),
+            guessed
+        );
+        // The schema does not know the model or link; the service reports it.
+        let schema = schema_with_event_model();
+        for (owner, name) in [(FieldOwner::Model, "Other"), (FieldOwner::Link, "Event")] {
+            assert_eq!(
+                type_assignments(assignments(), Some(&schema), owner, name).unwrap(),
+                guessed
+            );
+        }
+    }
+
+    #[test]
+    fn field_type_keywords_cover_every_declared_type() {
+        for keyword in [
+            "string", "int", "float", "bool", "bytes", "decimal", "date", "datetime", "duration",
+            "uuid",
+        ] {
+            let value_type = field_value_type(keyword).unwrap();
+            assert_eq!(RuntimeValueType::from(value_type).keyword(), keyword);
+        }
+        assert_eq!(field_value_type("DateTime"), Some(FieldValueType::DateTime));
+        assert_eq!(field_value_type("timestamp"), None);
     }
 
     #[test]
