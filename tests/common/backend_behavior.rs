@@ -434,8 +434,9 @@ where
     B: GraphBackend + Clone,
 {
     let smoke_id = unique_smoke_id();
-    // Integers from -16 to -1 are left out: the Neo4j driver (neo4rs 0.8.0)
-    // reads them back as 240 to 255.
+    // The integers sit on both sides of each boundary of Bolt's integer
+    // encodings: one byte holds -16 to 127, and neo4rs 0.8.0 read -16 to -1
+    // back as 240 to 255.
     let written = props([
         ("text", json!("Zo\u{eb} \u{2603} \"quoted\"")),
         ("empty_text", json!("")),
@@ -444,7 +445,11 @@ where
         ("int_128", json!(128)),
         ("int_240", json!(240)),
         ("int_255", json!(255)),
+        ("int_minus_1", json!(-1)),
+        ("int_minus_5", json!(-5)),
+        ("int_minus_16", json!(-16)),
         ("int_minus_17", json!(-17)),
+        ("int_minus_128", json!(-128)),
         ("int_minus_129", json!(-129)),
         ("int_max", json!(i64::MAX)),
         ("int_min", json!(i64::MIN)),
@@ -548,7 +553,12 @@ where
         return Ok(());
     }
     let smoke_id = unique_smoke_id();
-    let params = json!({ "run_id": config.run_id, "smoke_id": smoke_id });
+    let params = json!({
+        "run_id": config.run_id,
+        "smoke_id": smoke_id,
+        "int_min": i64::MIN,
+        "int_max": i64::MAX,
+    });
 
     // (property name, Cypher expression, expected value)
     let cases = [
@@ -598,6 +608,87 @@ where
         ),
         ("day", "date('2024-06-01')", json!("2024-06-01")),
         ("int_list", "[1, 2, 300]", json!([1, 2, 300])),
+        // Integers on both sides of each boundary of Bolt's integer encodings.
+        ("int_minus_17", "-17", json!(-17)),
+        ("int_minus_16", "-16", json!(-16)),
+        ("int_minus_1", "-1", json!(-1)),
+        ("int_zero", "0", json!(0)),
+        ("int_127", "127", json!(127)),
+        ("int_128", "128", json!(128)),
+        ("int_240", "240", json!(240)),
+        ("int_255", "255", json!(255)),
+        ("int_min", "$int_min", json!(i64::MIN)),
+        ("int_max", "$int_max", json!(i64::MAX)),
+        (
+            "negative_int_list",
+            "[-16, -1, 240, 255]",
+            json!([-16, -1, 240, 255]),
+        ),
+        // A duration is its ISO-8601 string, with months, days and seconds
+        // kept apart.
+        ("duration_zero", "duration('PT0S')", json!("PT0S")),
+        ("duration_day", "duration('P1DT2H')", json!("P1DT2H")),
+        (
+            "duration_parts",
+            "duration({months: 1, days: 2, seconds: 3, nanoseconds: 4})",
+            json!("P1M2DT3.000000004S"),
+        ),
+        ("duration_years", "duration('P14M')", json!("P1Y2M")),
+        ("duration_days", "duration('P400D')", json!("P400D")),
+        (
+            "duration_time",
+            "duration('PT3661.5S')",
+            json!("PT1H1M1.5S"),
+        ),
+        // Wholly negative: one leading sign.
+        ("duration_negative", "duration('-PT1.5S')", json!("-PT1.5S")),
+        (
+            "duration_negative_parts",
+            "duration({months: -14, days: -3, hours: -4, minutes: -5, seconds: -6, milliseconds: -500})",
+            json!("-P1Y2M3DT4H5M6.5S"),
+        ),
+        (
+            "duration_negative_nanosecond",
+            "duration({nanoseconds: -1})",
+            json!("-PT0.000000001S"),
+        ),
+        // Mixed signs: each part carries its own.
+        (
+            "duration_mixed",
+            "duration({months: 1, days: -2, seconds: 3})",
+            json!("P1M-2DT3S"),
+        ),
+        (
+            "duration_mixed_time",
+            "duration({days: 1, minutes: -90})",
+            json!("P1DT-1H-30M"),
+        ),
+        (
+            "duration_mixed_months",
+            "duration({months: -1, days: 2})",
+            json!("P-1M2D"),
+        ),
+        // A point is its coordinate reference system and coordinates.
+        (
+            "point_cartesian",
+            "point({x: 1.0, y: -2.5})",
+            json!({ "srid": 7203, "x": 1.0, "y": -2.5 }),
+        ),
+        (
+            "point_cartesian_3d",
+            "point({x: 1.0, y: 2.0, z: 3.0})",
+            json!({ "srid": 9157, "x": 1.0, "y": 2.0, "z": 3.0 }),
+        ),
+        (
+            "point_geographic",
+            "point({longitude: -0.5, latitude: 51.5})",
+            json!({ "srid": 4326, "x": -0.5, "y": 51.5 }),
+        ),
+        (
+            "point_geographic_3d",
+            "point({longitude: -0.5, latitude: 51.5, height: 10.0})",
+            json!({ "srid": 4979, "x": -0.5, "y": 51.5, "z": 10.0 }),
+        ),
         ("text_list", "['a', 'b']", json!(["a", "b"])),
         ("float_list", "[1.0, 2.5]", json!([1.0, 2.5])),
     ];
@@ -629,6 +720,47 @@ where
         scalar("RETURN [time('03:04:05+01:00'), {at: datetime('2024-06-01T03:04:05[Europe/London]')}, null] AS v".to_string()).await?,
         json!(["03:04:05+01:00", { "at": "2024-06-01T03:04:05+01:00[Europe/London]" }, null])
     );
+    assert_eq!(
+        scalar(
+            "RETURN [duration('-PT1.5S'), {place: point({x: 1.0, y: 2.0}), n: -1}] AS v"
+                .to_string()
+        )
+        .await?,
+        json!(["-PT1.5S", { "place": { "srid": 7203, "x": 1.0, "y": 2.0 }, "n": -1 }])
+    );
+    // Each duration string is one Neo4j itself reads back as the same value.
+    for (name, expression, expected) in &cases {
+        if !name.starts_with("duration_") {
+            continue;
+        }
+        let text = expected.as_str().expect("duration string");
+        assert_eq!(
+            scalar(format!("RETURN duration('{text}') = {expression} AS v")).await?,
+            json!(true),
+            "{name}: Neo4j reads '{text}' as {expression}"
+        );
+    }
+    // An integer computed by the server, not only one sent as a literal.
+    for (expression, expected) in [
+        ("0 - 1", -1),
+        ("-8 * 2", -16),
+        ("120 + 120", 240),
+        ("size([]) - 5", -5),
+    ] {
+        assert_eq!(
+            scalar(format!("RETURN {expression} AS v")).await?,
+            json!(expected),
+            "{expression}"
+        );
+    }
+    // JSON has no NaN or infinity: a float that is not finite reads as null.
+    for expression in ["0.0 / 0.0", "1.0 / 0.0", "-1.0 / 0.0"] {
+        assert_eq!(
+            scalar(format!("RETURN {expression} AS v")).await?,
+            Value::Null,
+            "{expression}"
+        );
+    }
 
     // As stored properties, on a node and on a relationship.
     let assignments = cases
@@ -766,39 +898,76 @@ where
             rels[0]["props"].get(name).cloned()
         });
     }
-    // A value with no mapping is an error that names the kind: as a stored
-    // property, as a result and inside a list.
+
+    // A long path walked against its relationships. Bolt gives such a step a
+    // negative relationship index, and with 240 or more relationships those
+    // indices pass through every value neo4rs 0.8.0 misread.
+    let hops = 260;
     backend
         .execute_query(
             &format!(
-                "CREATE (:GrmBehaviorNativePoint {{{run}: $run_id, point_smoke_id: $smoke_id, place: point({{x: 1.0, y: 2.0}})}})",
+                "UNWIND range(0, $hops) AS i \
+                 CREATE (n:GrmBehaviorChain {{{run}: $run_id, chain_smoke_id: $smoke_id, i: i}}) \
+                 WITH collect(n) AS chain \
+                 UNWIND range(0, $hops - 1) AS i \
+                 WITH chain[i] AS from, chain[i + 1] AS to, i \
+                 CREATE (from)-[:GRM_BEHAVIOR_CHAIN {{i: i - $hops}}]->(to)",
                 run = BEHAVIOR_RUN_ID_PROP
             ),
-            params.clone(),
+            json!({ "run_id": config.run_id, "smoke_id": smoke_id, "hops": hops }),
         )
         .await?;
-    let mut tx = backend.begin_tx().await?;
-    let err = tx
-        .find_nodes_by_property("point_smoke_id", &json!(smoke_id))
-        .await
-        .expect_err("a point property has no mapping");
-    assert!(
-        matches!(&err, GrmError::Mapping(message) if message.contains("point values are not supported")),
-        "{err:?}"
-    );
-    tx.rollback().await?;
-    for text in [
-        "RETURN point({x: 1.0, y: 2.0}) AS place",
-        "RETURN [point({x: 1.0, y: 2.0, z: 3.0})] AS place",
+    for (pattern, first, step) in [
+        // From the last node back to the first: every step is reversed.
+        (
+            "(start {i: $hops})<-[:GRM_BEHAVIOR_CHAIN*]-(finish {i: 0})",
+            hops,
+            -1,
+        ),
+        // From the first node to the last.
+        (
+            "(start {i: 0})-[:GRM_BEHAVIOR_CHAIN*]->(finish {i: $hops})",
+            0,
+            1,
+        ),
     ] {
-        let err = backend
-            .execute_query(text, json!({}))
-            .await
-            .expect_err("a point has no mapping");
-        assert!(
-            matches!(&err, GrmError::Mapping(message) if message.contains("'place'") && message.contains("point")),
-            "{text}: {err:?}"
+        let text = format!(
+            "MATCH p = {pattern} \
+             WHERE start.chain_smoke_id = $smoke_id AND finish.chain_smoke_id = $smoke_id \
+             RETURN p"
         );
+        let result = backend
+            .execute_query(&text, json!({ "smoke_id": smoke_id, "hops": hops }))
+            .await?;
+        assert_eq!(result.rows.len(), 1, "{text}");
+        let Some(KernelValue::Scalar(path)) = result.rows[0].values.values().next() else {
+            panic!("{text}: expected a path");
+        };
+        let nodes = path["nodes"].as_array().expect("path nodes");
+        let rels = path["relationships"]
+            .as_array()
+            .expect("path relationships");
+        assert_eq!(nodes.len(), hops as usize + 1, "{text}");
+        assert_eq!(rels.len(), hops as usize, "{text}");
+        for (index, rel) in rels.iter().enumerate() {
+            let (before, after) = (&nodes[index], &nodes[index + 1]);
+            let position = first + step * index as i64;
+            assert_eq!(before["props"]["i"], json!(position), "{text}");
+            assert_eq!(after["props"]["i"], json!(position + step), "{text}");
+            // The relationship always points from the lower `i` to the higher.
+            let (from, to) = if step < 0 {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            assert_eq!(rel["from"], from["id"], "{text}: step {index}");
+            assert_eq!(rel["to"], to["id"], "{text}: step {index}");
+            assert_eq!(
+                rel["props"]["i"],
+                json!(from["props"]["i"].as_i64().unwrap() - hops),
+                "{text}: step {index}"
+            );
+        }
     }
     Ok(())
 }
