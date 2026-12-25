@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::backend::{StoredNode, StoredRel};
 use serde_json::Value;
 
+/// The key a property value is indexed and looked up under.
+///
+/// Two values that an equality filter treats as equal must have the same key,
+/// or an index lookup and a row-by-row check give different answers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ValueKey {
     Null,
@@ -22,10 +26,19 @@ impl ValueKey {
                 .as_i64()
                 .map(Self::Int)
                 .or_else(|| value.as_u64().map(Self::UInt))
-                .or_else(|| value.as_f64().map(|value| Self::FloatBits(value.to_bits()))),
+                .or_else(|| value.as_f64().map(Self::from_float)),
             Value::String(value) => Some(Self::String(value.clone())),
             Value::Array(_) | Value::Object(_) => None,
         }
+    }
+
+    /// `0.0` and `-0.0` are equal as numbers but differ in their bits, so
+    /// both are keyed as `0.0`. Every other float a JSON number can hold has
+    /// one bit pattern. Only the key is normalised: the stored property keeps
+    /// its sign.
+    fn from_float(value: f64) -> Self {
+        let value = if value == 0.0 { 0.0 } else { value };
+        Self::FloatBits(value.to_bits())
     }
 }
 
@@ -414,5 +427,40 @@ fn remove_index_entry<K: Ord + Clone>(index: &mut BTreeMap<K, BTreeSet<i64>>, ke
     };
     if should_remove {
         index.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ValueKey;
+    use serde_json::json;
+
+    #[test]
+    fn positive_and_negative_zero_share_a_key() {
+        assert_eq!(
+            ValueKey::from_value(&json!(0.0)),
+            ValueKey::from_value(&json!(-0.0))
+        );
+        assert_eq!(
+            ValueKey::from_value(&json!(-0.0)),
+            Some(ValueKey::FloatBits(0.0_f64.to_bits()))
+        );
+    }
+
+    #[test]
+    fn other_floats_keep_distinct_keys() {
+        assert_ne!(
+            ValueKey::from_value(&json!(1.5)),
+            ValueKey::from_value(&json!(-1.5))
+        );
+        assert_ne!(
+            ValueKey::from_value(&json!(0.0)),
+            ValueKey::from_value(&json!(f64::MIN_POSITIVE))
+        );
+        // A whole-number float is not the integer: the kinds differ.
+        assert_ne!(
+            ValueKey::from_value(&json!(0.0)),
+            ValueKey::from_value(&json!(0))
+        );
     }
 }
