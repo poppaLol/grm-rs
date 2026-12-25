@@ -1933,7 +1933,18 @@ impl SessionState {
         // output draws every matched path, so it needs one row per path too.
         // Without those filters every path to an entity passes, and the
         // engine's cheaper one row per returned entity is the same answer.
-        let filters_paths = !end_filters.is_empty() || !edge_filters.is_empty();
+        //
+        // A root filter the engine anchor cannot evaluate is applied below, to
+        // the rows. When the root is the returned entity there is one row per
+        // root and that is enough. For `return=end` and `return=edge` the one
+        // row kept for an end or edge may start at a root that fails the
+        // filter, so those need every path too.
+        let filters_root_rows = query.return_mode != SessionTraversalReturn::Root
+            && root_filters
+                .iter()
+                .any(|(_, op, value)| !anchor_evaluates_root_filter(*op, value));
+        let filters_paths =
+            !end_filters.is_empty() || !edge_filters.is_empty() || filters_root_rows;
         let mut tx = self.client.transaction().await?;
         let result = if query.format == OutputFormat::Graph || filters_paths {
             tx.tx_mut()?.execute_graph_paths(&plan.graph_query).await?
@@ -1942,9 +1953,10 @@ impl SessionState {
         };
         tx.commit().await?;
 
-        // Root predicates are already part of the GraphQuery anchor. Keep this
-        // post-exec check as a backend-safety guard until traversal execution
-        // exposes operator-level filtering directly.
+        // The typed comparison of a flat find decides which roots match. The
+        // GraphQuery anchor has already applied the root filters it evaluates
+        // the same way (see `anchor_evaluates_root_filter`); the others are
+        // applied only here.
         let filtered_rows = result
             .rows
             .into_iter()
@@ -2840,9 +2852,12 @@ impl SessionState {
         let mut vg = VarGen::default();
         let root_var = vg.fresh();
         let root_labels = leak_labels(&root_model.label);
+        // Only the filters the engine evaluates as a flat find would go into
+        // the anchor. The caller applies every root filter to the rows.
         let root_filters = self
             .parse_model_predicates(&query.predicates, root_model)?
             .into_iter()
+            .filter(|(_, op, value)| anchor_evaluates_root_filter(*op, value))
             .map(|(key, op, value)| crate::dsl::PropertyFilter {
                 key: leak_string(key),
                 op,
@@ -6088,6 +6103,33 @@ fn strip_script_comment(line: &str) -> String {
 impl From<io::Error> for crate::GrmError {
     fn from(err: io::Error) -> Self {
         crate::GrmError::Backend(err.to_string())
+    }
+}
+
+/// Whether the graph engine's anchor filter gives the same answer as the typed
+/// comparison of a flat find (`compare_typed_values`) for a root filter with
+/// this operator and parsed value, on a stored value of the field's type.
+///
+/// The engine compares `=` and `!=` on the stored JSON and `~` on strings, as
+/// the typed comparison does. Its range operators compare only numbers, as
+/// `f64`: a range filter on a string, bool, bytes, decimal, date, datetime,
+/// duration or uuid field matches nothing there, and two ints of 2^53 or more
+/// can compare equal. Those filters are left out of the anchor and applied to
+/// the traversal's rows with the typed comparison instead.
+fn anchor_evaluates_root_filter(op: CompareOp, value: &Value) -> bool {
+    // Every int below this magnitude is exact as an `f64`, and so are its
+    // neighbours, so no other int converts to the same float.
+    const EXACT_FLOAT_INT_LIMIT: u64 = 1 << 53;
+
+    match op {
+        CompareOp::Eq | CompareOp::Ne | CompareOp::Contains => true,
+        CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le => match value {
+            Value::Number(number) => match number.as_i64() {
+                Some(int) => int.unsigned_abs() < EXACT_FLOAT_INT_LIMIT,
+                None => number.is_f64(),
+            },
+            _ => false,
+        },
     }
 }
 

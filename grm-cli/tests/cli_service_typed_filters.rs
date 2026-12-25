@@ -454,3 +454,62 @@ async fn service_mode_unknown_fields_and_models_are_still_reported() {
         outputs[2]
     );
 }
+
+/// Issue #199: a filter on the starting model selects the same nodes with or
+/// without `via=`. Alpha is the larger session in every field but `date` and
+/// `startedAt`, where beta is the later one.
+#[tokio::test]
+async fn service_mode_root_filters_select_the_same_nodes_with_a_traversal() {
+    let filters = [
+        ("tag>alpha", ONLY_BETA),
+        ("tag<=alpha", ONLY_ALPHA),
+        ("category~view", ONLY_BETA),
+        ("tag!=alpha", ONLY_BETA),
+        ("minutes>=100", ONLY_ALPHA),
+        ("minutes<100", ONLY_BETA),
+        ("score>1", ONLY_ALPHA),
+        ("score<=1", ONLY_BETA),
+        ("billable>=true", ONLY_ALPHA),
+        ("billable<true", ONLY_BETA),
+        ("date>2026-10-09", ONLY_BETA),
+        ("date>=2026-10-09", BOTH),
+        ("date<2026-10-11", ONLY_ALPHA),
+        ("date<=2026-10-08", NEITHER),
+        ("date!=2026-10-09", ONLY_BETA),
+        ("startedAt>=2026-10-10T00:00:00Z", ONLY_BETA),
+        ("startedAt<2026-10-09T10:00:01+02:00", ONLY_ALPHA),
+        ("cost>5", ONLY_ALPHA),
+        ("cost<=3", ONLY_BETA),
+        ("length>=PT60S", ONLY_ALPHA),
+        ("length<PT60S", ONLY_BETA),
+        ("ref>123e4567-e89b-12d3-a456-426614174000", ONLY_BETA),
+        ("ref<=123e4567-e89b-12d3-a456-426614174000", ONLY_ALPHA),
+        ("date>=2026-10-09 cost>5", ONLY_ALPHA),
+    ];
+    let mut cases = Vec::new();
+    for (filter, expected) in filters {
+        cases.push((format!("node.find WorkSession {filter}"), expected));
+        cases.push((
+            format!("node.find WorkSession {filter} via=in:DAY_HAS_SESSION:Day return=root"),
+            expected,
+        ));
+    }
+    let cases = cases
+        .iter()
+        .map(|(command, expected)| (command.as_str(), *expected))
+        .collect::<Vec<_>>();
+    assert_matches(&cases).await;
+
+    // `return=edge` prints the link to the session the root filter selected.
+    // Node rows carry the tag; link rows carry the session's node id.
+    let via = "via=in:DAY_HAS_SESSION:Day return=edge";
+    let outputs = run_service_commands(&[
+        &format!("node.find WorkSession date>2026-10-09 {via}"),
+        &format!("node.find WorkSession date<2026-10-11 {via}"),
+    ])
+    .await;
+    assert!(outputs[0].contains("to=3"), "{}", outputs[0]);
+    assert!(!outputs[0].contains("to=2"), "{}", outputs[0]);
+    assert!(outputs[1].contains("to=2"), "{}", outputs[1]);
+    assert!(!outputs[1].contains("to=3"), "{}", outputs[1]);
+}

@@ -2649,3 +2649,248 @@ async fn workspace_traversal_filters_pick_matching_paths() {
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Issue #199: a filter on the starting model selects the same nodes with or
+/// without a traversal, for every value kind. Three events are low, mid and
+/// high in every field. Event 1 links to both targets, event 2 to the first
+/// and event 3 to the second.
+#[tokio::test]
+async fn workspace_traversal_root_filters_match_the_flat_find() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
+        temp.path(),
+        svc::ServiceSecurityConfig::anonymous_local(),
+    )
+    .into_server();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = svc::GrpcWorkspaceClient::connect(
+        format!("http://{addr}"),
+        "traversal-root-filters",
+        svc::GrpcWorkspaceMode::Create,
+    )
+    .await
+    .unwrap();
+
+    let field = |name: &str, value_type| grm_rs::FieldSpec {
+        name: name.into(),
+        value_type,
+        required: true,
+    };
+    let tagged = |kind: &str, value: &str| json!({ "$grm_type": kind, "value": value });
+    client
+        .define_node(grm_rs::DefineNodeRequest {
+            name: "Ev".into(),
+            id_field: "evId".into(),
+            fields: vec![
+                field("label", grm_rs::FieldValueType::String),
+                field("n", grm_rs::FieldValueType::Int),
+                field("f", grm_rs::FieldValueType::Float),
+                field("ok", grm_rs::FieldValueType::Bool),
+                field("raw", grm_rs::FieldValueType::Bytes),
+                field("amt", grm_rs::FieldValueType::Decimal),
+                field("day", grm_rs::FieldValueType::Date),
+                field("at", grm_rs::FieldValueType::DateTime),
+                field("dur", grm_rs::FieldValueType::Duration),
+                field("uid", grm_rs::FieldValueType::Uuid),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .define_node(grm_rs::DefineNodeRequest {
+            name: "T".into(),
+            id_field: "tId".into(),
+            fields: vec![field("name", grm_rs::FieldValueType::String)],
+        })
+        .await
+        .unwrap();
+    client
+        .define_edge(grm_rs::DefineEdgeRequest {
+            name: "HAS".into(),
+            from_model: "Ev".into(),
+            to_model: "T".into(),
+            id_field: "hasId".into(),
+            fields: vec![],
+        })
+        .await
+        .unwrap();
+
+    let events = [
+        json!({
+            "label": "apple", "n": 1, "f": 1.5, "ok": false,
+            "raw": tagged("bytes", "AQ=="),
+            "amt": tagged("decimal", "1.5"),
+            "day": tagged("date", "2026-01-10"),
+            "at": tagged("datetime", "2026-01-10T08:00:00Z"),
+            "dur": tagged("duration", "PT30S"),
+            "uid": tagged("uuid", "11111111-1111-4111-8111-111111111111"),
+        }),
+        json!({
+            "label": "banana", "n": 5, "f": 2.5, "ok": true,
+            "raw": tagged("bytes", "Ag=="),
+            "amt": tagged("decimal", "2.25"),
+            "day": tagged("date", "2026-06-15"),
+            "at": tagged("datetime", "2026-06-15T10:00:00Z"),
+            "dur": tagged("duration", "PT60S"),
+            "uid": tagged("uuid", "22222222-2222-4222-8222-222222222222"),
+        }),
+        json!({
+            "label": "cherry", "n": 9, "f": 10.5, "ok": true,
+            "raw": tagged("bytes", "Aw=="),
+            "amt": tagged("decimal", "10"),
+            "day": tagged("date", "2026-12-25"),
+            "at": tagged("datetime", "2026-12-25T23:59:59Z"),
+            "dur": tagged("duration", "PT600S"),
+            "uid": tagged("uuid", "33333333-3333-4333-8333-333333333333"),
+        }),
+    ];
+    let mut node_ids = [0; 5];
+    for (slot, props) in events.into_iter().enumerate() {
+        node_ids[slot] = client
+            .create_node(grm_rs::NodeCreateRequest {
+                model: "Ev".into(),
+                props: serde_json::from_value(props).unwrap(),
+            })
+            .await
+            .unwrap()
+            .id;
+    }
+    for (slot, name) in ["t1", "t2"].into_iter().enumerate() {
+        node_ids[3 + slot] = client
+            .create_node(grm_rs::NodeCreateRequest {
+                model: "T".into(),
+                props: [("name".to_string(), json!(name))].into_iter().collect(),
+            })
+            .await
+            .unwrap()
+            .id;
+    }
+    let [e1, e2, e3, t1, t2] = node_ids;
+    for (from, to) in [(e1, t1), (e1, t2), (e2, t1), (e3, t2)] {
+        client
+            .create_edge(grm_rs::EdgeCreateRequest {
+                model: "HAS".into(),
+                from,
+                to,
+                props: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let flat = |field: &str, op, value: &serde_json::Value| grm_rs::NodeFindRequest {
+        model: "Ev".into(),
+        predicates: vec![grm_rs::PropertyPredicate {
+            field: field.into(),
+            op,
+            value: value.clone(),
+        }],
+        ..Default::default()
+    };
+    let traversed = |mut request: grm_rs::NodeFindRequest, return_mode| {
+        request.traversals = vec![grm_rs::TraversalStepRequest {
+            direction: grm_rs::TraversalDirection::Out,
+            edge_model: Some("HAS".into()),
+            end_model: "T".into(),
+        }];
+        request.return_mode = Some(return_mode);
+        request
+    };
+    let ids = |nodes: Vec<grm_rs::StoredNode>| nodes.into_iter().map(|n| n.id).collect::<Vec<_>>();
+
+    // The mid event's value of every ordered field.
+    let pivots = [
+        ("label", json!("banana")),
+        ("n", json!(5)),
+        ("f", json!(2.5)),
+        ("raw", tagged("bytes", "Ag==")),
+        ("amt", tagged("decimal", "2.25")),
+        ("day", tagged("date", "2026-06-15")),
+        ("at", tagged("datetime", "2026-06-15T10:00:00Z")),
+        ("dur", tagged("duration", "PT60S")),
+        (
+            "uid",
+            tagged("uuid", "22222222-2222-4222-8222-222222222222"),
+        ),
+    ];
+    let cases = [
+        (grm_rs::PredicateOp::Eq, vec![e2]),
+        (grm_rs::PredicateOp::Ne, vec![e1, e3]),
+        (grm_rs::PredicateOp::Gt, vec![e3]),
+        (grm_rs::PredicateOp::Ge, vec![e2, e3]),
+        (grm_rs::PredicateOp::Lt, vec![e1]),
+        (grm_rs::PredicateOp::Le, vec![e1, e2]),
+    ];
+    for (field, pivot) in &pivots {
+        for (op, expected) in &cases {
+            let request = flat(field, *op, pivot);
+            let found = ids(client.find_nodes(request.clone()).await.unwrap().nodes);
+            assert_eq!(&found, expected, "flat {field} {op:?}");
+            let request = traversed(request, grm_rs::TraversalReturn::Root);
+            let found = ids(client.find_nodes(request).await.unwrap().nodes);
+            assert_eq!(&found, expected, "traversed {field} {op:?}");
+        }
+    }
+    // Bool: event 1 is false, the others true.
+    for (op, expected) in [
+        (grm_rs::PredicateOp::Ge, vec![e2, e3]),
+        (grm_rs::PredicateOp::Lt, vec![e1]),
+    ] {
+        let request = flat("ok", op, &json!(true));
+        let found = ids(client.find_nodes(request.clone()).await.unwrap().nodes);
+        assert_eq!(found, expected, "flat ok {op:?}");
+        let request = traversed(request, grm_rs::TraversalReturn::Root);
+        let found = ids(client.find_nodes(request).await.unwrap().nodes);
+        assert_eq!(found, expected, "traversed ok {op:?}");
+    }
+
+    // Only event 3 is after June. It reaches t2, which is first reached from
+    // event 1.
+    let late = flat(
+        "day",
+        grm_rs::PredicateOp::Gt,
+        &tagged("date", "2026-06-15"),
+    );
+    let found = client
+        .find_nodes(traversed(late.clone(), grm_rs::TraversalReturn::End))
+        .await
+        .unwrap();
+    assert_eq!(ids(found.nodes), [t2]);
+    let found = client
+        .find_node_results(traversed(late, grm_rs::TraversalReturn::Edge))
+        .await
+        .unwrap();
+    assert_eq!(found.edges.len(), 1);
+    assert_eq!((found.edges[0].from, found.edges[0].to), (e3, t2));
+
+    // Event 2 is the only one from June on that reaches t1.
+    let mut both = traversed(
+        flat(
+            "day",
+            grm_rs::PredicateOp::Ge,
+            &tagged("date", "2026-06-15"),
+        ),
+        grm_rs::TraversalReturn::Root,
+    );
+    both.end_predicates = vec![grm_rs::PropertyPredicate {
+        field: "name".into(),
+        op: grm_rs::PredicateOp::Eq,
+        value: json!("t1"),
+    }];
+    let found = client.find_nodes(both).await.unwrap();
+    assert_eq!(ids(found.nodes), [e2]);
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
