@@ -350,8 +350,8 @@ async fn service_mode_edge_find_filters_use_field_types() {
         "edge.find DAY_HAS_SESSION linkId=2",
     ])
     .await;
-    let to_alpha = "Edge DAY_HAS_SESSION id=1 from=1 to=2";
-    let to_beta = "Edge DAY_HAS_SESSION id=2 from=1 to=3";
+    let to_alpha = "Edge DAY_HAS_SESSION linkId=1 from=1 to=2";
+    let to_beta = "Edge DAY_HAS_SESSION linkId=2 from=1 to=3";
     let expected = [
         (true, false),
         (false, true),
@@ -383,11 +383,11 @@ async fn service_mode_explain_and_profile_accept_typed_filters() {
         "session.profile edge.find DAY_HAS_SESSION loggedOn=2026-10-09 weight=3",
     ])
     .await;
-    assert!(outputs[0].contains("Current logical plan for node.find"));
-    assert!(outputs[1].contains("Profile for node.find"));
+    assert!(outputs[0].contains("Current logical plan for node.find WorkSession\n"));
+    assert!(outputs[1].contains("Profile for node.find WorkSession\n"));
     assert!(outputs[1].contains("Result rows: 1"), "{}", outputs[1]);
-    assert!(outputs[2].contains("Current logical plan for edge.find"));
-    assert!(outputs[3].contains("Profile for edge.find"));
+    assert!(outputs[2].contains("Current logical plan for edge.find DAY_HAS_SESSION\n"));
+    assert!(outputs[3].contains("Profile for edge.find DAY_HAS_SESSION\n"));
     assert!(outputs[3].contains("Result rows: 1"), "{}", outputs[3]);
     for output in &outputs {
         assert!(!output.contains("error"), "{output}");

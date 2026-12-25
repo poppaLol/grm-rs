@@ -1,6 +1,7 @@
 mod autocommit;
 mod batch;
 mod catalog;
+mod cli_output;
 mod command_input;
 mod durability;
 mod format_migration;
@@ -28,10 +29,18 @@ pub use catalog::{
     RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeSchemaOrigin, RuntimeValueType,
     SessionModelCatalog, parse_required_flag, validate_field_name, validate_model_name,
 };
+pub use cli_output::{
+    CliColors, RowShape, TableHeaderKind, write_edge_deleted, write_edge_model_defined,
+    write_edge_row, write_explain_heading, write_found_edges, write_found_edges_table,
+    write_found_nodes, write_found_nodes_table, write_link_list, write_model_list,
+    write_node_deleted, write_node_model_defined, write_node_row, write_plan_steps,
+    write_profile_heading, write_profile_totals, write_table,
+};
 pub use command_input::{
-    ensure_binding_available, parse_field_spec, parse_int_id, parse_link_define_args,
-    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
-    unknown_link_error, unknown_model_error,
+    binding_id_or_text, ensure_binding_available, parse_field_spec, parse_int_id,
+    parse_link_define_args, parse_model_define_args, reject_introspection_format_terms,
+    resolve_binding_or_id, resolve_endpoint_filter_bindings, unknown_link_error,
+    unknown_model_error,
 };
 pub use durability::DurableOperation;
 pub use format_migration::{

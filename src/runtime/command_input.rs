@@ -147,6 +147,27 @@ pub fn resolve_binding_or_id(
     Ok(raw.to_string())
 }
 
+/// The id text of a node or edge id given where a command takes `<id|binding>`:
+/// `node.update`, `node.delete`, `edge.update`, `edge.delete`, and the `from=` and
+/// `to=` of `edge.find`. A bound name becomes its id; any other text is returned
+/// as it is for id parsing to accept or reject, so a name that is not bound is
+/// reported as a bad id, as it was before bindings were accepted there.
+pub fn binding_id_or_text(bindings: &BTreeMap<String, i64>, raw: &str) -> String {
+    match bindings.get(raw) {
+        Some(id) => id.to_string(),
+        None => raw.to_string(),
+    }
+}
+
+/// Replaces a bound name in the `from=` or `to=` of an `edge.find` with its id.
+pub fn resolve_endpoint_filter_bindings(bindings: &BTreeMap<String, i64>, terms: &mut [QueryTerm]) {
+    for term in terms {
+        if matches!(term.key.as_str(), "from" | "to") {
+            term.value = binding_id_or_text(bindings, &term.value);
+        }
+    }
+}
+
 fn is_binding_name_like(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {

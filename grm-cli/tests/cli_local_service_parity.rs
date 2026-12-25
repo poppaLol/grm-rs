@@ -3,9 +3,9 @@
 //! modes of the real `grm` binary, the service mode against an in-process workspace
 //! service on an ephemeral loopback port, and compares what each command printed.
 //!
-//! The tests marked `#[ignore]` record differences that are still there because
-//! removing them means choosing one mode's output format over the other's. Each
-//! names the decision it waits for.
+//! Both modes print results through `grm_rs::runtime`'s shared output code. The
+//! one deliberate difference is the question-by-question define wizard, which is
+//! local only; see `service_mode_refuses_a_bare_define_and_reads_on_as_commands`.
 
 mod common;
 
@@ -247,9 +247,7 @@ async fn edge_create_endpoints_and_bindings_read_the_same_in_both_modes() {
         "edge.find L format=jsonl",
     ])
     .await;
-    // The successful creates (5, 7 and 8) confirm in each mode's own words; see
-    // `write_confirmations_print_the_same_in_both_modes`.
-    parity.assert_same_at(&[0, 1, 2, 3, 4, 6, 9]);
+    parity.assert_same();
     assert_eq!(
         [
             &parity.local.sections[0],
@@ -304,44 +302,103 @@ async fn model_show_and_link_show_print_the_same_in_both_modes() {
     assert_eq!(parity.service.sections[2], "Model 'Missing' not found.\n");
 }
 
-/// Difference 5, the open part. The local session lists `Session models:` with a
-/// field count and label per model; service mode prints one `Service Schema`
-/// table of kind, name, id field and endpoints for both commands.
-///
-/// Open decision: which listing both modes should print (the local lines, the
-/// service table, or a new one that also shows fields).
+/// Difference 5, the listing. `model.list` lists the node models and `link.list`
+/// the links, each as one table with the id field and a field count, in both
+/// modes. The local session used to print `Session models:` lines and service
+/// mode one combined `Service Schema` table for both commands.
 #[tokio::test]
-#[ignore = "open decision (#202 item 5): the format of model.list and link.list"]
 async fn model_list_and_link_list_print_the_same_in_both_modes() {
-    Parity::after_setup(&["model.list", "link.list"])
-        .await
-        .assert_same();
+    let parity = Parity::after_setup(&["model.list", "link.list"]).await;
+    parity.assert_same();
+    parity.assert_both_print(&[
+        "Models\n\
+         +-------+----------+--------+\n\
+         | model | id field | fields |\n\
+         +-------+----------+--------+\n\
+         | S     | sid      | 3      |\n\
+         | T     | tid      | 1      |\n\
+         +-------+----------+--------+",
+        "Links\n\
+         +------+----------+-----------+--------+\n\
+         | link | id field | endpoints | fields |\n\
+         +------+----------+-----------+--------+\n\
+         | L    | lid      | S -> T    | 2      |\n\
+         +------+----------+-----------+--------+",
+    ]);
+
+    let empty = Parity::run(&["model.list", "link.list"], 0).await;
+    empty.assert_same();
+    empty.assert_both_print(&["Models\n  none", "Links\n  none"]);
+
+    // Both modes list in name order, whatever order the models were defined in.
+    let unordered = Parity::after_setup(&[
+        "model.define A aid",
+        "link.define K T A kid",
+        "model.list",
+        "link.list",
+    ])
+    .await;
+    unordered.assert_same();
+    assert!(
+        unordered.local.sections[2].contains("| A     | aid      | 0      |\n| S     | sid "),
+        "{}",
+        unordered.local.sections[2]
+    );
+    assert!(
+        unordered.local.sections[3].contains("| K    | kid      | T -> A    | 0      |\n| L "),
+        "{}",
+        unordered.local.sections[3]
+    );
 }
 
 /// Difference 6. With no arguments the local session asks for the model's name,
-/// id field and fields in turn; service mode answers with the usage line and then
-/// reads the answers as commands.
-///
-/// Open decision: whether service mode should get the wizard, or the local
-/// wizard should stay a local-only convenience.
+/// id field and fields in turn. That wizard is local only: service mode refuses a
+/// bare `model.define` or `link.define` with one message that shows the one-line
+/// form, and reads the lines after it as ordinary commands, not as answers.
 #[tokio::test]
-#[ignore = "open decision (#202 item 6): interactive model.define and link.define in service mode"]
-async fn interactive_define_works_in_both_modes() {
+async fn service_mode_refuses_a_bare_define_and_reads_on_as_commands() {
     // Name, id field, one optional int field, confirm, no first instance.
     let input = "model.define\nW\nwid\nn\nint\nn\ndone\ny\nn\nmodel.show W\nsession.exit\n";
-    let expected = "Model: W\nLabel: W\nId: wid (int)\nFields:\n  n: int (optional)\n";
 
+    // The local wizard takes the lines as its answers and defines the model.
     let local = run_raw_local_session(input);
     let local = String::from_utf8(local.stdout).unwrap();
-    assert!(local.contains(expected), "local: {local}");
+    assert!(
+        local.contains("Model: W\nLabel: W\nId: wid (int)\nFields:\n  n: int (optional)\n"),
+        "local: {local}"
+    );
 
+    let commands = [
+        "model.define",
+        "W",
+        "wid",
+        "model.show W",
+        "link.define",
+        "model.list",
+        "model.define W wid n:int:optional",
+        "model.show W",
+    ];
     let service = ServiceHarness::start().await;
-    let output = service
-        .run_raw_session(WORKSPACE, "create", input.to_string())
-        .await;
+    let run = service.run_session(WORKSPACE, "create", &commands).await;
     service.stop().await;
-    let output = String::from_utf8(output.stdout).unwrap();
-    assert!(output.contains(expected), "service: {output}");
+    assert_eq!(
+        run.sections,
+        [
+            "constraint violation: interactive model.define is available in local mode only; \
+             in service mode give it on one line: model.define <Name> <id_field> \
+             [field:type:required|optional ...]\n",
+            // The lines after the refusal are commands, not answers.
+            "Unknown command: W\n",
+            "Unknown command: wid\n",
+            "Model 'W' not found.\n",
+            "constraint violation: interactive link.define is available in local mode only; \
+             in service mode give it on one line: link.define <Name> <from_model> <to_model> \
+             <id_field> [field:type:required|optional ...]\n",
+            "Models\n  none\n",
+            "Defined node model W\n",
+            "Model: W\nLabel: W\nId: wid (int)\nFields:\n  n: int (optional)\n",
+        ]
+    );
 }
 
 /// Difference 7: default and table output show a typed value as its canonical
@@ -430,17 +487,14 @@ async fn typed_values_display_as_their_canonical_text_in_both_modes() {
     );
 }
 
-/// Difference 8. The local session confirms a write with a sentence
-/// (`Created node S with backend id 4. sid=4.`, `Updated node S sid=1 {...}`,
-/// `Deleted node S 1.`, `Model 'U' created from script.`); service mode prints the
-/// row (`Node S id=4 {...}`), `Deleted node S id=1` and `Defined node model`.
-///
-/// Open decision: which confirmations both modes should print. Scripts may read
-/// either today.
+/// Difference 8. A write is confirmed the same way in both modes: a define names
+/// the model, a create or update prints the row with the id under the model's
+/// id-field name, and a delete names the model and id. The local session used to
+/// print sentences (`Created node S with backend id 4. sid=4.`) and service mode
+/// `id=` and a bare `Defined node model`.
 #[tokio::test]
-#[ignore = "open decision (#202 item 8): the wording of write confirmations"]
 async fn write_confirmations_print_the_same_in_both_modes() {
-    Parity::after_setup(&[
+    let parity = Parity::after_setup(&[
         "model.define U uid a:string:optional",
         "link.define M S U mid",
         "node.create S when=2026-10-12",
@@ -450,24 +504,28 @@ async fn write_confirmations_print_the_same_in_both_modes() {
         "edge.delete L 1",
         "node.delete S 4",
     ])
-    .await
-    .assert_same();
+    .await;
+    parity.assert_same();
+    parity.assert_both_print(&[
+        "Defined node model U",
+        "Defined edge model M",
+        "Node S sid=4 {when=2026-10-12}",
+        "Node S sid=1 {n=9 name=alpha when=2026-10-09}",
+        "Edge L lid=2 from=2 to=3 {on=2026-10-12}",
+        "Edge L lid=1 from=1 to=3 {note=7 on=2026-10-09}",
+        "Deleted edge L lid=1",
+        "Deleted node S sid=4",
+    ]);
 }
 
-/// Difference 9. In default format the local session prints a `N nodes matched
-/// model 'S'.` header (or `No nodes matched model 'S'.`) and the id under the
-/// model's id-field name; service mode prints no header, nothing for no rows, and
-/// `id=`. With `format=table` the local session heads the id column with the
-/// id-field name and orders columns as declared; service mode uses `id`, adds a
-/// `labels` column, orders columns alphabetically and prints `No results.` for no
-/// rows.
-///
-/// Open decision: which find output both modes should print. Scripts may read
-/// either today.
+/// Difference 9. Default and table find output is the same in both modes: a
+/// count line (or `No nodes matched model 'S'.`), the id under the model's
+/// id-field name, and table columns in declared field order with no `labels`
+/// column. Service mode used to print no count line, nothing for no rows, `id=`,
+/// a `labels` column and alphabetical columns.
 #[tokio::test]
-#[ignore = "open decision (#202 item 9): the format of default and table find output"]
 async fn find_output_prints_the_same_in_both_modes() {
-    Parity::after_setup(&[
+    let parity = Parity::after_setup(&[
         "node.find S",
         "node.find S n=77",
         "node.find S format=table",
@@ -477,9 +535,46 @@ async fn find_output_prints_the_same_in_both_modes() {
         "edge.find L format=table",
         "node.find S via=out:L:T return=end",
         "node.find S via=out:L:T return=edge format=table",
+        "node.find S via=out:*:T return=edge",
+        "node.find S via=out:L:T return=root",
+        "node.find S via=out:L:T end.label=zzz",
+        "node.find S via=out:L:T return=edge edge.note=77",
     ])
-    .await
-    .assert_same();
+    .await;
+    parity.assert_same();
+    parity.assert_both_print(&[
+        "2 nodes matched model 'S'.\n\
+         Node S sid=1 {n=3 name=alpha when=2026-10-09}\n\
+         Node S sid=2 {when=2026-10-10}",
+        "No nodes matched model 'S'.",
+        "+-----+------------+---+-------+\n\
+         | sid | when       | n | name  |\n\
+         +-----+------------+---+-------+\n\
+         | 1   | 2026-10-09 | 3 | alpha |\n\
+         | 2   | 2026-10-10 |   |       |\n\
+         +-----+------------+---+-------+",
+        "+-----+------+---+------+\n\
+         | sid | when | n | name |\n\
+         +-----+------+---+------+\n\
+         +-----+------+---+------+",
+        "1 edges matched link 'L'.\nEdge L lid=1 from=1 to=3 {note=4 on=2026-10-09}",
+        "No edges matched link 'L'.",
+        "+-----+------+----+------+------------+------+\n\
+         | lid | from | to | type | on         | note |\n\
+         +-----+------+----+------+------------+------+\n\
+         | 1   | 1    | 3  | L    | 2026-10-09 | 4    |\n\
+         +-----+------+----+------+------------+------+",
+        "1 nodes matched model 'T'.\nNode T tid=3 {label=x}",
+        "+-----+------+----+------+------------+------+\n\
+         | lid | from | to | type | on         | note |\n\
+         +-----+------+----+------+------------+------+\n\
+         | 1   | 1    | 3  | L    | 2026-10-09 | 4    |\n\
+         +-----+------+----+------+------------+------+",
+        "1 edges matched link 'L'.\nEdge L lid=1 from=1 to=3 {note=4 on=2026-10-09}",
+        "1 nodes matched model 'S'.\nNode S sid=1 {n=3 name=alpha when=2026-10-09}",
+        "No nodes matched model 'T'.",
+        "No edges matched link 'L'.",
+    ]);
 }
 
 /// `format=jsonl` find output is the same in both modes.
@@ -600,17 +695,13 @@ async fn invalid_values_name_the_field_in_both_modes() {
     ]);
 }
 
-/// Found while testing #202. Service mode takes a binding where an id is expected
-/// in `node.update`, `node.delete`, `edge.update`, `edge.delete` and the `from=`
-/// and `to=` of `edge.find`; the local session takes one only in `edge.create` and
-/// answers `node id must be an int id`.
-///
-/// Open decision: whether the local session should accept bindings in those
-/// places too (service mode's help already documents `<id|binding>`).
+/// Found while testing #202. A binding is taken wherever an id is, in both
+/// modes: `node.update`, `node.delete`, `edge.update`, `edge.delete` and the
+/// `from=` and `to=` of `edge.find`, as well as `edge.create`. The local session
+/// used to take one only in `edge.create` and answer `node id must be an int id`.
 #[tokio::test]
-#[ignore = "open decision (#202, found in testing): bindings as ids outside edge.create"]
 async fn bindings_are_accepted_as_ids_in_both_modes() {
-    Parity::after_setup(&[
+    let parity = Parity::after_setup(&[
         "let a = node.create S when=2026-10-12",
         "let b = node.create T",
         "edge.create L from=a to=b on=2026-10-12",
@@ -618,27 +709,105 @@ async fn bindings_are_accepted_as_ids_in_both_modes() {
         "edge.find L from=a format=jsonl",
         "edge.find L to=b format=jsonl",
         "node.find S n=9 format=jsonl",
+        "session.explain edge.find L from=a",
+        "edge.find L from=a to=b",
+        "edge.update L 2 note=8",
+        "edge.delete L 2",
         "node.delete T b",
+        "node.delete S a",
+        "node.find S n=9 format=jsonl",
+        // A name that is not bound is still a bad id.
+        "node.update S nobody n=9",
+        "edge.find L from=nobody",
     ])
-    .await
-    .assert_same();
+    .await;
+    parity.assert_same();
+    let printed = &parity.local.sections;
+    assert_eq!(printed[3], "Node S sid=4 {n=9 when=2026-10-12}\n");
+    for index in [4, 5] {
+        assert!(
+            printed[index].contains(r#""from":4,"id":2"#) && printed[index].contains(r#""to":5"#),
+            "{}",
+            printed[index]
+        );
+    }
+    assert_eq!(
+        printed[8],
+        "1 edges matched link 'L'.\nEdge L lid=2 from=4 to=5 {on=2026-10-12}\n"
+    );
+    assert_eq!(printed[11], "Deleted node T tid=5\n");
+    assert_eq!(printed[12], "Deleted node S sid=4\n");
+    assert_eq!(printed[13], "");
+    assert_eq!(
+        printed[14],
+        "constraint violation: node id must be an int id\n"
+    );
+    assert_eq!(
+        printed[15],
+        "constraint violation: from must be an int id\n"
+    );
 }
 
-/// Found while testing #202. The local session heads a plan with the command and
-/// its target (`Current logical plan for node.find S`) and prints timing and
-/// per-step metrics for a profile; service mode prints `Current logical plan for
-/// node.find` and its own profile summary.
-///
-/// Open decision: which explain and profile text both modes should print.
+/// Found while testing #202. A plan is headed with the command and its target
+/// (`Current logical plan for node.find S`) in both modes; service mode used to
+/// leave the target out.
 #[tokio::test]
-#[ignore = "open decision (#202, found in testing): the format of explain output"]
 async fn explain_output_prints_the_same_in_both_modes() {
-    Parity::after_setup(&[
+    let parity = Parity::after_setup(&[
         "session.explain node.find S n=3",
         "session.explain edge.find L note=4",
+        "session.explain node.find S via=out:L:T return=end",
     ])
-    .await
-    .assert_same();
+    .await;
+    parity.assert_same();
+    for (index, heading) in [
+        "Current logical plan for node.find S\nPlan steps:\n  1. ",
+        "Current logical plan for edge.find L\nPlan steps:\n  1. ",
+        "Current logical plan for node.find S\nPlan steps:\n  1. ",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            parity.local.sections[index].starts_with(heading),
+            "{}",
+            parity.local.sections[index]
+        );
+    }
+}
+
+/// A profile prints the same in both modes apart from the time it measured: the
+/// heading names the target, and the elapsed time uses the same units.
+#[tokio::test]
+async fn profile_output_prints_the_same_in_both_modes_apart_from_the_timing() {
+    let parity = Parity::after_setup(&[
+        "session.profile node.find S n=3",
+        "session.profile edge.find L note=4",
+    ])
+    .await;
+    for (index, heading) in ["Profile for node.find S\n", "Profile for edge.find L\n"]
+        .iter()
+        .enumerate()
+    {
+        let (local, service) = (
+            &parity.local.sections[index],
+            &parity.service.sections[index],
+        );
+        let (local, local_elapsed) = local.rsplit_once("Elapsed: ").unwrap();
+        let (service, service_elapsed) = service.rsplit_once("Elapsed: ").unwrap();
+        assert_eq!(local, service);
+        assert!(local.starts_with(heading), "{local}");
+        assert!(local.ends_with("Result rows: 1\n"), "{local}");
+        for elapsed in [local_elapsed, service_elapsed] {
+            let elapsed = elapsed.trim_end();
+            assert!(
+                ["us", "ms", "s"].iter().any(|unit| elapsed
+                    .strip_suffix(unit)
+                    .is_some_and(|number| number.parse::<f64>().is_ok())),
+                "{elapsed}"
+            );
+        }
+    }
 }
 
 /// The "Also" of #202: service mode reads the schema once and keeps it, instead
@@ -660,7 +829,7 @@ async fn service_mode_reads_the_schema_once_for_a_script_of_writes() {
     service.stop().await;
 
     assert!(
-        run.sections[20].contains("Node S id=20"),
+        run.sections[20].contains("Node S sid=20"),
         "{:?}",
         run.sections
     );
@@ -701,7 +870,7 @@ async fn service_mode_sees_a_model_defined_by_another_session() {
         stdin.flush().unwrap();
         let mut seen = String::new();
         let mut buffer = [0u8; 1024];
-        while !seen.contains("Node S id=1") {
+        while !seen.contains("Node S sid=1") {
             let read = stdout.read(&mut buffer).unwrap();
             assert!(read > 0, "first session ended early: {seen}");
             seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
@@ -728,7 +897,10 @@ async fn service_mode_sees_a_model_defined_by_another_session() {
     .unwrap();
     service.stop().await;
 
-    assert!(stdout.contains("Node T id=2 {when=2026-01-02}"), "{stdout}");
+    assert!(
+        stdout.contains("Node T tid=2 {when=2026-01-02}"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("field 'when' for model 'T' must be date"),
         "{stdout}"

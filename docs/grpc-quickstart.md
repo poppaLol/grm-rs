@@ -233,6 +233,13 @@ In this mode, `model.define`, `link.define`, node/edge CRUD, simple find,
 traversal-capable `node.find` for node/root/end/edge results, typed
 `session.explain/profile node.find|edge.find`, `model.list`, `link.list`,
 `model.show`, `link.show`, and `session.describe` use `ExecuteWorkspace`.
+These commands print the same result as in a local session: `Defined node model
+User`, rows such as `Node User userId=1 {name=Ada}` with the id under the model's
+own id-field name, a `1 nodes matched model 'User'.` count line before found
+rows, and `Current logical plan for node.find User`. A `let` binding is accepted
+wherever a node id is. The question-by-question `model.define` / `link.define`
+wizard is local only: a bare `model.define` in service mode is refused with the
+one-line form to use instead.
 The CLI also supports `--script <path>` by parsing the file locally and routing
 the supported commands through `ExecuteWorkspace`. Local session file loading,
 transactions, free-form query parity, and import/export remain local-only or

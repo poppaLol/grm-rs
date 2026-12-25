@@ -67,7 +67,11 @@ cargo run --bin grm -- session
 ```
 
 Typed `session.explain/profile node.find|edge.find` runs through the service
-workspace path. Local file commands, transactions, free-form query parity, and
+workspace path. A command prints the same result in a local session and in a
+service-backed one: the confirmations, find output, schema listings and plan
+headings shown below apply to both. The exceptions are `format=graph`, which is
+local only, and `session.explain/profile --verbose`, whose extra per-step lines
+are local only. Local file commands, transactions, free-form query parity, and
 import/export remain local-only or unsupported in service CLI mode. The current
 local service path is GRM-owned memory/file backed workspace storage; it is not
 Neo4j-backed and does not claim hosted durability, authorization/RBAC,
@@ -89,6 +93,37 @@ This says:
 - `Post` nodes have a required `title`
 - `AUTHORED` relationships connect `User` to `Post` and carry a `year`
 
+Each define is confirmed with the model's name, and `model.list` and
+`link.list` show what the session holds:
+
+```text
+Defined node model User
+Defined node model Post
+Defined edge model AUTHORED
+```
+
+```text
+grm(session)> model.list
+Models
++-------+----------+--------+
+| model | id field | fields |
++-------+----------+--------+
+| Post  | postId   | 1      |
+| User  | userId   | 1      |
++-------+----------+--------+
+grm(session)> link.list
+Links
++----------+------------+--------------+--------+
+| link     | id field   | endpoints    | fields |
++----------+------------+--------------+--------+
+| AUTHORED | authoredId | User -> Post | 1      |
++----------+------------+--------------+--------+
+```
+
+In a local session, `model.define` or `link.define` with no arguments asks for
+the name, id field and fields one question at a time. That wizard is local only;
+a service-backed session refuses a bare define and shows the one-line form.
+
 ## Add Data
 
 Create one user, one post, and one relationship:
@@ -102,6 +137,16 @@ edge.create AUTHORED from=1 to=2 year=2026
 IDs are backend-assigned. In a fresh in-memory session, the first node is `1`,
 the second node is `2`, and the first relationship is `1`.
 
+Each write is confirmed with the row it wrote, with the id under the model's own
+id-field name. An update prints the row in the same form, and a delete prints
+`Deleted node User userId=1` or `Deleted edge AUTHORED authoredId=1`:
+
+```text
+Node User userId=1 {name=Alice}
+Node Post postId=2 {title="Graph Notes"}
+Edge AUTHORED authoredId=1 from=1 to=2 {year=2026}
+```
+
 ## Query Nodes And Relationships
 
 Find the user:
@@ -110,10 +155,35 @@ Find the user:
 node.find User name="Alice"
 ```
 
+This prints a count line and then one row per match, or
+`No nodes matched model 'User'.` when nothing matches:
+
+```text
+1 nodes matched model 'User'.
+Node User userId=1 {name=Alice}
+```
+
+Add `format=table` for a table whose columns are the id field and then the
+model's fields in the order they were declared, or `format=jsonl` for one JSON
+object per line, which is the format to read from a script:
+
+```text
++--------+-------+
+| userId | name  |
++--------+-------+
+| 1      | Alice |
++--------+-------+
+```
+
 Find relationships from Alice:
 
 ```text
 edge.find AUTHORED from=1
+```
+
+```text
+1 edges matched link 'AUTHORED'.
+Edge AUTHORED authoredId=1 from=1 to=2 {year=2026}
 ```
 
 Find Alice's authored posts by traversing the graph:
@@ -336,7 +406,9 @@ edge.create AUTHORED from=alice to=notes year=2026
 The `let` bindings capture the backend-assigned IDs from the `node.create`
 commands. Later commands can use those names anywhere a node ID is expected, so
 the `AUTHORED` link can connect `alice` to `notes` without knowing their numeric
-IDs ahead of time.
+IDs ahead of time. That covers the `from=` and `to=` of `edge.create` and
+`edge.find`, and the id of `node.update` and `node.delete`, for example
+`node.update User alice name="Alice J"`.
 
 Then run:
 

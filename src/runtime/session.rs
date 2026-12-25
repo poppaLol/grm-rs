@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -10,10 +9,15 @@ use serde_json::{Value, json};
 
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
+use super::cli_output::{
+    self, CliColors as SessionColors, RowShape, TableHeaderKind, format_profile_duration,
+    format_value, write_table,
+};
 use super::command_input::{
-    ensure_binding_available, field_spec_from_runtime, parse_int_id, parse_link_define_args,
-    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
-    unknown_link_error, unknown_model_error,
+    binding_id_or_text, ensure_binding_available, field_spec_from_runtime, parse_int_id,
+    parse_link_define_args, parse_model_define_args, reject_introspection_format_terms,
+    resolve_binding_or_id, resolve_endpoint_filter_bindings, unknown_link_error,
+    unknown_model_error,
 };
 use super::format_migration::{MigrationOperator, StorageCounts, WorkspaceCreateOptions};
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
@@ -38,7 +42,7 @@ use crate::runtime::{
     RuntimeNodeDeleteOutcome, RuntimeNodeFindResponse, RuntimeNodeOutcome, RuntimeOperationOutcome,
     RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse, RuntimeSummaryResponse,
     SchemaRequest, SchemaResponse, TraversalDirection, TraversalReturn, compare_typed_value_order,
-    compare_typed_values, typed_value_payload, validate_value_for_kind,
+    compare_typed_values, validate_value_for_kind,
 };
 use crate::runtime::{KeyValueArg, QueryTerm, SessionCommand, parse_command_line};
 use crate::runtime::{parse_required_flag, validate_field_name, validate_model_name};
@@ -3612,16 +3616,16 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         )?;
         writeln!(
             self.writer,
-            "  node.update <ModelName> <id> [field=value ...]"
+            "  node.update <ModelName> <id|binding> [field=value ...]"
         )?;
-        writeln!(self.writer, "  node.delete <ModelName> <id>")?;
+        writeln!(self.writer, "  node.delete <ModelName> <id|binding>")?;
         writeln!(
             self.writer,
             "  edge.create <LinkName> from=<id|binding> to=<id|binding> [field=value ...]"
         )?;
         writeln!(
             self.writer,
-            "  edge.find <LinkName> [from=<id>] [to=<id>] [field=value|field!=value|field>value|field>=value|field<value|field<=value|field~value ...] [order=<field>:asc|desc[,<field>:asc|desc ...]] [limit=<n>] [offset=<n>] [format=default|jsonl|table]"
+            "  edge.find <LinkName> [from=<id|binding>] [to=<id|binding>] [field=value|field!=value|field>value|field>=value|field<value|field<=value|field~value ...] [order=<field>:asc|desc[,<field>:asc|desc ...]] [limit=<n>] [offset=<n>] [format=default|jsonl|table]"
         )?;
         writeln!(
             self.writer,
@@ -3641,9 +3645,9 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         )?;
         writeln!(
             self.writer,
-            "  edge.update <LinkName> <id> [field=value ...]"
+            "  edge.update <LinkName> <id|binding> [field=value ...]"
         )?;
-        writeln!(self.writer, "  edge.delete <LinkName> <id>")?;
+        writeln!(self.writer, "  edge.delete <LinkName> <id|binding>")?;
         writeln!(self.writer, "Examples:")?;
         writeln!(
             self.writer,
@@ -3710,47 +3714,15 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             return Ok(());
         }
         let models = self.state.model_list();
-        if models.is_empty() {
-            writeln!(self.writer, "No models defined in this session.")?;
-            return Ok(());
-        }
-
-        writeln!(self.writer, "Session models:")?;
-        for model in models {
-            writeln!(
-                self.writer,
-                "  {} [{} fields, label={}]",
-                model.name,
-                model.fields.len(),
-                model.label
-            )?;
-        }
-        Ok(())
+        cli_output::write_model_list(&mut self.writer, &models, &self.colors)
     }
 
     fn write_rel_model_list(&mut self) -> Result<()> {
         if self.output_mode == SessionOutputMode::Script {
             return Ok(());
         }
-        let models = self.state.rel_model_list();
-        if models.is_empty() {
-            writeln!(self.writer, "No links defined in this session.")?;
-            return Ok(());
-        }
-
-        writeln!(self.writer, "Session links:")?;
-        for model in models {
-            writeln!(
-                self.writer,
-                "  {} [{} fields, {} -> {}, type={}]",
-                model.name,
-                model.fields.len(),
-                model.from_model,
-                model.to_model,
-                model.rel_type
-            )?;
-        }
-        Ok(())
+        let links = self.state.rel_model_list();
+        cli_output::write_link_list(&mut self.writer, &links, &self.colors)
     }
 
     fn write_model_show(&mut self, name: &str) -> Result<()> {
@@ -3779,7 +3751,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .push(model.name.clone());
         self.persist_autocommit_entry(outcome.durable_op)?;
         if self.output_mode != SessionOutputMode::Script {
-            writeln!(self.writer, "Model '{}' created from script.", model.name)?;
+            cli_output::write_node_model_defined(&mut self.writer, &model.name, &self.colors)?;
         }
         Ok(())
     }
@@ -3794,7 +3766,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .push(model.name.clone());
         self.persist_autocommit_entry(outcome.durable_op)?;
         if self.output_mode != SessionOutputMode::Script {
-            writeln!(self.writer, "Link '{}' created from script.", model.name)?;
+            cli_output::write_edge_model_defined(&mut self.writer, &model.name, &self.colors)?;
         }
         Ok(())
     }
@@ -3819,7 +3791,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             fields: field_specs_from_runtime(model.fields.clone()),
         })?;
         self.persist_autocommit_entry(outcome.durable_op)?;
-        writeln!(self.writer, "Model '{}' created.", model.name)?;
+        cli_output::write_node_model_defined(&mut self.writer, &model.name, &self.colors)?;
 
         if self.prompt_yes_no("Create the first instance now? [y/n]: ")? {
             self.run_create_instance_wizard(&model.name).await?;
@@ -3859,7 +3831,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             fields: field_specs_from_runtime(model.fields.clone()),
         })?;
         self.persist_autocommit_entry(outcome.durable_op)?;
-        writeln!(self.writer, "Link '{}' created.", model.name)?;
+        cli_output::write_edge_model_defined(&mut self.writer, &model.name, &self.colors)?;
 
         if self.prompt_yes_no("Create the first link now? [y/n]: ")? {
             self.run_create_relationship_wizard(&model.name).await?;
@@ -3892,10 +3864,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .or_insert(0) += 1;
         self.persist_autocommit_entry(durable_op)?;
         if self.output_mode != SessionOutputMode::Script {
-            writeln!(
-                self.writer,
-                "Created node {} with backend id {}. {}={}.",
-                model_name, created.id, model_id_field_name, created.id
+            cli_output::write_node_row(
+                &mut self.writer,
+                &model_name,
+                &model_id_field_name,
+                &created,
+                &self.colors,
             )?;
         }
         Ok(created)
@@ -3915,9 +3889,10 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         id: &str,
         assignments: &[KeyValueArg],
     ) -> Result<()> {
+        let id = binding_id_or_text(&self.bindings, id);
         let raw_id = self
             .state
-            .parse_backend_id(id, self.state.node_id_type(), "node id")?;
+            .parse_backend_id(&id, self.state.node_id_type(), "node id")?;
         let raw_values = collect_assignments(assignments);
         let updated = self
             .state
@@ -3934,21 +3909,21 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             (model.name.clone(), model.id_field_name.clone())
         };
         self.persist_autocommit_entry(durable_op)?;
-        writeln!(
-            self.writer,
-            "Updated node {} {}={} {}",
-            model_name,
-            model_id_field_name,
-            updated.id,
-            format_props(&updated.props, &self.colors)
+        cli_output::write_node_row(
+            &mut self.writer,
+            &model_name,
+            &model_id_field_name,
+            &updated,
+            &self.colors,
         )?;
         Ok(())
     }
 
     async fn handle_node_delete_parsed(&mut self, model_name: &str, id: &str) -> Result<()> {
+        let id = binding_id_or_text(&self.bindings, id);
         let raw_id = self
             .state
-            .parse_backend_id(id, self.state.node_id_type(), "node id")?;
+            .parse_backend_id(&id, self.state.node_id_type(), "node id")?;
         let outcome = self
             .state
             .apply_node_delete(NodeDeleteRequest {
@@ -3956,8 +3931,20 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 id: raw_id,
             })
             .await?;
+        let id_field_name = self
+            .state
+            .model(model_name)
+            .ok_or(crate::GrmError::NotFound)?
+            .id_field_name
+            .clone();
         self.persist_autocommit_entry(outcome.durable_op)?;
-        writeln!(self.writer, "Deleted node {model_name} {id}.")?;
+        cli_output::write_node_deleted(
+            &mut self.writer,
+            model_name,
+            &id_field_name,
+            raw_id,
+            &self.colors,
+        )?;
         Ok(())
     }
 
@@ -4039,16 +4026,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         let durable_op = DurableOperation::UpsertRel {
             rel: created.clone(),
         };
-        let (rel_type, model_name, model_id_field_name) = {
+        let (model_name, model_id_field_name) = {
             let model = self
                 .state
                 .rel_model(model_name)
                 .ok_or(crate::GrmError::NotFound)?;
-            (
-                model.rel_type.clone(),
-                model.name.clone(),
-                model.id_field_name.clone(),
-            )
+            (model.name.clone(), model.id_field_name.clone())
         };
         *self
             .script_summary
@@ -4057,10 +4040,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .or_insert(0) += 1;
         self.persist_autocommit_entry(durable_op)?;
         if self.output_mode != SessionOutputMode::Script {
-            writeln!(
-                self.writer,
-                "Created edge {} of type '{}'. {}={}.",
-                created.id, rel_type, model_id_field_name, created.id
+            cli_output::write_edge_row(
+                &mut self.writer,
+                &model_name,
+                &model_id_field_name,
+                &created,
+                &self.colors,
             )?;
         }
         Ok(())
@@ -4072,9 +4057,10 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         id: &str,
         assignments: &[KeyValueArg],
     ) -> Result<()> {
+        let id = binding_id_or_text(&self.bindings, id);
         let raw_id = self
             .state
-            .parse_backend_id(id, self.state.rel_id_type(), "edge id")?;
+            .parse_backend_id(&id, self.state.rel_id_type(), "edge id")?;
         let raw_values = collect_assignments(assignments);
         let updated = self
             .state
@@ -4091,23 +4077,21 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             (model.name.clone(), model.id_field_name.clone())
         };
         self.persist_autocommit_entry(durable_op)?;
-        writeln!(
-            self.writer,
-            "Updated edge {} {}={} from={} to={} {}",
-            model_name,
-            model_id_field_name,
-            updated.id,
-            updated.from,
-            updated.to,
-            format_props(&updated.props, &self.colors)
+        cli_output::write_edge_row(
+            &mut self.writer,
+            &model_name,
+            &model_id_field_name,
+            &updated,
+            &self.colors,
         )?;
         Ok(())
     }
 
     async fn handle_edge_delete_parsed(&mut self, model_name: &str, id: &str) -> Result<()> {
+        let id = binding_id_or_text(&self.bindings, id);
         let raw_id = self
             .state
-            .parse_backend_id(id, self.state.rel_id_type(), "edge id")?;
+            .parse_backend_id(&id, self.state.rel_id_type(), "edge id")?;
         let outcome = self
             .state
             .apply_edge_delete(EdgeDeleteRequest {
@@ -4115,13 +4099,25 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 id: raw_id,
             })
             .await?;
+        let id_field_name = self
+            .state
+            .rel_model(model_name)
+            .ok_or(crate::GrmError::NotFound)?
+            .id_field_name
+            .clone();
         self.persist_autocommit_entry(outcome.durable_op)?;
-        writeln!(self.writer, "Deleted edge {model_name} {id}.")?;
+        cli_output::write_edge_deleted(
+            &mut self.writer,
+            model_name,
+            &id_field_name,
+            raw_id,
+            &self.colors,
+        )?;
         Ok(())
     }
 
     fn handle_edge_find_parsed(&mut self, model_name: &str, terms: &[QueryTerm]) -> Result<()> {
-        let filters = collect_query_terms(terms);
+        let filters = self.edge_find_filters(terms);
         let query = self.state.parse_edge_find_query(model_name, &filters)?;
         let rels = self
             .state
@@ -4137,6 +4133,14 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         )
     }
 
+    /// The terms of an `edge.find`, with a binding given as `from=` or `to=`
+    /// replaced by its id.
+    fn edge_find_filters(&self, terms: &[QueryTerm]) -> BTreeMap<String, String> {
+        let mut terms = terms.to_vec();
+        resolve_endpoint_filter_bindings(&self.bindings, &mut terms);
+        collect_query_terms(&terms)
+    }
+
     fn handle_session_explain_edge_find(
         &mut self,
         model_name: &str,
@@ -4144,7 +4148,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         verbose: bool,
     ) -> Result<()> {
         reject_introspection_format_terms(terms)?;
-        let filters = collect_query_terms(terms);
+        let filters = self.edge_find_filters(terms);
         let query = self.state.parse_edge_find_query(model_name, &filters)?;
         let plan = self.state.explain_edge_find_query(model_name, &query)?;
         self.render_explain("edge.find", model_name, &plan, verbose)
@@ -4157,7 +4161,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         verbose: bool,
     ) -> Result<()> {
         reject_introspection_format_terms(terms)?;
-        let filters = collect_query_terms(terms);
+        let filters = self.edge_find_filters(terms);
         let query = self.state.parse_edge_find_query(model_name, &filters)?;
         let plan = self.state.explain_edge_find_query(model_name, &query)?;
         let (rels, elapsed, metrics) = self.state.profile_edge_query(model_name, &query, &plan)?;
@@ -4363,41 +4367,36 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         plan: &ExecutionPlan,
         verbose: bool,
     ) -> Result<()> {
-        writeln!(self.writer, "Current logical plan for {command} {target}")?;
+        cli_output::write_explain_heading(&mut self.writer, command, target)?;
         self.render_plan_steps(plan, verbose)
     }
 
     fn render_profile(&mut self, profile: RenderProfile<'_>) -> Result<()> {
-        writeln!(
-            self.writer,
-            "Profile for {} {}",
-            profile.command, profile.target
-        )?;
+        cli_output::write_profile_heading(&mut self.writer, profile.command, profile.target)?;
         if profile.verbose {
             self.render_profile_plan_steps(profile.plan, profile.metrics)?;
         } else {
             self.render_plan_steps(profile.plan, false)?;
         }
-        writeln!(self.writer, "Result rows: {}", profile.row_count)?;
-        writeln!(
-            self.writer,
-            "Elapsed: {}",
-            format_profile_duration(profile.elapsed)
-        )?;
-        Ok(())
+        cli_output::write_profile_totals(
+            &mut self.writer,
+            profile.row_count as u64,
+            profile.elapsed,
+        )
     }
 
     fn render_plan_steps(&mut self, plan: &ExecutionPlan, verbose: bool) -> Result<()> {
+        if !verbose {
+            return cli_output::write_plan_steps(&mut self.writer, &plan.steps);
+        }
         writeln!(self.writer, "Plan steps:")?;
         for (index, step) in plan.steps.iter().enumerate() {
             writeln!(self.writer, "  {}. {}", index + 1, step)?;
-            if verbose {
-                writeln!(
-                    self.writer,
-                    "     {}",
-                    format_plan_step_access_metadata(step)
-                )?;
-            }
+            writeln!(
+                self.writer,
+                "     {}",
+                format_plan_step_access_metadata(step)
+            )?;
         }
         Ok(())
     }
@@ -4433,62 +4432,22 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
 
     fn render_default_query_result(&mut self, result: SessionQueryResult) -> Result<()> {
         match result {
-            SessionQueryResult::Nodes { model, rows } => {
-                if rows.is_empty() {
-                    writeln!(self.writer, "No nodes matched model '{}'.", model.name)?;
-                    return Ok(());
-                }
-
-                writeln!(
-                    self.writer,
-                    "{} nodes matched model '{}'.",
-                    rows.len(),
-                    model.name
-                )?;
-                for node in rows {
-                    writeln!(
-                        self.writer,
-                        "Node {} {}={} {}",
-                        self.colors.type_name(&model.name),
-                        self.colors.property_name(&model.id_field_name),
-                        node.id,
-                        format_props(&node.props, &self.colors)
-                    )?;
-                }
-            }
-            SessionQueryResult::Edges { model, rows } => {
-                if rows.is_empty() {
-                    writeln!(self.writer, "No edges matched link '{}'.", model.name)?;
-                    return Ok(());
-                }
-
-                writeln!(
-                    self.writer,
-                    "{} edges matched link '{}'.",
-                    rows.len(),
-                    model.name
-                )?;
-                for rel in rows {
-                    writeln!(
-                        self.writer,
-                        "Edge {} {}={} from={} to={} {}",
-                        self.colors.type_name(&model.name),
-                        self.colors.property_name(&model.id_field_name),
-                        rel.id,
-                        rel.from,
-                        rel.to,
-                        format_props(&rel.props, &self.colors)
-                    )?;
-                }
-            }
-            SessionQueryResult::Graph(_) => {
-                return Err(crate::GrmError::NotSupported(
-                    "graph results must use format=graph",
-                ));
-            }
+            SessionQueryResult::Nodes { model, rows } => cli_output::write_found_nodes(
+                &mut self.writer,
+                &RowShape::from(&model),
+                &rows,
+                &self.colors,
+            ),
+            SessionQueryResult::Edges { model, rows } => cli_output::write_found_edges(
+                &mut self.writer,
+                &RowShape::from(&model),
+                &rows,
+                &self.colors,
+            ),
+            SessionQueryResult::Graph(_) => Err(crate::GrmError::NotSupported(
+                "graph results must use format=graph",
+            )),
         }
-
-        Ok(())
     }
 
     fn render_jsonl_query_result(&mut self, result: SessionQueryResult) -> Result<()> {
@@ -4537,81 +4496,22 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
 
     fn render_table_query_result(&mut self, result: SessionQueryResult) -> Result<()> {
         match result {
-            SessionQueryResult::Nodes { model, rows } => {
-                let mut headers = vec![model.id_field_name.clone()];
-                headers.extend(model.fields.iter().map(|field| field.name.clone()));
-                let header_kinds = std::iter::once(TableHeaderKind::Property)
-                    .chain(model.fields.iter().map(|_| TableHeaderKind::Property))
-                    .collect::<Vec<_>>();
-
-                let mut matrix = Vec::new();
-                for node in rows {
-                    let mut row = vec![node.id.to_string()];
-                    for field in &model.fields {
-                        row.push(format_table_value(
-                            node.props.get(&field.name),
-                            &self.colors,
-                        ));
-                    }
-                    matrix.push(row);
-                }
-
-                write_table(
-                    &mut self.writer,
-                    &headers,
-                    &header_kinds,
-                    &matrix,
-                    &self.colors,
-                )?;
-            }
-            SessionQueryResult::Edges { model, rows } => {
-                let mut headers = vec![
-                    model.id_field_name.clone(),
-                    "from".into(),
-                    "to".into(),
-                    "type".into(),
-                ];
-                headers.extend(model.fields.iter().map(|field| field.name.clone()));
-                let header_kinds = vec![
-                    TableHeaderKind::Property,
-                    TableHeaderKind::Plain,
-                    TableHeaderKind::Plain,
-                    TableHeaderKind::Type,
-                ]
-                .into_iter()
-                .chain(model.fields.iter().map(|_| TableHeaderKind::Property))
-                .collect::<Vec<_>>();
-
-                let mut matrix = Vec::new();
-                for rel in rows {
-                    let mut row = vec![
-                        rel.id.to_string(),
-                        rel.from.to_string(),
-                        rel.to.to_string(),
-                        self.colors.type_name(&rel.rel_type),
-                    ];
-                    for field in &model.fields {
-                        row.push(format_table_value(rel.props.get(&field.name), &self.colors));
-                    }
-                    matrix.push(row);
-                }
-
-                write_table(
-                    &mut self.writer,
-                    &headers,
-                    &header_kinds,
-                    &matrix,
-                    &self.colors,
-                )?;
-            }
-            SessionQueryResult::Graph(_) => {
-                return Err(crate::GrmError::NotSupported(
-                    "graph results must use format=graph",
-                ));
-            }
+            SessionQueryResult::Nodes { model, rows } => cli_output::write_found_nodes_table(
+                &mut self.writer,
+                &RowShape::from(&model),
+                &rows,
+                &self.colors,
+            ),
+            SessionQueryResult::Edges { model, rows } => cli_output::write_found_edges_table(
+                &mut self.writer,
+                &RowShape::from(&model),
+                &rows,
+                &self.colors,
+            ),
+            SessionQueryResult::Graph(_) => Err(crate::GrmError::NotSupported(
+                "graph results must use format=graph",
+            )),
         }
-
-        Ok(())
     }
 
     fn render_graph_query_result(&mut self, graph: SessionGraphResult) -> Result<()> {
@@ -4790,7 +4690,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
 
         writeln!(self.writer, "Inserted rows:")?;
-        let headers = vec!["kind".into(), "type".into(), "inserted".into()];
+        let headers = ["kind", "type", "inserted"];
         let header_kinds = vec![
             TableHeaderKind::Plain,
             TableHeaderKind::Type,
@@ -4862,7 +4762,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             snapshot.rels.len()
         )?;
 
-        let headers = vec!["kind".into(), "type".into(), "count".into()];
+        let headers = ["kind", "type", "count"];
         let header_kinds = vec![
             TableHeaderKind::Plain,
             TableHeaderKind::Type,
@@ -4956,7 +4856,7 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
     fn write_index_catalog(&mut self, verbose: bool) -> Result<()> {
         writeln!(self.writer, "Index Catalog")?;
 
-        let headers = if verbose {
+        let headers: Vec<String> = if verbose {
             vec![
                 "name".into(),
                 "kind".into(),
@@ -5463,10 +5363,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         }
 
         let created = self.state.create_instance(&model.name, &values).await?;
-        writeln!(
-            self.writer,
-            "Created node {} with label '{}'. {}={}.",
-            created.id, model.label, model.id_field_name, created.id
+        cli_output::write_node_row(
+            &mut self.writer,
+            &model.name,
+            &model.id_field_name,
+            &created,
+            &self.colors,
         )?;
         Ok(())
     }
@@ -5525,10 +5427,12 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
             .state
             .create_relationship_instance(&model.name, &from_id, &to_id, &values)
             .await?;
-        writeln!(
-            self.writer,
-            "Created relationship {} of type '{}'. {}={}.",
-            created.id, model.rel_type, model.id_field_name, created.id
+        cli_output::write_edge_row(
+            &mut self.writer,
+            &model.name,
+            &model.id_field_name,
+            &created,
+            &self.colors,
         )?;
         Ok(())
     }
@@ -5841,46 +5745,6 @@ fn apply_session_log_entry(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn limited_binary_session_read_rejects_oversized_files_before_reading() {
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let mut file = temp.reopen().unwrap();
-        file.write_all(b"too large").unwrap();
-        file.flush().unwrap();
-
-        let err = read_limited_binary_session_file(temp.path(), 3).unwrap_err();
-        assert!(err.to_string().contains("exceeds maximum supported size"));
-    }
-
-    #[test]
-    fn limited_binary_session_read_accepts_files_within_limit() {
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let mut file = temp.reopen().unwrap();
-        file.write_all(b"ok").unwrap();
-        file.flush().unwrap();
-
-        let bytes = read_limited_binary_session_file(temp.path(), 2).unwrap();
-        assert_eq!(bytes, b"ok");
-    }
-
-    #[test]
-    fn limited_binary_session_deserialize_rejects_trailing_bytes() {
-        let session = SessionState::new();
-        let mut bytes = session
-            .encode_checkpoint(DurabilityFormat::Binary, &StorageFormat::V0)
-            .unwrap();
-        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_ok());
-        bytes.extend_from_slice(b"trailing junk");
-
-        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_err());
-    }
-}
-
 fn strip_script_comment(line: &str) -> String {
     let mut quote: Option<char> = None;
     let mut chars = line.char_indices().peekable();
@@ -6136,22 +6000,6 @@ fn write_shown_fields<W: Write>(writer: &mut W, fields: &[RuntimeField]) -> Resu
     Ok(())
 }
 
-fn format_props(props: &BTreeMap<String, Value>, colors: &SessionColors) -> String {
-    if props.is_empty() {
-        return "{}".into();
-    }
-
-    let mut parts = Vec::new();
-    for (key, value) in props {
-        parts.push(format!(
-            "{}={}",
-            colors.property_name(key),
-            format_value(value, colors)
-        ));
-    }
-    format!("{{{}}}", parts.join(" "))
-}
-
 fn format_graph_props(
     props: &BTreeMap<String, Value>,
     limit: usize,
@@ -6169,173 +6017,6 @@ fn format_graph_props(
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn format_value(value: &Value, colors: &SessionColors) -> String {
-    if let Some(text) = typed_value_payload(value) {
-        return text.to_string();
-    }
-    match value {
-        Value::String(s) => {
-            if s.contains(char::is_whitespace) {
-                colors.string_value(&format!("\"{s}\""))
-            } else {
-                colors.string_value(s)
-            }
-        }
-        _ => value.to_string(),
-    }
-}
-
-fn format_table_value(value: Option<&Value>, colors: &SessionColors) -> String {
-    match value {
-        Some(value) => format_value(value, colors),
-        None => String::new(),
-    }
-}
-
-fn write_table<W: Write>(
-    writer: &mut W,
-    headers: &[String],
-    header_kinds: &[TableHeaderKind],
-    rows: &[Vec<String>],
-    colors: &SessionColors,
-) -> Result<()> {
-    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(visible_width(cell));
-        }
-    }
-
-    let border = format_table_border(&widths);
-    writeln!(writer, "{border}")?;
-    writeln!(
-        writer,
-        "{}",
-        format_table_header_row(headers, header_kinds, &widths, colors)
-    )?;
-    writeln!(writer, "{border}")?;
-    for row in rows {
-        writeln!(writer, "{}", format_table_row(row, &widths))?;
-    }
-    writeln!(writer, "{border}")?;
-    Ok(())
-}
-
-fn format_table_border(widths: &[usize]) -> String {
-    let mut line = String::new();
-    line.push('+');
-    for width in widths {
-        let _ = write!(line, "{}+", "-".repeat(*width + 2));
-    }
-    line
-}
-
-fn format_table_row(cells: &[String], widths: &[usize]) -> String {
-    let mut line = String::new();
-    line.push('|');
-    for (cell, width) in cells.iter().zip(widths.iter()) {
-        let padding = width.saturating_sub(visible_width(cell));
-        let _ = write!(line, " {}{} |", cell, " ".repeat(padding));
-    }
-    line
-}
-
-fn format_table_header_row(
-    headers: &[String],
-    header_kinds: &[TableHeaderKind],
-    widths: &[usize],
-    colors: &SessionColors,
-) -> String {
-    let styled = headers
-        .iter()
-        .zip(header_kinds.iter())
-        .map(|(header, kind)| match kind {
-            TableHeaderKind::Plain => header.clone(),
-            TableHeaderKind::Property => colors.property_name(header),
-            TableHeaderKind::Type => colors.type_name(header),
-        })
-        .collect::<Vec<_>>();
-    format_table_row(&styled, widths)
-}
-
-#[derive(Debug, Clone, Copy)]
-enum TableHeaderKind {
-    Plain,
-    Property,
-    Type,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SessionColors {
-    enabled: bool,
-}
-
-impl SessionColors {
-    const GREEN: &'static str = "\x1b[32m";
-    const BLUE: &'static str = "\x1b[34m";
-    const ORANGE: &'static str = "\x1b[38;5;208m";
-    const RESET: &'static str = "\x1b[0m";
-
-    fn plain() -> Self {
-        Self { enabled: false }
-    }
-
-    fn for_terminal(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    fn type_name(&self, text: &str) -> String {
-        self.wrap(text, Self::GREEN)
-    }
-
-    fn property_name(&self, text: &str) -> String {
-        self.wrap(text, Self::BLUE)
-    }
-
-    fn string_value(&self, text: &str) -> String {
-        self.wrap(text, Self::ORANGE)
-    }
-
-    fn wrap(&self, text: &str, color: &str) -> String {
-        if self.enabled {
-            format!("{color}{text}{}", Self::RESET)
-        } else {
-            text.to_string()
-        }
-    }
-}
-
-fn visible_width(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    let mut width = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == 0x1b {
-            index += 1;
-            if index < bytes.len() && bytes[index] == b'[' {
-                index += 1;
-                while index < bytes.len() && bytes[index] != b'm' {
-                    index += 1;
-                }
-                if index < bytes.len() {
-                    index += 1;
-                }
-                continue;
-            }
-        }
-
-        if let Some(ch) = text[index..].chars().next() {
-            width += 1;
-            index += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    width
 }
 
 fn build_graph_render_paths(graph: &SessionGraphResult) -> Result<Vec<GraphRenderPath>> {
@@ -7285,16 +6966,6 @@ fn format_plan_step_access_metadata(step: &PlanStep) -> String {
     parts.join(" ")
 }
 
-fn format_profile_duration(duration: Duration) -> String {
-    if duration.as_secs() > 0 {
-        format!("{:.3}s", duration.as_secs_f64())
-    } else if duration.as_millis() > 0 {
-        format!("{:.3}ms", duration.as_secs_f64() * 1_000.0)
-    } else {
-        format!("{}us", duration.as_micros())
-    }
-}
-
 fn push_step_metric(
     metrics: &mut Vec<ProfileStepMetrics>,
     plan: &ExecutionPlan,
@@ -7356,5 +7027,45 @@ impl SessionFileFormat {
             Self::Json => DurabilityFormat::Json,
             Self::Binary => DurabilityFormat::Binary,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn limited_binary_session_read_rejects_oversized_files_before_reading() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = temp.reopen().unwrap();
+        file.write_all(b"too large").unwrap();
+        file.flush().unwrap();
+
+        let err = read_limited_binary_session_file(temp.path(), 3).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum supported size"));
+    }
+
+    #[test]
+    fn limited_binary_session_read_accepts_files_within_limit() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = temp.reopen().unwrap();
+        file.write_all(b"ok").unwrap();
+        file.flush().unwrap();
+
+        let bytes = read_limited_binary_session_file(temp.path(), 2).unwrap();
+        assert_eq!(bytes, b"ok");
+    }
+
+    #[test]
+    fn limited_binary_session_deserialize_rejects_trailing_bytes() {
+        let session = SessionState::new();
+        let mut bytes = session
+            .encode_checkpoint(DurabilityFormat::Binary, &StorageFormat::V0)
+            .unwrap();
+        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_ok());
+        bytes.extend_from_slice(b"trailing junk");
+
+        assert!(storage_layout::decode_binary_checkpoint(&bytes).is_err());
     }
 }
