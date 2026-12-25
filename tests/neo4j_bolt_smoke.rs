@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 #[tokio::test]
 #[ignore = "requires a running Neo4j Bolt endpoint and NEO4J_* env vars"]
 async fn translated_one_hop_query_executes_against_neo4j() {
-    let uri = env::var("NEO4J_URI").unwrap_or_else(|_| "host.docker.internal:7687".to_string());
+    let uri = neo4j_uri();
     let user = env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
     let password =
         env::var("NEO4J_PASSWORD").expect("set NEO4J_PASSWORD to run the Neo4j smoke test");
@@ -708,8 +708,14 @@ fn one_hop_query(smoke_id: &str) -> GraphQuery {
     }
 }
 
+/// The Bolt address to test against. There is no default: these tests write and
+/// delete data, and a guessed address could be a database that matters.
+fn neo4j_uri() -> String {
+    env::var("NEO4J_URI").expect("set NEO4J_URI to run the Neo4j smoke test")
+}
+
 async fn connect_backend() -> Neo4jBackend {
-    let uri = env::var("NEO4J_URI").unwrap_or_else(|_| "host.docker.internal:7687".to_string());
+    let uri = neo4j_uri();
     let user = env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
     let password =
         env::var("NEO4J_PASSWORD").expect("set NEO4J_PASSWORD to run the Neo4j smoke test");
@@ -724,7 +730,7 @@ async fn connect_backend() -> Neo4jBackend {
 }
 
 async fn connect_graph() -> Graph {
-    let uri = env::var("NEO4J_URI").unwrap_or_else(|_| "host.docker.internal:7687".to_string());
+    let uri = neo4j_uri();
     let user = env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
     let password =
         env::var("NEO4J_PASSWORD").expect("set NEO4J_PASSWORD to run the Neo4j smoke test");

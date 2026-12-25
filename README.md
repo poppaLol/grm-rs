@@ -295,14 +295,24 @@ ignored/env-gated Neo4j suite.
 cargo test --test backend_behavior
 ```
 
-To run the live Neo4j behavior test:
+The Neo4j tests are `#[ignore]`d, so a plain `cargo test` never touches a
+database. To run them all, point them at a Neo4j you can throw away: they write
+and delete data, and there is no default address. With one or more of
+`NEO4J_URI`, `NEO4J_USER` and `NEO4J_PASSWORD` unset they fail rather than skip.
 
 ```bash
-NEO4J_URI=host.docker.internal:7687 \
+docker run -d --name grm-neo4j-test -p 127.0.0.1:17687:7687 \
+  -e NEO4J_AUTH=neo4j/grm-test-throwaway neo4j:5-community
+
+NEO4J_URI=127.0.0.1:17687 \
 NEO4J_USER=neo4j \
-NEO4J_PASSWORD=... \
-cargo test --test backend_behavior neo4j_backend_satisfies_shared_behavior_when_env_is_set -- --ignored --nocapture
+NEO4J_PASSWORD=grm-test-throwaway \
+cargo test --workspace --tests -- --ignored
 ```
+
+Each test tags what it writes with its own id, so the suite can be repeated on
+the same database and its tests run in parallel. CI runs it in the `neo4j` job
+against a Neo4j service container.
 
 ## Learn By Workflow
 
