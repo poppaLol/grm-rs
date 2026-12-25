@@ -3784,3 +3784,239 @@ async fn grpc_service_mode_traversal_filters_pick_matching_paths() {
     client.cancel().await.unwrap();
     service.abort();
 }
+
+/// Seeds three events and two targets through `grm_batch_write` and checks
+/// that a filter on the starting model selects the same nodes with or without
+/// `via`, for every value kind (issue #199). The events are low, mid and high
+/// in every field. Event 1 links to both targets, event 2 to the first and
+/// event 3 to the second.
+async fn assert_traversal_root_filters_match_the_flat_find(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) {
+    let tagged = |kind: &str, value: &str| json!({ "$grm_type": kind, "value": value });
+    let field = |name: &str, kind: &str| json!({ "name": name, "type": kind, "required": true });
+    let event = |reference: &str, props: Value| {
+        json!({
+            "op": "node_create",
+            "args": { "ref": reference, "model": "RootFilterEvent", "props": props }
+        })
+    };
+    let target = |reference: &str| {
+        json!({
+            "op": "node_create",
+            "args": { "ref": reference, "model": "RootFilterTarget", "props": { "name": reference } }
+        })
+    };
+    let edge = |from: &str, to: &str| {
+        json!({
+            "op": "edge_create",
+            "args": { "model": "ROOT_FILTER_HAS", "from": from, "to": to, "props": {} }
+        })
+    };
+    let seeded = call(
+        client,
+        "grm_batch_write",
+        json!({
+            "atomic": true,
+            "response": "detailed",
+            "ops": [
+                {
+                    "op": "schema_define_node",
+                    "args": {
+                        "name": "RootFilterEvent",
+                        "id_field": "evId",
+                        "fields": [
+                            field("label", "string"),
+                            field("n", "int"),
+                            field("f", "float"),
+                            field("ok", "bool"),
+                            field("raw", "bytes"),
+                            field("amt", "decimal"),
+                            field("day", "date"),
+                            field("at", "datetime"),
+                            field("dur", "duration"),
+                            field("uid", "uuid")
+                        ]
+                    }
+                },
+                {
+                    "op": "schema_define_node",
+                    "args": {
+                        "name": "RootFilterTarget",
+                        "id_field": "tId",
+                        "fields": [field("name", "string")]
+                    }
+                },
+                {
+                    "op": "schema_define_edge",
+                    "args": {
+                        "name": "ROOT_FILTER_HAS",
+                        "from_model": "RootFilterEvent",
+                        "to_model": "RootFilterTarget",
+                        "id_field": "hasId",
+                        "fields": []
+                    }
+                },
+                event("e1", json!({
+                    "label": "apple", "n": 1, "f": 1.5, "ok": false,
+                    "raw": tagged("bytes", "AQ=="),
+                    "amt": tagged("decimal", "1.5"),
+                    "day": tagged("date", "2026-01-10"),
+                    "at": tagged("datetime", "2026-01-10T08:00:00Z"),
+                    "dur": tagged("duration", "PT30S"),
+                    "uid": tagged("uuid", "11111111-1111-4111-8111-111111111111")
+                })),
+                event("e2", json!({
+                    "label": "banana", "n": 5, "f": 2.5, "ok": true,
+                    "raw": tagged("bytes", "Ag=="),
+                    "amt": tagged("decimal", "2.25"),
+                    "day": tagged("date", "2026-06-15"),
+                    "at": tagged("datetime", "2026-06-15T10:00:00Z"),
+                    "dur": tagged("duration", "PT60S"),
+                    "uid": tagged("uuid", "22222222-2222-4222-8222-222222222222")
+                })),
+                event("e3", json!({
+                    "label": "cherry", "n": 9, "f": 10.5, "ok": true,
+                    "raw": tagged("bytes", "Aw=="),
+                    "amt": tagged("decimal", "10"),
+                    "day": tagged("date", "2026-12-25"),
+                    "at": tagged("datetime", "2026-12-25T23:59:59Z"),
+                    "dur": tagged("duration", "PT600S"),
+                    "uid": tagged("uuid", "33333333-3333-4333-8333-333333333333")
+                })),
+                target("t1"),
+                target("t2"),
+                edge("e1", "t1"),
+                edge("e1", "t2"),
+                edge("e2", "t1"),
+                edge("e3", "t2")
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(seeded["applied"], json!(true));
+    let e1 = seeded["ids"][0]["id"].clone();
+    let e2 = seeded["ids"][1]["id"].clone();
+    let e3 = seeded["ids"][2]["id"].clone();
+    let t1 = seeded["ids"][3]["id"].clone();
+    let t2 = seeded["ids"][4]["id"].clone();
+
+    let find = |filters: Value, extra: Value| {
+        let mut args = json!({ "model": "RootFilterEvent", "filters": filters });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        async move { call(client, "grm_node_find", args).await }
+    };
+    let node_ids = |found: &Value| {
+        found["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let via = json!({ "via": ["out:ROOT_FILTER_HAS:RootFilterTarget"], "return": "root" });
+
+    // The mid event's value of every ordered field.
+    let pivots = [
+        ("label", json!("banana")),
+        ("n", json!(5)),
+        ("f", json!(2.5)),
+        ("raw", tagged("bytes", "Ag==")),
+        ("amt", tagged("decimal", "2.25")),
+        ("day", tagged("date", "2026-06-15")),
+        ("at", tagged("datetime", "2026-06-15T10:00:00Z")),
+        ("dur", tagged("duration", "PT60S")),
+        (
+            "uid",
+            tagged("uuid", "22222222-2222-4222-8222-222222222222"),
+        ),
+    ];
+    let cases = [
+        ("", vec![e2.clone()]),
+        ("!", vec![e1.clone(), e3.clone()]),
+        (">", vec![e3.clone()]),
+        (">=", vec![e2.clone(), e3.clone()]),
+        ("<", vec![e1.clone()]),
+        ("<=", vec![e1.clone(), e2.clone()]),
+    ];
+    for (field, pivot) in &pivots {
+        for (op, expected) in &cases {
+            let filters = json!({ format!("{field}{op}"): pivot });
+            let flat = find(filters.clone(), json!({})).await;
+            assert_eq!(&node_ids(&flat), expected, "flat {field}{op}");
+            let traversed = find(filters, via.clone()).await;
+            assert_eq!(&node_ids(&traversed), expected, "traversed {field}{op}");
+        }
+    }
+    // Bool: event 1 is false, the others true.
+    for (op, expected) in [
+        (">=", vec![e2.clone(), e3.clone()]),
+        ("<", vec![e1.clone()]),
+    ] {
+        let filters = json!({ format!("ok{op}"): true });
+        let flat = find(filters.clone(), json!({})).await;
+        assert_eq!(node_ids(&flat), expected, "flat ok{op}");
+        let traversed = find(filters, via.clone()).await;
+        assert_eq!(node_ids(&traversed), expected, "traversed ok{op}");
+    }
+
+    // Only event 3 is after June. It reaches t2, which is first reached from
+    // event 1.
+    let late = json!({ "day>": tagged("date", "2026-06-15") });
+    let ends = find(
+        late.clone(),
+        json!({ "via": ["out:ROOT_FILTER_HAS:RootFilterTarget"], "return": "end" }),
+    )
+    .await;
+    assert_eq!(node_ids(&ends), vec![t2.clone()]);
+    let edges = find(
+        late,
+        json!({ "via": ["out:ROOT_FILTER_HAS:RootFilterTarget"], "return": "edge" }),
+    )
+    .await;
+    assert_eq!(edges["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edges["edges"][0]["from"], e3);
+    assert_eq!(edges["edges"][0]["to"], t2);
+
+    // Event 2 is the only one from June on that reaches t1.
+    let both = find(
+        json!({ "day>=": tagged("date", "2026-06-15") }),
+        json!({
+            "via": ["out:ROOT_FILTER_HAS:RootFilterTarget"],
+            "end_filters": { "name": "t1" },
+            "return": "root"
+        }),
+    )
+    .await;
+    assert_eq!(node_ids(&both), vec![e2]);
+    let ends = find(
+        json!({ "day>=": tagged("date", "2026-06-15") }),
+        json!({
+            "via": ["out:ROOT_FILTER_HAS:RootFilterTarget"],
+            "end_filters": { "name": "t1" },
+            "return": "end"
+        }),
+    )
+    .await;
+    assert_eq!(node_ids(&ends), vec![t1]);
+}
+
+#[tokio::test]
+async fn local_mode_traversal_root_filters_match_the_flat_find() {
+    let client = client(&[]).await;
+    assert_traversal_root_filters_match_the_flat_find(&client).await;
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn grpc_service_mode_traversal_root_filters_match_the_flat_find() {
+    let temp = tempdir().unwrap();
+    let (endpoint, service) = grpc_service(temp.path().to_path_buf()).await;
+    let workspace_ref = unique_smoke_id();
+    let client = grpc_mcp_client(&endpoint, &workspace_ref, "create").await;
+    assert_traversal_root_filters_match_the_flat_find(&client).await;
+    client.cancel().await.unwrap();
+    service.abort();
+}

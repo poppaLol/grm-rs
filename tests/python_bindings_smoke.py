@@ -722,6 +722,129 @@ def check_traversal_filters_pick_matching_paths() -> None:
     assert ids(paged) == [a], paged
 
 
+def check_traversal_root_filters_match_the_flat_find() -> None:
+    """A filter on the starting model selects the same nodes with or without via.
+
+    Three events are low, mid and high in every field. Event 1 links to both
+    targets, event 2 to the first and event 3 to the second (issue #199).
+    """
+
+    def tagged(kind: str, value: str) -> dict[str, str]:
+        return {"$grm_type": kind, "value": value}
+
+    session = Session()
+    kinds = {
+        "label": "string",
+        "n": "int",
+        "f": "float",
+        "ok": "bool",
+        "raw": "bytes",
+        "amt": "decimal",
+        "day": "date",
+        "at": "datetime",
+        "dur": "duration",
+        "uid": "uuid",
+    }
+    session.model_create(
+        "Ev",
+        "evId",
+        [{"name": name, "type": kind, "required": True} for name, kind in kinds.items()],
+    )
+    session.model_create("T", "tId", [{"name": "name", "type": "string", "required": True}])
+    session.link_create("HAS", "Ev", "T", "hasId", [])
+
+    rows = [
+        ("apple", 1, 1.5, False, "AQ==", "1.5", "2026-01-10", "2026-01-10T08:00:00Z", "PT30S", "1"),
+        ("banana", 5, 2.5, True, "Ag==", "2.25", "2026-06-15", "2026-06-15T10:00:00Z", "PT60S", "2"),
+        ("cherry", 9, 10.5, True, "Aw==", "10", "2026-12-25", "2026-12-25T23:59:59Z", "PT600S", "3"),
+    ]
+
+    def uuid_of(digit: str) -> str:
+        return f"{digit * 8}-{digit * 4}-4{digit * 3}-8{digit * 3}-{digit * 12}"
+
+    events = []
+    for label, n, f, ok, raw, amt, day, at, dur, digit in rows:
+        node = session.node_create(
+            "Ev",
+            {
+                "label": label,
+                "n": n,
+                "f": f,
+                "ok": ok,
+                "raw": tagged("bytes", raw),
+                "amt": tagged("decimal", amt),
+                "day": tagged("date", day),
+                "at": tagged("datetime", at),
+                "dur": tagged("duration", dur),
+                "uid": tagged("uuid", uuid_of(digit)),
+            },
+        )
+        events.append(node["id"])
+    e1, e2, e3 = events
+    t1 = session.node_create("T", {"name": "t1"})["id"]
+    t2 = session.node_create("T", {"name": "t2"})["id"]
+    for source, target in [(e1, t1), (e1, t2), (e2, t1), (e3, t2)]:
+        session.edge_create("HAS", source, target, {})
+
+    via = [{"dir": "out", "link": "HAS", "model": "T"}]
+
+    def ids(found: list[dict[str, Any]]) -> list[Any]:
+        return [row["id"] for row in found]
+
+    # The mid event's value of every ordered field.
+    pivots = {
+        "label": "banana",
+        "n": 5,
+        "f": 2.5,
+        "raw": tagged("bytes", "Ag=="),
+        "amt": tagged("decimal", "2.25"),
+        "day": tagged("date", "2026-06-15"),
+        "at": tagged("datetime", "2026-06-15T10:00:00Z"),
+        "dur": tagged("duration", "PT60S"),
+        "uid": tagged("uuid", uuid_of("2")),
+    }
+    cases = {
+        "": [e2],
+        "!": [e1, e3],
+        ">": [e3],
+        ">=": [e2, e3],
+        "<": [e1],
+        "<=": [e1, e2],
+    }
+    for field, pivot in pivots.items():
+        for op, expected in cases.items():
+            filters = {f"{field}{op}": pivot}
+            flat = ids(session.node_find("Ev", filters))
+            assert flat == expected, (field, op, flat)
+            traversed = ids(session.node_find("Ev", filters, via=via, return_="root"))
+            assert traversed == expected, (field, op, traversed)
+
+    # Bool: event 1 is false, the others true.
+    for op, expected in {">=": [e2, e3], "<": [e1]}.items():
+        filters = {f"ok{op}": True}
+        assert ids(session.node_find("Ev", filters)) == expected, op
+        traversed = ids(session.node_find("Ev", filters, via=via, return_="root"))
+        assert traversed == expected, (op, traversed)
+
+    # Only event 3 is after June. It reaches t2, which is first reached from
+    # event 1.
+    late = {"day>": tagged("date", "2026-06-15")}
+    ends = session.node_find("Ev", late, via=via, return_="end")
+    assert ids(ends) == [t2], ends
+    edges = session.node_find("Ev", late, via=via, return_="edge")
+    assert [(edge["from"], edge["to"]) for edge in edges] == [(e3, t2)], edges
+
+    # Event 2 is the only one from June on that reaches t1.
+    both = session.node_find(
+        "Ev",
+        {"day>=": tagged("date", "2026-06-15")},
+        via=via,
+        end_filters={"name": "t1"},
+        return_="root",
+    )
+    assert ids(both) == [e2], both
+
+
 def check_failed_autocommit_save(autocommit_format: str) -> None:
     with TemporaryDirectory() as tmpdir:
         path = Path(tmpdir) / "session"
@@ -867,6 +990,7 @@ def check_storage_format_version_option(autocommit_format: str) -> None:
 if __name__ == "__main__":
     main()
     check_traversal_filters_pick_matching_paths()
+    check_traversal_root_filters_match_the_flat_find()
     check_failed_autocommit_save("json")
     check_failed_autocommit_save("binary")
     check_storage_format_version_option("json")
