@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "grm-attest"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "ml-dsa",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "grm-cli"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "grm-query-conformance",
  "grm-rs",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "grm-flight-deck-gateway"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "grm-query-conformance",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "grm-mcp"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "grm-query-conformance"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "grm-rs",
  "grm-service-api",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "grm-rs"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "grm-rs-macros"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "grm-rs-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "grm-rs",
  "grm-service-api",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "grm-service-api"
-version = "0.1.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "criterion",

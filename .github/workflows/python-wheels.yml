@@ -17,7 +17,7 @@ on:
         description: "Release tag to use when publish_release is enabled"
         required: true
         type: string
-        default: "grm-python-v0.3.0"
+        default: "grm-python-v0.4.0"
 
 permissions:
   contents: read
