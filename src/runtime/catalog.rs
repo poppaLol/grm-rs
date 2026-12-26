@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::value::{PrimitiveKind, parse_typed_value, validate_value_for_kind};
+use super::value_typing::FieldOwner;
 use crate::{BackendIdType, GrmError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,32 +85,6 @@ pub struct RuntimeField {
     pub name: String,
     pub value_type: RuntimeValueType,
     pub required: bool,
-}
-
-impl RuntimeField {
-    /// Parses the text a user typed for this field with its declared type. Text
-    /// that does not parse is rejected with the field, its owner, the expected
-    /// type and the reason. `role` is `field` for a written value and
-    /// `predicate field` for a filter; `owner_kind` is `model` or `link`.
-    pub fn parse_text(
-        &self,
-        raw: &str,
-        role: &str,
-        owner_kind: &str,
-        owner_name: &str,
-    ) -> Result<Value> {
-        self.value_type.parse_value(raw).map_err(|error| {
-            let detail = match error {
-                GrmError::Constraint(detail) => detail,
-                other => other.to_string(),
-            };
-            GrmError::Constraint(format!(
-                "{role} '{}' for {owner_kind} '{owner_name}' must be {}: {detail}, got '{raw}'",
-                self.name,
-                self.value_type.keyword(),
-            ))
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,11 +174,12 @@ impl RuntimeNodeModel {
         }
 
         let mut props = BTreeMap::new();
+        let owner = FieldOwner::model(self);
 
         for field in &self.fields {
             match raw_values.get(&field.name) {
                 Some(value) => {
-                    let parsed = field.parse_text(value, "field", "model", &self.name)?;
+                    let parsed = owner.type_assignment_text(&field.name, value)?;
                     props.insert(field.name.clone(), parsed);
                 }
                 None if field.required => {
@@ -225,7 +201,7 @@ impl RuntimeNodeModel {
         &self,
         raw_values: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Value>> {
-        update_input_for_fields("model", &self.name, &self.fields, raw_values)
+        update_input(FieldOwner::model(self), raw_values)
     }
 
     pub fn validate_instance_props(
@@ -297,11 +273,12 @@ impl RuntimeRelModel {
         }
 
         let mut props = BTreeMap::new();
+        let owner = FieldOwner::link(self);
 
         for field in &self.fields {
             match raw_values.get(&field.name) {
                 Some(value) => {
-                    let parsed = field.parse_text(value, "field", "link", &self.name)?;
+                    let parsed = owner.type_assignment_text(&field.name, value)?;
                     props.insert(field.name.clone(), parsed);
                 }
                 None if field.required => {
@@ -323,7 +300,7 @@ impl RuntimeRelModel {
         &self,
         raw_values: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Value>> {
-        update_input_for_fields("link", &self.name, &self.fields, raw_values)
+        update_input(FieldOwner::link(self), raw_values)
     }
 
     pub fn validate_instance_props(
@@ -334,23 +311,13 @@ impl RuntimeRelModel {
     }
 }
 
-fn update_input_for_fields(
-    kind: &str,
-    owner_name: &str,
-    fields: &[RuntimeField],
+fn update_input(
+    owner: FieldOwner<'_>,
     raw_values: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Value>> {
     let mut props = BTreeMap::new();
     for (key, raw) in raw_values {
-        let Some(field) = fields.iter().find(|field| field.name == *key) else {
-            return Err(GrmError::Constraint(format!(
-                "unknown field '{key}' for {kind} '{owner_name}'"
-            )));
-        };
-        props.insert(
-            key.clone(),
-            field.parse_text(raw, "field", kind, owner_name)?,
-        );
+        props.insert(key.clone(), owner.type_assignment_text(key, raw)?);
     }
     Ok(props)
 }
