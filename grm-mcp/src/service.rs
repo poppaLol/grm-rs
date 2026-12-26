@@ -4,10 +4,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use grm_rs::{
     EdgeFindRequest, GrmError, NodeFindRequest, OrderDirection, PredicateOp, QueryTerm,
-    Result as GrmResult, SessionBatchEndpoint, SessionBatchOp, SessionBatchParams,
-    SessionBatchResponse, TraversalDirection, TraversalReturn,
+    Result as GrmResult, RuntimeSchemaListResponse, SessionBatchEndpoint, SessionBatchOp,
+    SessionBatchParams, SessionBatchResponse, TraversalDirection, TraversalReturn,
 };
-use grm_service_api::{GrpcClientTlsOptions, grpc_channel, proto};
+use grm_service_api::{GrpcClientTlsOptions, grpc_channel, proto, runtime_schema_list_from_proto};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
@@ -371,8 +371,7 @@ impl ServiceMcpBackend {
         model_name: &str,
         terms: &[QueryTerm],
     ) -> GrmResult<Value> {
-        reject_introspection_format_terms(terms)?;
-        let request = NodeFindRequest::from_adapter_query_terms(model_name, terms.iter().cloned())?;
+        let request = self.typed_node_find(model_name, terms).await?;
         let response = self
             .execute_value(proto::runtime_request::Request::Explain(
                 proto::ExplainRequest {
@@ -392,8 +391,7 @@ impl ServiceMcpBackend {
         model_name: &str,
         terms: &[QueryTerm],
     ) -> GrmResult<Value> {
-        reject_introspection_format_terms(terms)?;
-        let request = NodeFindRequest::from_adapter_query_terms(model_name, terms.iter().cloned())?;
+        let request = self.typed_node_find(model_name, terms).await?;
         let response = self
             .execute_value(proto::runtime_request::Request::Profile(
                 proto::ProfileRequest {
@@ -413,11 +411,7 @@ impl ServiceMcpBackend {
         model_name: &str,
         terms: &[QueryTerm],
     ) -> GrmResult<Value> {
-        reject_introspection_format_terms(terms)?;
-        let request = EdgeFindRequest::from_adapter_filter_values(
-            model_name,
-            collect_query_term_values(terms),
-        )?;
+        let request = self.typed_edge_find(model_name, terms).await?;
         let response = self
             .execute_value(proto::runtime_request::Request::Explain(
                 proto::ExplainRequest {
@@ -437,11 +431,7 @@ impl ServiceMcpBackend {
         model_name: &str,
         terms: &[QueryTerm],
     ) -> GrmResult<Value> {
-        reject_introspection_format_terms(terms)?;
-        let request = EdgeFindRequest::from_adapter_filter_values(
-            model_name,
-            collect_query_term_values(terms),
-        )?;
+        let request = self.typed_edge_find(model_name, terms).await?;
         let response = self
             .execute_value(proto::runtime_request::Request::Profile(
                 proto::ProfileRequest {
@@ -454,6 +444,66 @@ impl ServiceMcpBackend {
             ))
             .await?;
         profile_response_value("edge.find", model_name, response)
+    }
+
+    /// The `node.find` an explain or profile command names. Its filter values
+    /// are command text, typed here from the declared field types because the
+    /// service accepts typed values only.
+    async fn typed_node_find(
+        &self,
+        model_name: &str,
+        terms: &[QueryTerm],
+    ) -> GrmResult<NodeFindRequest> {
+        reject_introspection_format_terms(terms)?;
+        let mut request =
+            NodeFindRequest::from_adapter_query_terms(model_name, terms.iter().cloned())?;
+        let has_filters = !(request.predicates.is_empty()
+            && request.end_predicates.is_empty()
+            && request.edge_predicates.is_empty());
+        if has_filters && let Some(schema) = self.schema_for_typing().await {
+            request.type_text_filters(&schema)?;
+        }
+        Ok(request)
+    }
+
+    /// The `edge.find` an explain or profile command names; see
+    /// `typed_node_find`.
+    async fn typed_edge_find(
+        &self,
+        model_name: &str,
+        terms: &[QueryTerm],
+    ) -> GrmResult<EdgeFindRequest> {
+        reject_introspection_format_terms(terms)?;
+        let mut request = EdgeFindRequest::from_adapter_filter_values(
+            model_name,
+            collect_query_term_values(terms),
+        )?;
+        if !request.predicates.is_empty()
+            && let Some(schema) = self.schema_for_typing().await
+        {
+            request.type_text_filters(&schema)?;
+        }
+        Ok(request)
+    }
+
+    /// The schema as the service holds it now, to type filter text against.
+    /// It is read for each command and not kept, so it is never stale. When it
+    /// cannot be read (for example a principal without schema-inspect
+    /// permission) the filters are sent as text and the service answers under
+    /// its strict contract.
+    async fn schema_for_typing(&self) -> Option<RuntimeSchemaListResponse> {
+        let response = self
+            .execute(proto::runtime_request::Request::SchemaList(
+                proto::SchemaListRequest {},
+            ))
+            .await
+            .ok()?;
+        let Some(proto::runtime_response::Response::SchemaList(schema)) =
+            response.response.and_then(|runtime| runtime.response)
+        else {
+            return None;
+        };
+        runtime_schema_list_from_proto(schema).ok()
     }
 
     async fn execute_value(&self, request: proto::runtime_request::Request) -> GrmResult<Value> {

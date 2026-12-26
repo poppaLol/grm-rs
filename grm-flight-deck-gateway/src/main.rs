@@ -14,7 +14,7 @@ use axum::{
 };
 use grm_rs::{
     EdgeFindRequest, ExplainRequest, NodeFindRequest, ProfileRequest, QueryRequest, QueryTerm,
-    RuntimeField, RuntimeValueType, StoredNode, StoredRel,
+    RuntimeField, RuntimeSchemaListResponse, RuntimeValueType, StoredNode, StoredRel,
     runtime::{SessionCommand, parse_command_line},
 };
 use grm_service_api::{
@@ -394,7 +394,12 @@ async fn query_command(
     load_query_command(state.grpc_endpoint.to_string(), workspace, parsed)
         .await
         .map(Json)
-        .map_err(|error| redacted_gateway_error("query", &error))
+        .map_err(|error| match error {
+            // The command is at fault, not the service, and the message holds
+            // only what the command and the schema say.
+            QueryLoadError::FilterValue(message) => (StatusCode::BAD_REQUEST, message),
+            error => redacted_gateway_error("query", &error),
+        })
 }
 
 fn redacted_gateway_error(
@@ -526,7 +531,12 @@ async fn load_query_command(
             client.close().await.map_err(QueryLoadError::Close)?;
             Ok(response)
         }
-        Err(primary) => {
+        Err(QueryFailure::FilterValue(message)) => {
+            // Nothing was asked of the service; the refusal is the answer.
+            let _ = client.close().await;
+            Err(QueryLoadError::FilterValue(message))
+        }
+        Err(QueryFailure::Service(primary)) => {
             let close_error = client.close().await.err().map(|error| error.to_string());
             Err(QueryLoadError::Query {
                 primary,
@@ -536,12 +546,42 @@ async fn load_query_command(
     }
 }
 
+/// Why a query gave no result: the service failed, or a filter value in the
+/// command does not fit the declared type of its field.
+#[derive(Debug)]
+enum QueryFailure {
+    Service(GrpcWorkspaceClientError),
+    FilterValue(String),
+}
+
+impl From<GrpcWorkspaceClientError> for QueryFailure {
+    fn from(error: GrpcWorkspaceClientError) -> Self {
+        Self::Service(error)
+    }
+}
+
+/// Types the filter values of a query-bar command, which are still the text
+/// the user gave, from the declared field types: the service accepts typed
+/// values only. Models and fields the schema does not know are left for the
+/// service to judge.
+fn type_query_filters(
+    plan: &mut FlightDeckQueryPlan,
+    schema: &RuntimeSchemaListResponse,
+) -> Result<(), QueryFailure> {
+    match plan {
+        FlightDeckQueryPlan::NodeFind(request) => request.type_text_filters(schema),
+        FlightDeckQueryPlan::EdgeFind(request) => request.type_text_filters(schema),
+    }
+    .map_err(|error| QueryFailure::FilterValue(error.to_string()))
+}
+
 async fn collect_query_result(
     client: &mut GrpcWorkspaceClient,
     workspace: String,
-    parsed: ParsedFlightDeckQuery,
-) -> Result<FlightDeckQueryResponse, GrpcWorkspaceClientError> {
+    mut parsed: ParsedFlightDeckQuery,
+) -> Result<FlightDeckQueryResponse, QueryFailure> {
     let schema = client.schema_list().await?;
+    type_query_filters(&mut parsed.plan, &schema)?;
     let summary = client.summary().await?;
     let schema_node_models = schema
         .node_models
@@ -1028,12 +1068,7 @@ fn bounded_node_find_request(
 ) -> Result<NodeFindRequest, String> {
     let mut request = NodeFindRequest::from_adapter_query_terms(model_name, terms)
         .map_err(|error| error.to_string())?;
-    request.limit = Some(
-        request
-            .limit
-            .unwrap_or(default_limit)
-            .clamp(1, MAX_MODEL_LIMIT),
-    );
+    request.limit = Some(request.limit.unwrap_or(default_limit).min(MAX_MODEL_LIMIT));
     if let Some(offset) = request.offset {
         request.offset = Some(offset.min(100_000));
     }
@@ -1051,12 +1086,7 @@ fn bounded_edge_find_request(
         .collect::<BTreeMap<_, _>>();
     let mut request = EdgeFindRequest::from_adapter_filter_values(model_name, filters)
         .map_err(|error| error.to_string())?;
-    request.limit = Some(
-        request
-            .limit
-            .unwrap_or(default_limit)
-            .clamp(1, MAX_MODEL_LIMIT),
-    );
+    request.limit = Some(request.limit.unwrap_or(default_limit).min(MAX_MODEL_LIMIT));
     if let Some(offset) = request.offset {
         request.offset = Some(offset.min(100_000));
     }
@@ -1698,6 +1728,8 @@ enum QueryLoadError {
         close_error: Option<String>,
     },
     Close(GrpcWorkspaceClientError),
+    /// A filter value in the command does not fit its field.
+    FilterValue(String),
 }
 
 impl fmt::Display for QueryLoadError {
@@ -1717,6 +1749,7 @@ impl fmt::Display for QueryLoadError {
                 Ok(())
             }
             Self::Close(error) => write!(f, "failed to close workspace handle: {error}"),
+            Self::FilterValue(message) => write!(f, "{message}"),
         }
     }
 }

@@ -8767,7 +8767,10 @@ fn required_client<T>(value: Option<T>, field: &'static str) -> GrpcWorkspaceCli
     value.ok_or(GrpcWorkspaceClientError::MissingField(field))
 }
 
-fn runtime_schema_list_from_proto(
+/// The schema a service returned, as the runtime's own types. A client that
+/// speaks the protocol directly uses it to type command text before sending a
+/// request, as [`GrpcWorkspaceClient::schema_list`] callers do.
+pub fn runtime_schema_list_from_proto(
     response: proto::SchemaListResponse,
 ) -> GrpcWorkspaceClientResult<grm_rs::RuntimeSchemaListResponse> {
     Ok(grm_rs::RuntimeSchemaListResponse {
