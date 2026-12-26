@@ -16,8 +16,9 @@ use grm_rs::{
     Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
     NodeUpdateRequest, OrderDirection, OrderSpec, ProfileRequest, PropertyPredicate, QueryRequest,
     QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
-    RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState, StoredNode, StoredRel,
-    TraversalDirection, TraversalReturn, TraversalStepRequest, WorkspaceCreateOptions,
+    RuntimeSchemaListResponse, RuntimeValueType, SessionBatchParams, SessionFindResult,
+    SessionState, StoredNode, StoredRel, TraversalDirection, TraversalReturn, TraversalStepRequest,
+    WorkspaceCreateOptions,
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
@@ -359,11 +360,14 @@ impl PySession {
             || offset.is_some();
 
         if !has_structured_query {
-            let request = NodeFindRequest::from_adapter_filter_values(
+            let mut request = NodeFindRequest::from_adapter_filter_values(
                 model_name.to_string(),
                 extract_json_map(filters)?,
             )
             .map_err(grm_err)?;
+            request
+                .type_text_filters(self.state.catalog())
+                .map_err(grm_err)?;
             let response = match block_on(
                 py,
                 self.state
@@ -385,7 +389,7 @@ impl PySession {
             return Ok(items.into());
         }
 
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -396,6 +400,9 @@ impl PySession {
             limit,
             offset,
         )?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let result = block_on(py, self.state.node_find(request))?;
         let items = PyList::empty_bound(py);
         match result {
@@ -432,7 +439,7 @@ impl PySession {
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
         self.recover_failed_save()?;
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -443,6 +450,9 @@ impl PySession {
             limit,
             offset,
         )?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let value = self
             .state
             .explain(ExplainRequest {
@@ -471,7 +481,7 @@ impl PySession {
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
         self.recover_failed_save()?;
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -482,6 +492,9 @@ impl PySession {
             limit,
             offset,
         )?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let value = block_on(
             py,
             self.state.profile(ProfileRequest {
@@ -589,11 +602,14 @@ impl PySession {
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
         self.recover_failed_save()?;
-        let request = EdgeFindRequest::from_adapter_filter_values(
+        let mut request = EdgeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
             extract_json_map(filters)?,
         )
         .map_err(grm_err)?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let response = match block_on(
             py,
             self.state
@@ -920,7 +936,7 @@ impl PyServiceSession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -931,6 +947,7 @@ impl PyServiceSession {
             limit,
             offset,
         )?;
+        self.type_node_find_filters(&mut request)?;
         let response = self
             .runtime
             .block_on(self.client.find_node_results(request))
@@ -963,7 +980,7 @@ impl PyServiceSession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -974,6 +991,7 @@ impl PyServiceSession {
             limit,
             offset,
         )?;
+        self.type_node_find_filters(&mut request)?;
         let response = self
             .runtime
             .block_on(self.client.explain(ExplainRequest {
@@ -1004,7 +1022,7 @@ impl PyServiceSession {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> PyResult<PyObject> {
-        let request = build_node_find_request(
+        let mut request = build_node_find_request(
             model_name,
             filters,
             via,
@@ -1015,6 +1033,7 @@ impl PyServiceSession {
             limit,
             offset,
         )?;
+        self.type_node_find_filters(&mut request)?;
         let response = self
             .runtime
             .block_on(self.client.profile(ProfileRequest {
@@ -1089,9 +1108,14 @@ impl PyServiceSession {
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
-        let request =
+        let mut request =
             EdgeFindRequest::from_adapter_filter_values(model_name, extract_json_map(filters)?)
                 .map_err(grm_err)?;
+        if request.has_text_filters() {
+            if let Some(schema) = self.schema_for_typing() {
+                request.type_text_filters(&schema).map_err(grm_err)?;
+            }
+        }
         let response = self
             .runtime
             .block_on(self.client.find_edges(request))
@@ -1125,6 +1149,28 @@ impl PyServiceSession {
             .block_on(self.client.apply_batch(params))
             .map_err(service_err)?;
         json_value_to_py(py, &outcome.value)
+    }
+}
+
+impl PyServiceSession {
+    /// The schema as the service holds it now, to type filter text against.
+    /// It is read for each find that holds text and not kept, so it is never
+    /// stale. When it cannot be read (for example a principal without
+    /// schema-inspect permission) the filters are sent as they are and the
+    /// service answers under its strict contract.
+    fn schema_for_typing(&mut self) -> Option<RuntimeSchemaListResponse> {
+        self.runtime.block_on(self.client.schema_list()).ok()
+    }
+
+    /// Types the filter values of a `node.find` given as plain strings from
+    /// the declared field types: the service accepts typed values only.
+    fn type_node_find_filters(&mut self, request: &mut NodeFindRequest) -> PyResult<()> {
+        if request.has_text_filters() {
+            if let Some(schema) = self.schema_for_typing() {
+                request.type_text_filters(&schema).map_err(grm_err)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1280,11 +1326,14 @@ impl PyNeo4jSession {
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
-        let request = NodeFindRequest::from_adapter_filter_values(
+        let mut request = NodeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
             extract_json_map(filters)?,
         )
         .map_err(grm_err)?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let nodes = block_on(py, neo4j_node_find(&self.client, &self.state, request))?;
         let items = PyList::empty_bound(py);
         for node in nodes {
@@ -1368,11 +1417,14 @@ impl PyNeo4jSession {
         model_name: &str,
         filters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
-        let request = EdgeFindRequest::from_adapter_filter_values(
+        let mut request = EdgeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
             extract_json_map(filters)?,
         )
         .map_err(grm_err)?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
         let edges = block_on(py, neo4j_edge_find(&self.client, &self.state, request))?;
         let items = PyList::empty_bound(py);
         for edge in edges {

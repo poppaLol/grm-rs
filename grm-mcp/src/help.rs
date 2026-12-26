@@ -443,6 +443,7 @@ pub fn tool_help(name: &str) -> Option<Value> {
             "filter_syntax": [
                 "Use field names for equality, for example {\"name\":\"Alice\"}.",
                 "Use operator suffixes for comparisons, for example age>=, age<, title~.",
+                "Give a filter value as the field's own JSON type, a canonical tagged value, or a plain string; a plain string is read as the declared type of the field, as command text is, so {\"date\":\"2026-10-08\"} matches a date field and {\"age>=\":\"30\"} an int field. A string that does not fit the field is rejected with the field and the type it must be.",
                 "Use id or the model id_field for backend id equality only.",
                 "Use top-level limit, offset, and order for paging and ordering.",
                 "Use via entries formatted as <out|in|both>:<LinkName|*>:<EndModel> for traversal steps.",
@@ -507,6 +508,7 @@ pub fn tool_help(name: &str) -> Option<Value> {
                 "Use from and to for endpoint id equality.",
                 "Use id or the edge id_field for backend edge id equality.",
                 "Use field names and operator suffixes for declared edge properties.",
+                "Give a filter value as the field's own JSON type, a canonical tagged value, or a plain string; a plain string is read as the declared type of the field, as command text is, so {\"date\":\"2026-10-08\"} matches a date field and {\"age>=\":\"30\"} an int field. A string that does not fit the field is rejected with the field and the type it must be.",
                 "Use limit, offset, and order for paging and ordering."
             ],
             "common_errors": [

@@ -3,12 +3,12 @@ use std::io::Cursor;
 
 use grm_rs::{
     CliSession, DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, EdgeDeleteRequest,
-    EdgeFindRequest, EdgeResponse, EdgeUpdateRequest, FieldSpec, FieldValueType, GrmError,
-    NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse, NodeUpdateRequest,
-    QueryRequest, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
-    SessionBatchParams, apply_neo4j_batch_saving_schema, apply_session_batch, neo4j_edge_create,
-    neo4j_edge_delete, neo4j_edge_find, neo4j_edge_update, neo4j_node_create, neo4j_node_delete,
-    neo4j_node_find, neo4j_node_update,
+    EdgeFindRequest, EdgeResponse, EdgeUpdateRequest, FieldOwner, FieldSpec, FieldValueType,
+    GrmError, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
+    NodeUpdateRequest, QueryRequest, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
+    RuntimeResponse, SessionBatchParams, apply_neo4j_batch_saving_schema, apply_session_batch,
+    neo4j_edge_create, neo4j_edge_delete, neo4j_edge_find, neo4j_edge_update, neo4j_node_create,
+    neo4j_node_delete, neo4j_node_find, neo4j_node_update,
     runtime::{SessionCommand, parse_command_line},
 };
 use rmcp::handler::server::wrapper::Parameters;
@@ -375,7 +375,8 @@ impl GrmMcpServer {
         }
 
         self.with_state_mut(false, async |state| {
-            let request = params.into_node_find_request()?;
+            let mut request = params.into_node_find_request()?;
+            request.type_text_filters(state.catalog())?;
             let response = match state
                 .execute_runtime(RuntimeRequest::Query(QueryRequest::NodeFind(request)))
                 .await?
@@ -521,8 +522,9 @@ impl GrmMcpServer {
         }
 
         self.with_state_mut(false, async |state| {
-            let request =
+            let mut request =
                 EdgeFindRequest::from_adapter_filter_values(params.model, params.filters)?;
+            request.type_text_filters(state.catalog())?;
             let response = match state
                 .execute_runtime(RuntimeRequest::Query(QueryRequest::EdgeFind(request)))
                 .await?
@@ -1045,6 +1047,7 @@ fn parse_neo4j_node_find_request(
     let model_id = remove_model_id_alias(&mut filters, &model.id_field_name)?;
     params.filters = filters;
     let mut request = params.into_node_find_request()?;
+    FieldOwner::model(model).type_text_filters(&mut request.predicates)?;
     merge_model_id_alias(&mut request.id, model_id, "node", &model.id_field_name)?;
     Ok(request)
 }
@@ -1056,6 +1059,7 @@ fn parse_neo4j_edge_find_request(
     let mut filters = params.filters;
     let model_id = remove_model_id_alias(&mut filters, &model.id_field_name)?;
     let mut request = EdgeFindRequest::from_adapter_filter_values(params.model, filters)?;
+    FieldOwner::link(model).type_text_filters(&mut request.predicates)?;
     merge_model_id_alias(&mut request.id, model_id, "edge", &model.id_field_name)?;
     Ok(request)
 }
@@ -1336,6 +1340,77 @@ mod tests {
         assert_eq!(request.order[0].field, "age");
         assert_eq!(request.predicates[0].field, "age");
         assert_eq!(request.predicates[0].op, PredicateOp::Gt);
+    }
+
+    #[test]
+    fn neo4j_finds_type_plain_string_filters_from_the_declared_field_type() {
+        let node_params = |filters: BTreeMap<String, Value>| NodeFindParams {
+            model: "User".into(),
+            filters,
+            via: Vec::new(),
+            end_filters: BTreeMap::new(),
+            edge_filters: BTreeMap::new(),
+            return_mode: None,
+            order: None,
+            limit: None,
+            offset: None,
+        };
+        let request = parse_neo4j_node_find_request(
+            node_params(BTreeMap::from([
+                ("age>=".into(), json!("35")),
+                ("name".into(), json!("42")),
+            ])),
+            &user_model(),
+        )
+        .unwrap();
+        let typed: Vec<_> = request
+            .predicates
+            .iter()
+            .map(|predicate| (predicate.field.as_str(), predicate.op, &predicate.value))
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                ("age", PredicateOp::Ge, &json!(35)),
+                ("name", PredicateOp::Eq, &json!("42")),
+            ]
+        );
+        assert_eq!(
+            parse_neo4j_node_find_request(
+                node_params(BTreeMap::from([("age".into(), json!("old"))])),
+                &user_model(),
+            )
+            .unwrap_err()
+            .to_string(),
+            "constraint violation: predicate field 'age' for model 'User' must be int: \
+             expected int value, got 'old'"
+        );
+
+        let follows = RuntimeRelModel::new(
+            "FOLLOWS",
+            "User",
+            "User",
+            "followsId",
+            BackendIdType::Int64,
+            vec![RuntimeField {
+                name: "since".into(),
+                value_type: RuntimeValueType::Date,
+                required: false,
+            }],
+        )
+        .unwrap();
+        let request = parse_neo4j_edge_find_request(
+            EdgeFindParams {
+                model: "FOLLOWS".into(),
+                filters: BTreeMap::from([("since<".into(), json!("2026-10-08"))]),
+            },
+            &follows,
+        )
+        .unwrap();
+        assert_eq!(
+            request.predicates[0].value,
+            json!({"$grm_type": "date", "value": "2026-10-08"})
+        );
     }
 
     #[test]
