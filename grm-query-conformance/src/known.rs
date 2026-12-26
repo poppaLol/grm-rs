@@ -4,6 +4,11 @@
 //! That keeps the suite green while the engine bugs are open, makes a new
 //! disagreement fail the suite, and stops the list rotting: when a bug is
 //! fixed the suite fails until its entries are removed.
+//!
+//! Every suite belongs to one surface: the engine itself, or one of the layers
+//! that translate their own input into the typed request. A group names the
+//! surface it applies to, and every check in it must come from a suite of
+//! that surface.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,11 +19,56 @@ pub struct KnownFailures {
     pub groups: Vec<Group>,
 }
 
+/// The surface of the in-memory engine, and of a group that names none.
+pub const ENGINE: &str = "engine";
+
+/// Every suite, with the surface it runs against.
+pub const SUITES: [(&str, &str); 17] = [
+    ("conformance", ENGINE),
+    ("pages", ENGINE),
+    ("limit-prefix", ENGINE),
+    ("filter-narrows", ENGINE),
+    ("root-of-edge", ENGINE),
+    ("mirror", ENGINE),
+    ("partition", ENGINE),
+    ("profile-rows", ENGINE),
+    ("grpc", "grpc-service"),
+    ("grpc-explain", "grpc-service"),
+    ("grpc-profile", "grpc-service"),
+    ("cli-service", "cli-service"),
+    ("cli-service-explain", "cli-service"),
+    ("cli-service-profile", "cli-service"),
+    ("gateway", "flight-deck-gateway"),
+    ("gateway-explain", "flight-deck-gateway"),
+    ("gateway-profile", "flight-deck-gateway"),
+];
+
+/// The surface a suite runs against, or `None` for an unknown suite.
+pub fn surface_of(suite: &str) -> Option<&'static str> {
+    SUITES
+        .iter()
+        .find(|(name, _)| *name == suite)
+        .map(|(_, surface)| *surface)
+}
+
+/// What stands in the `issue` field until an issue is filed.
+pub const UNFILED: &str = "UNFILED";
+
+fn engine() -> String {
+    ENGINE.to_string()
+}
+
 /// Failures with one apparent cause. Ten cases with one cause are one finding.
 #[derive(Debug, Deserialize)]
 pub struct Group {
     pub cause: String,
-    /// `engine-bug`, or `open-question` when no stated rule decides it.
+    /// The surface the failures are seen on: `engine`, or one of the surfaces
+    /// in [`SUITES`]. A group with no surface is an engine group.
+    #[serde(default = "engine")]
+    pub surface: String,
+    /// `engine-bug`, `surface-bug` when the engine is right and the surface's
+    /// translation is wrong, or `open-question` when no stated rule decides
+    /// it.
     pub status: String,
     /// One line: what the engine does wrong.
     pub wrong_behaviour: String,
@@ -26,7 +76,7 @@ pub struct Group {
     pub rule: String,
     /// How sure we are that the engine is the wrong side, and why.
     pub confidence: String,
-    /// A link to the issue, or `TODO` until one is filed.
+    /// A link to the issue, or `UNFILED` until one is filed.
     pub issue: String,
     pub checks: Vec<Check>,
 }
@@ -35,7 +85,8 @@ pub struct Group {
 pub struct Check {
     /// `<suite>/<case id>`, for example `conformance/q-0123456789`.
     pub id: String,
-    /// The query, as a CLI-style line.
+    /// The query as the surface takes it: a CLI-style line, or the
+    /// surface's own call.
     pub repro: String,
 }
 

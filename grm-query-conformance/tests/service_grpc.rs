@@ -1,0 +1,77 @@
+//! Step 5a: every corpus query through the gRPC workspace service, as a
+//! typed protobuf request, against the reference evaluator. Explain and
+//! profile go the same way.
+
+use grm_query_conformance::compare::judge;
+use grm_query_conformance::corpus::corpus;
+use grm_query_conformance::engine::node_find_request;
+use grm_query_conformance::evaluator::evaluate;
+use grm_query_conformance::graph::{KEY, reference_graph};
+use grm_query_conformance::query::Ret;
+use grm_query_conformance::service::ServiceHarness;
+use grm_query_conformance::surface::{SurfaceRun, finish, judge_explain, judge_profile};
+use grm_rs::{ExplainRequest, ProfileRequest, QueryRequest};
+use serde_json::Value;
+
+fn key(props: &std::collections::BTreeMap<String, Value>) -> Result<String, String> {
+    props
+        .get(KEY)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("a row has no key: {props:?}"))
+}
+
+#[tokio::test]
+async fn grpc_service_matches_the_reference_evaluator() {
+    let graph = reference_graph();
+    let service = ServiceHarness::start(&graph).await;
+    let mut client = service.client().await;
+
+    let mut find = SurfaceRun::new("grpc");
+    let mut explain = SurfaceRun::new("grpc-explain");
+    let mut profile = SurfaceRun::new("grpc-profile");
+    for case in corpus(&graph) {
+        let query = &case.query;
+        let expected = evaluate(&graph, query);
+        let request = node_find_request(query);
+
+        let found = match client.find_node_results(request.clone()).await {
+            Ok(result) if !query.via.is_empty() && query.ret == Ret::Edge => {
+                result.edges.iter().map(|edge| key(&edge.props)).collect()
+            }
+            Ok(result) => result.nodes.iter().map(|node| key(&node.props)).collect(),
+            Err(err) => Err(err.to_string()),
+        };
+        find.record(&case.id, &case.description, judge(query, &expected, &found));
+
+        let explained = client
+            .explain(ExplainRequest {
+                query: QueryRequest::NodeFind(request.clone()),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string());
+        explain.record(
+            &case.id,
+            format!("session.explain {}", case.description),
+            judge_explain(&expected, &explained),
+        );
+
+        let profiled = client
+            .profile(ProfileRequest {
+                query: QueryRequest::NodeFind(request),
+            })
+            .await
+            .map(|profile| profile.row_count)
+            .map_err(|err| err.to_string());
+        profile.record(
+            &case.id,
+            format!("session.profile {}", case.description),
+            judge_profile(&expected, &profiled),
+        );
+    }
+
+    client.close().await.expect("close the client");
+    service.stop().await;
+    finish([find, explain, profile]);
+}

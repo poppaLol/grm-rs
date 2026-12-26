@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower-http = { version = "0.5", features = ["cors"] }
 
 [dev-dependencies]
+grm-query-conformance = { path = "../grm-query-conformance" }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tempfile = "3"
 tokio-stream = { version = "0.1", features = ["net"] }

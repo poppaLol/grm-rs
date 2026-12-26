@@ -975,6 +975,7 @@ dependencies = [
 name = "grm-cli"
 version = "0.1.1"
 dependencies = [
+ "grm-query-conformance",
  "grm-rs",
  "grm-service-api",
  "serde_json",
@@ -989,6 +990,7 @@ name = "grm-flight-deck-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "grm-query-conformance",
  "grm-rs",
  "grm-service-api",
  "reqwest",
@@ -1023,9 +1025,13 @@ name = "grm-query-conformance"
 version = "0.1.1"
 dependencies = [
  "grm-rs",
+ "grm-service-api",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]
