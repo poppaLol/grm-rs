@@ -43,6 +43,8 @@ type Graph = ForceGraph3DInstance<FocusNode, { source: string; target: string }>
 type ViewAngle = "3d" | "top";
 
 const BACKGROUND = "#0a0d0e";
+/** The focused record's face: a grey clear of the background, so the box reads as solid. */
+const ROOT_FACE = "#2b3338";
 const CONNECTOR_COLOR = "#8fa3ad";
 const SELECTED_COLOR = "#ffb000";
 // The tree is seen from above and in front, like the 3D box plan but steeper and nearly
@@ -149,7 +151,7 @@ export default function FocusView3D({
 
     const outline = new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
-      new THREE.LineBasicMaterial({ color: SELECTED_COLOR, depthTest: false, transparent: true })
+      new THREE.LineBasicMaterial({ color: SELECTED_COLOR })
     );
     outline.renderOrder = 30;
     outline.visible = false;
@@ -176,7 +178,7 @@ export default function FocusView3D({
     };
   }, []);
 
-  // Marks one box as selected: an amber outline round it, drawn over everything.
+  // Marks one box as selected: an amber outline round it. Boxes hide the edges behind them.
   const markSelected = (key: string | null) => {
     const element = containerRef.current;
     const outline = outlineRef.current;
@@ -394,7 +396,7 @@ function focusScene(layout: FocusLayout, anisotropy: number): { group: THREE.Gro
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.anisotropy = anisotropy;
       const top = keep(new THREE.MeshBasicMaterial({ map: texture, transparent: box.repeat, opacity: box.repeat ? 0.6 : 1 }));
-      const side = sideMaterial(box.kind === "root" ? "#2a363d" : box.color, box.repeat);
+      const side = sideMaterial(box.kind === "root" ? ROOT_FACE : box.color, box.repeat);
       // Box faces: +x, -x, +y (the top, which carries the label), -y, +z, -z.
       const mesh = new THREE.Mesh(unit, [side, side, top, side, side, side]);
       mesh.scale.set(box.w, box.h, box.d);
@@ -420,12 +422,12 @@ function labelCanvas(box: FocusBox): HTMLCanvasElement {
   canvas.height = box.d * LABEL_SCALE;
   const context = canvas.getContext("2d")!;
   const root = box.kind === "root";
-  const fill = root ? "#101619" : box.color;
+  const fill = root ? ROOT_FACE : box.color;
   context.fillStyle = fill;
   context.fillRect(0, 0, canvas.width, canvas.height);
   let left = 16;
   if (root) {
-    // The focused record keeps a dark face inside a frame of its status colour.
+    // The focused record keeps a dark grey face inside a frame of its status colour.
     context.strokeStyle = box.status ? box.color : "#9fb0b5";
     context.lineWidth = 14;
     context.strokeRect(7, 7, canvas.width - 14, canvas.height - 14);
