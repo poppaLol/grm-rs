@@ -19,6 +19,18 @@ use crate::graph::Graph;
 
 pub const ANSWERS_FILE: &str = "expected/answers.json";
 
+/// The reference graph as a file, for a test outside Rust that has to load
+/// it: the models with their fields, then every node and edge with its
+/// values in the neutral typed form of [`crate::value::Val`].
+pub const GRAPH_FILE: &str = "expected/graph.json";
+
+/// The text of the graph file.
+pub fn render_graph(graph: &Graph) -> String {
+    let mut text = serde_json::to_string_pretty(graph).expect("plain data");
+    text.push('\n');
+    text
+}
+
 fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).expect("plain data")
 }

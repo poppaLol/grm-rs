@@ -1009,6 +1009,7 @@ version = "0.1.1"
 dependencies = [
  "axum",
  "base64",
+ "grm-query-conformance",
  "grm-rs",
  "grm-service-api",
  "rmcp",

@@ -7,7 +7,8 @@ It holds four things:
 
 - **A fixed reference graph** (`src/graph.rs`): 25 nodes and 42 edges with
   awkward shapes. Every node and edge has a unique `key`, so answers can be
-  compared across backends whose internal ids differ.
+  compared across backends whose internal ids differ. `expected/graph.json`
+  is the same graph as a file.
 - **A reference evaluator** (`src/evaluator.rs`): a naive `node.find` that
   shares no code with the engine. It is the statement of the right answer.
 - **A generated corpus** (`src/corpus.rs`): about a thousand queries, each
@@ -30,7 +31,7 @@ cargo test -p grm-query-conformance
 ```
 
 The suites of the other surfaces live with the binaries they drive and run
-with `cargo test --workspace`.
+with `cargo test --workspace`, except the Python one, which is a script.
 
 ## The rules the evaluator encodes
 
@@ -88,13 +89,28 @@ system picks on the loopback interface and a fresh temporary directory.
 | gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile` | typed protobuf request | `tests/service_grpc.rs` |
 | service-mode CLI | `cli-service`, `cli-service-explain`, `cli-service-profile` | command text | `grm-cli/tests/conformance_corpus.rs` |
 | Flight Deck gateway | `gateway`, `gateway-explain`, `gateway-profile` | command text, posted to the query endpoint | `grm-flight-deck-gateway/tests/conformance_corpus.rs` |
+| MCP, local mode | `mcp-local`, `mcp-local-explain`, `mcp-local-profile` | `grm_node_find` arguments; command text for explain and profile | `grm-mcp/tests/conformance_corpus.rs` |
+| MCP, gRPC mode | `mcp-grpc`, `mcp-grpc-explain`, `mcp-grpc-profile` | the same | `grm-mcp/tests/conformance_corpus.rs` |
+| Python `Session` | `python-embedded`, `python-embedded-explain`, `python-embedded-profile` | `node_find` keyword arguments | `tests/python_conformance_corpus.py` |
+| Python `ServiceSession` | `python-service`, `python-service-explain`, `python-service-profile` | the same | `tests/python_conformance_corpus.py` |
 
 An explain suite requires that explain does not fail for a query that has an
 answer. A profile suite requires that profile reports as many rows as the
 query has, and fails when the query is an error.
 
-`src/surface.rs` writes a query as command text, and `src/service.rs` is the
-throwaway workspace service holding the reference graph.
+`src/surface.rs` writes a query as command text and as `grm_node_find`
+arguments, and `src/service.rs` is the throwaway workspace service holding the
+reference graph. The Python script needs the wheel, so it is not part of
+`cargo test`; CI runs it next to the Python smoke tests:
+
+```sh
+maturin build --manifest-path grm-python/Cargo.toml --out dist
+python -m pip install dist/*.whl
+python tests/python_conformance_corpus.py
+```
+
+It reads `expected/graph.json`, `expected/answers.json` and the two lists
+below, and holds them to account as the Rust suites do.
 
 ### Queries a surface cannot write
 

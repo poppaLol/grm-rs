@@ -18,5 +18,6 @@ tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-threa
 tonic = "0.12"
 
 [dev-dependencies]
+grm-query-conformance = { path = "../grm-query-conformance" }
 tempfile = "3"
 tokio-stream = { version = "0.1", features = ["net"] }

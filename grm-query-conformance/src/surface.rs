@@ -13,10 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use crate::engine::engine_value;
 use crate::evaluator::Outcome;
-use crate::query::{Filter, Query, Ret};
+use crate::query::{Filter, Op, Query, Ret};
 use crate::value::Val;
 use crate::{inexpressible, known};
 
@@ -33,6 +34,8 @@ pub enum NotExpressible {
     /// over the term's own, or that makes a longer operator with it, moves
     /// the split, and quoting does not protect it.
     OperatorInValue,
+    /// A filter map has one value for each `field<operator>` key.
+    DuplicateFilterKey,
     /// The Flight Deck gateway refuses `return=edge` on purpose.
     GatewayReturnEdge,
 }
@@ -42,6 +45,7 @@ impl NotExpressible {
         match self {
             NotExpressible::EmptyValue => "empty-value-in-command-text",
             NotExpressible::OperatorInValue => "operator-in-value-in-command-text",
+            NotExpressible::DuplicateFilterKey => "duplicate-filter-key",
             NotExpressible::GatewayReturnEdge => "gateway-defers-return-edge",
         }
     }
@@ -148,7 +152,7 @@ fn via_texts(query: &Query) -> Vec<String> {
 }
 
 /// The query as a `node.find` command line, for every surface that takes
-/// command text: the CLI and the gateway's query bar.
+/// command text: the CLI, the gateway's query bar and MCP explain/profile.
 pub fn command_line(query: &Query) -> Result<String, NotExpressible> {
     let mut parts = vec![format!("node.find {}", query.root)];
     for filter in &query.root_filters {
@@ -174,6 +178,63 @@ pub fn command_line(query: &Query) -> Result<String, NotExpressible> {
         parts.push(format!("offset={offset}"));
     }
     Ok(parts.join(" "))
+}
+
+/// The key of a filter in a filter map: the field and its operator suffix.
+pub fn filter_key(filter: &Filter) -> String {
+    let suffix = match filter.op {
+        Op::Eq => "",
+        Op::Ne => "!",
+        Op::Gt => ">",
+        Op::Ge => ">=",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Contains => "~",
+    };
+    format!("{}{suffix}", filter.field)
+}
+
+fn filter_map(filters: &[Filter]) -> Result<Value, NotExpressible> {
+    let mut map = Map::new();
+    for filter in filters {
+        if map
+            .insert(filter_key(filter), engine_value(&filter.value))
+            .is_some()
+        {
+            return Err(NotExpressible::DuplicateFilterKey);
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+/// The query as the arguments of the MCP tool `grm_node_find`. Values are
+/// JSON scalars, or the tagged objects MCP documents for the other kinds.
+pub fn mcp_arguments(query: &Query) -> Result<Value, NotExpressible> {
+    let mut arguments = Map::new();
+    arguments.insert("model".into(), json!(query.root));
+    if !query.root_filters.is_empty() {
+        arguments.insert("filters".into(), filter_map(&query.root_filters)?);
+    }
+    if !query.via.is_empty() {
+        arguments.insert("via".into(), json!(via_texts(query)));
+        arguments.insert("return".into(), json!(query.ret.keyword()));
+    }
+    if !query.end_filters.is_empty() {
+        arguments.insert("end_filters".into(), filter_map(&query.end_filters)?);
+    }
+    if !query.edge_filters.is_empty() {
+        arguments.insert("edge_filters".into(), filter_map(&query.edge_filters)?);
+    }
+    if let Some(order) = order_text(query) {
+        arguments.insert("order".into(), json!(order));
+    }
+    if let Some(limit) = query.limit {
+        arguments.insert("limit".into(), json!(limit));
+    }
+    if let Some(offset) = query.offset {
+        arguments.insert("offset".into(), json!(offset));
+    }
+    Ok(Value::Object(arguments))
 }
 
 /// The keys of the rows in a JSON find result that lists `nodes` and

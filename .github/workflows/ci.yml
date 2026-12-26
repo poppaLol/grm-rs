@@ -99,6 +99,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python tests/python_service_smoke.py
 
+      # The query conformance corpus through Session and ServiceSession. It
+      # also starts a local workspace server, so it runs on Linux only.
+      - name: Run Python query conformance corpus
+        if: matrix.os == 'ubuntu-latest'
+        run: python tests/python_conformance_corpus.py
+
   # The tests that need a live Neo4j. They are `#[ignore]`d, so the other jobs
   # never run them; this job runs them against a throwaway Neo4j, in a job of its
   # own so a Neo4j failure is labelled as one. It selects them by name: every
