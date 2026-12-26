@@ -136,8 +136,10 @@ export interface FocusTreeNode {
   node: FlightDeckNode;
   /** Links from the root along this path. */
   depth: number;
-  /** Already drawn, and walked from, elsewhere in the tree: shown here as a reference only. */
+  /** Already drawn elsewhere in the tree: shown here as a reference only. */
   repeat: boolean;
+  /** Whether its own links are drawn under it here. */
+  walked: boolean;
   branches: FocusBranch[];
 }
 
@@ -164,9 +166,12 @@ export interface FocusTree {
 /**
  * Builds the tree for a focus result, breadth first. Under each record, one branch per
  * relationship model and direction. A record reached by several parents is walked from only
- * once, where it is first met; under its other parents it is a repeat, so each parent still
- * shows everything linked to it. Links arriving at a record are followed only when the fetch
- * walked them, since otherwise the result does not hold all of them.
+ * once, where an outgoing link first meets it; under its other parents it is a repeat, so
+ * each parent still shows everything linked to it.
+ *
+ * Links arriving at a record are drawn only when the fetch read them, and the record such a
+ * link comes from is a leaf: it is shown, and nothing hangs off it. Walking up to a parent and
+ * back down would bring in all of that parent's other children. The gateway walks the same way.
  */
 export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSettingsOverlay): FocusTree | null {
   const snapshot = response.result;
@@ -184,8 +189,9 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
     if (response.incoming) link(edge.to, { edge, other: edge.from, direction: "in" });
   }
 
-  const root: FocusTreeNode = { key: `record:${rootNode.id}`, node: rootNode, depth: 0, repeat: false, branches: [] };
-  const claimed = new Set([rootNode.id]);
+  const root: FocusTreeNode = { key: `record:${rootNode.id}`, node: rootNode, depth: 0, repeat: false, walked: true, branches: [] };
+  const drawn = new Set([rootNode.id]);
+  const walked = new Set([rootNode.id]);
   const ancestors = new Map<string, Set<string>>([[root.key, new Set([rootNode.id])]]);
   let boxes = 1;
   let repeatCount = 0;
@@ -193,7 +199,7 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
   const queue = [root];
   for (let head = 0; head < queue.length; head += 1) {
     const parent = queue[head];
-    if (parent.repeat || parent.depth >= response.depth) continue;
+    if (!parent.walked) continue;
     const path = ancestors.get(parent.key)!;
     const groups = new Map<string, { edgeModel: string; direction: FocusDirection; ids: string[] }>();
     for (const entry of links.get(parent.node.id) ?? []) {
@@ -223,10 +229,12 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
         children: []
       };
       for (const id of order.ids) {
-        const repeat = claimed.has(id);
+        const walk = group.direction === "out" && !walked.has(id) && parent.depth + 1 < response.depth;
+        if (walk) walked.add(id);
+        const repeat = drawn.has(id) && !walk;
         if (repeat) repeatCount += 1;
-        else claimed.add(id);
-        const child: FocusTreeNode = { key: `${branch.key}/${id}`, node: nodes.get(id)!, depth: parent.depth + 1, repeat, branches: [] };
+        drawn.add(id);
+        const child: FocusTreeNode = { key: `${branch.key}/${id}`, node: nodes.get(id)!, depth: parent.depth + 1, repeat, walked: walk, branches: [] };
         ancestors.set(child.key, new Set([...path, id]));
         branch.children.push(child);
         queue.push(child);
@@ -235,7 +243,7 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
       parent.branches.push(branch);
     }
   }
-  return { root, recordCount: claimed.size, repeatCount, clipped };
+  return { root, recordCount: drawn.size, repeatCount, clipped };
 }
 
 // Layout: x is distance from the focused record, z is the order within a branch (the first
@@ -452,7 +460,8 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
 /**
  * Walks `graph` outwards from the requested record, with the gateway's bounds and the same
  * answers: links leaving each record, and those arriving when asked, level by level, to
- * `request.depth` links or `cap` records. Null when the model has no such record.
+ * `request.depth` links or `cap` records. A record reached over an arriving link is kept but
+ * never walked from, as in the gateway. Null when the model has no such record.
  */
 export function focusFromSnapshot(graph: FlightDeckSnapshot, request: FocusRequest, cap = FOCUS_RECORD_CAP): FlightDeckFocusResponse | null {
   const depth = Math.min(FOCUS_MAX_DEPTH, Math.max(1, Number.isFinite(request.depth) ? Math.trunc(request.depth) : FOCUS_DEFAULT_DEPTH));
@@ -472,6 +481,8 @@ export function focusFromSnapshot(graph: FlightDeckSnapshot, request: FocusReque
   const depths: Record<string, number> = { [root.id]: 0 };
   const edges = new Map<string, FlightDeckEdge>();
   let frontier = [root];
+  // Records to walk from: the root, and whatever an outgoing link reaches.
+  const walked = new Set([root.id]);
   let truncatedAtDepth: number | null = null;
   let unexpandedRecords = 0;
   walk: for (let level = 0; level < depth; level += 1) {
@@ -483,13 +494,17 @@ export function focusFromSnapshot(graph: FlightDeckSnapshot, request: FocusReque
           const other = byId.get(hop.direction === "out" ? edge.to : edge.from);
           if (!other) continue;
           edges.set(edge.id, edge);
-          if (other.id in depths) continue;
-          if (Object.keys(depths).length >= cap) {
-            truncatedAtDepth = level + 1;
-            continue;
+          if (!(other.id in depths)) {
+            if (Object.keys(depths).length >= cap) {
+              truncatedAtDepth = level + 1;
+              continue;
+            }
+            depths[other.id] = level + 1;
           }
-          depths[other.id] = level + 1;
-          next.push(other);
+          if (hop.direction === "out" && !walked.has(other.id)) {
+            walked.add(other.id);
+            next.push(other);
+          }
         }
         if (truncatedAtDepth !== null) {
           unexpandedRecords = frontier.length - index - 1 + (level + 1 < depth ? next.length : 0);

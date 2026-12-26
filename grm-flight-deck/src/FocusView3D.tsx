@@ -502,7 +502,7 @@ function tooltip(box: FocusBox): HTMLElement {
   }
   if (box.repeat) {
     const repeat = document.createElement("span");
-    repeat.textContent = "Shown again here; what hangs off it is drawn where it first appears.";
+    repeat.textContent = "Also drawn elsewhere in this tree.";
     element.append(repeat);
   }
   return element;

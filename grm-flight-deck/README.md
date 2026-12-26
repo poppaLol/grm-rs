@@ -201,9 +201,13 @@ breadcrumb), which returns to the graph and the selection that was there.
 
 - **Bounds.** `1`, `2`, `3` choose how many links out from the focused record
   to show; the default is 2 and the most is 3. `Out` follows only links leaving
-  each record; `Out + in` (the default in the UI) also follows links arriving
-  at it, so a decision that points at a work slice shows under that slice,
-  in a branch marked with a left arrow.
+  each record. `Out + in` (the default in the UI) also shows the records whose
+  links arrive at it, so a decision that points at a work slice shows under
+  that slice, in a branch marked with a left arrow. Such a record is a leaf:
+  it is shown, and the walk never continues from it. Walking up to a parent
+  and back down would bring in all of the parent's other children, so a
+  roadmap item shows the product context that owns it but not that context's
+  other roadmap items.
 - **Layout.** A tree drawn in 3D with every box in a fixed place: distance from
   the focused record runs left to right, and the records of a branch run front
   to back with the first nearest the camera, as the 3D ordered bands do.
@@ -222,8 +226,9 @@ breadcrumb), which returns to the graph and the selection that was there.
   record carries a stripe in its model's colour, since the model palette shares
   hues with the status colours and could not stand in for them.
 - **Repeats.** A record linked from several records in the tree is drawn under
-  each of them, faded and marked with a hooked arrow everywhere but the first;
-  what hangs off it is drawn only at the first.
+  each of them, faded and marked with a hooked arrow where it has been drawn
+  before; what hangs off it is drawn once, where an outgoing link first
+  reaches it.
 - **Drill down.** Select a record in the tree to read its fields in the
   selection panel, then `Focus on this record` (or double-click it) to make it
   the root. The breadcrumb keeps the trail back.
@@ -239,18 +244,25 @@ GET /api/workspaces/<workspace>/focus?model=<NodeModel>&id=<record id>[&depth=1.
 
 `depth` defaults to 2 and is clamped to 1..3. `cap` is the most records one
 response holds; it defaults to 500 and is clamped to 1..2000. `incoming`
-defaults to false. The response carries the records and links, the schema, the
+defaults to false; when true, records whose links arrive at a walked record
+are returned one hop out and never walked from. The response carries the records and links, the schema, the
 distance of each record from the root, and the bounds that were applied. When
 the cap stops the walk, `truncated` is true, `truncatedAtDepth` says how far
 out it stopped and `partialReason` says so in words; the view shows that
 warning above the tree. An unknown model or an id that is not a whole number
 is a 400, and a record that does not exist is a 404.
 
-One fetch makes one `edge.find` per record walked and relationship model that
-touches that record's model, plus one traversal `node.find` for each of those
-that finds new records. A roadmap item with thirty slices in a schema with many
-relationship models is several hundred small requests, and depth 3 multiplies
-that again, so a wide focus at depth 3 can take seconds.
+A level is fetched whole, not record by record. The service has no filter for
+"one of these ids", so the gateway asks for a traversal `node.find` from the
+focused record along the path of relationship models that reaches the level:
+once for the level's links of one relationship model (`return=edge`), and once
+more for the records at their far ends when some are new. The number of
+requests therefore follows the relationship models that touch each level's
+models, not the number of records: a roadmap item costs the same with two
+work slices as with two hundred. Two paths that reach records of the same
+model are fetched separately, since one traversal follows one path. At most
+8,000 links are read for one relationship model across one level; more than
+that is reported as a truncation.
 
 Limits, plainly:
 
