@@ -212,7 +212,8 @@ breadcrumb), which returns to the graph and the selection that was there.
   the focused record runs left to right, and the records of a branch run front
   to back with the first nearest the camera, as the 3D ordered bands do.
   Connectors are straight lines on the ground. Records cannot be dragged.
-  `Top` looks straight down for reading; `3D` returns to the angled view.
+  The view opens in `Top`, looking straight down for reading; `3D` switches to
+  the angled view.
 - **Order.** Within a branch, records are ordered by the field chosen for
   their model under Design, Ordered Bands, with that feature's handling
   (numbers ascending, dates by time, finished records first, parked ones last).
