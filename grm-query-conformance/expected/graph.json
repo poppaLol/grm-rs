@@ -1,0 +1,2075 @@
+{
+  "node_models": [
+    {
+      "name": "Item",
+      "id_field": "itemId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "n",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "f",
+          "kind": "float",
+          "required": false
+        },
+        {
+          "name": "ok",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "raw",
+          "kind": "bytes",
+          "required": false
+        },
+        {
+          "name": "amt",
+          "kind": "decimal",
+          "required": false
+        },
+        {
+          "name": "day",
+          "kind": "date",
+          "required": false
+        },
+        {
+          "name": "at",
+          "kind": "datetime",
+          "required": false
+        },
+        {
+          "name": "dur",
+          "kind": "duration",
+          "required": false
+        },
+        {
+          "name": "uid",
+          "kind": "uuid",
+          "required": false
+        },
+        {
+          "name": "grp",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "rank",
+          "kind": "int",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Tag",
+      "id_field": "tagId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "label",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "weight",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "score",
+          "kind": "float",
+          "required": false
+        },
+        {
+          "name": "on",
+          "kind": "date",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Owner",
+      "id_field": "ownerId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "level",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "active",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "joined",
+          "kind": "datetime",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Ghost",
+      "id_field": "ghostId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "required": false
+        }
+      ]
+    }
+  ],
+  "edge_models": [
+    {
+      "name": "LINKS",
+      "from": "Item",
+      "to": "Item",
+      "id_field": "linksId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "w",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "kind",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "score",
+          "kind": "float",
+          "required": false
+        },
+        {
+          "name": "since",
+          "kind": "date",
+          "required": false
+        },
+        {
+          "name": "ok",
+          "kind": "bool",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "TAGGED",
+      "from": "Item",
+      "to": "Tag",
+      "id_field": "taggedId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "w",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "note",
+          "kind": "string",
+          "required": false
+        },
+        {
+          "name": "amt",
+          "kind": "decimal",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "OWNS",
+      "from": "Owner",
+      "to": "Item",
+      "id_field": "ownsId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "share",
+          "kind": "decimal",
+          "required": false
+        },
+        {
+          "name": "primary",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "dur",
+          "kind": "duration",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "RELATED",
+      "from": "Tag",
+      "to": "Tag",
+      "id_field": "relatedId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "w",
+          "kind": "int",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "GHOSTED",
+      "from": "Item",
+      "to": "Ghost",
+      "id_field": "ghostedId",
+      "fields": [
+        {
+          "name": "key",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "w",
+          "kind": "int",
+          "required": false
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "model": "Item",
+      "key": "i01",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "1.5"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2026-01-10T08:00:00Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-01-10"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT30S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "grp": {
+          "kind": "string",
+          "value": "a"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i01"
+        },
+        "n": {
+          "kind": "int",
+          "value": 1
+        },
+        "name": {
+          "kind": "string",
+          "value": "alpha"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "rank": {
+          "kind": "int",
+          "value": 1
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "AQ=="
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "11111111-1111-1111-1111-111111111111"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i02",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "2.25"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2026-06-15T10:00:00Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-06-15"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT60S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 2.5
+        },
+        "grp": {
+          "kind": "string",
+          "value": "a"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i02"
+        },
+        "n": {
+          "kind": "int",
+          "value": 5
+        },
+        "name": {
+          "kind": "string",
+          "value": "a>b"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "rank": {
+          "kind": "int",
+          "value": 2
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "Ag=="
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "22222222-2222-2222-2222-222222222222"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i03",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "10"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2026-12-25T23:59:59Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-12-25"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT600S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 10.5
+        },
+        "grp": {
+          "kind": "string",
+          "value": "b"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i03"
+        },
+        "n": {
+          "kind": "int",
+          "value": 9
+        },
+        "name": {
+          "kind": "string",
+          "value": "a<b"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "rank": {
+          "kind": "int",
+          "value": 2
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "Aw=="
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "33333333-3333-3333-3333-333333333333"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i04",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "-2.5"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2024-02-29T00:00:00.5Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2024-02-29"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "-PT1.5S"
+        },
+        "f": {
+          "kind": "float",
+          "value": -0.0
+        },
+        "grp": {
+          "kind": "string",
+          "value": "b"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i04"
+        },
+        "n": {
+          "kind": "int",
+          "value": -3
+        },
+        "name": {
+          "kind": "string",
+          "value": "x~y"
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "+w=="
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i05",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "0"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "1999-12-31T23:59:59.999999999Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "1999-12-31"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT0S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 0.0
+        },
+        "key": {
+          "kind": "string",
+          "value": "i05"
+        },
+        "n": {
+          "kind": "int",
+          "value": 0
+        },
+        "name": {
+          "kind": "string",
+          "value": "p!=q"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "rank": {
+          "kind": "int",
+          "value": 1
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": ""
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "00000000-0000-0000-0000-000000000000"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i06",
+      "props": {
+        "grp": {
+          "kind": "string",
+          "value": "a"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i06"
+        },
+        "name": {
+          "kind": "string",
+          "value": "k=v"
+        },
+        "rank": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i07",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "100000000000000000000.000000000000000001"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2026-06-15T10:00:00.000000001Z"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT0.000000001S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 1e300
+        },
+        "grp": {
+          "kind": "string",
+          "value": "c"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i07"
+        },
+        "n": {
+          "kind": "int",
+          "value": 9007199254740993
+        },
+        "name": {
+          "kind": "string",
+          "value": "two words"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "AP8="
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i08",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "0.1"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-06-15"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT3600S"
+        },
+        "f": {
+          "kind": "float",
+          "value": -1e-300
+        },
+        "grp": {
+          "kind": "string",
+          "value": "c"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i08"
+        },
+        "n": {
+          "kind": "int",
+          "value": 9007199254740992
+        },
+        "name": {
+          "kind": "string",
+          "value": "say \"hi\""
+        },
+        "rank": {
+          "kind": "int",
+          "value": 3
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "/w=="
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i09",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "2.25"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2026-01-10T08:00:00Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-01-10"
+        },
+        "dur": {
+          "kind": "duration",
+          "value": "PT60S"
+        },
+        "f": {
+          "kind": "float",
+          "value": 2.5
+        },
+        "key": {
+          "kind": "string",
+          "value": "i09"
+        },
+        "n": {
+          "kind": "int",
+          "value": 9223372036854775807
+        },
+        "name": {
+          "kind": "string",
+          "value": "it's"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "rank": {
+          "kind": "int",
+          "value": 2
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "Ag=="
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "99999999-9999-9999-9999-999999999999"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i10",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "-0.000001"
+        },
+        "day": {
+          "kind": "date",
+          "value": "9999-12-31"
+        },
+        "grp": {
+          "kind": "string",
+          "value": "b"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i10"
+        },
+        "n": {
+          "kind": "int",
+          "value": -9223372036854775808
+        },
+        "name": {
+          "kind": "string",
+          "value": ""
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "rank": {
+          "kind": "int",
+          "value": 1
+        },
+        "uid": {
+          "kind": "uuid",
+          "value": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i11",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "10"
+        },
+        "at": {
+          "kind": "datetime",
+          "value": "2027-01-01T00:00:00Z"
+        },
+        "day": {
+          "kind": "date",
+          "value": "2026-12-25"
+        },
+        "f": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "grp": {
+          "kind": "string",
+          "value": "a"
+        },
+        "key": {
+          "kind": "string",
+          "value": "i11"
+        },
+        "n": {
+          "kind": "int",
+          "value": 5
+        },
+        "name": {
+          "kind": "string",
+          "value": "Alpha"
+        },
+        "raw": {
+          "kind": "bytes",
+          "value": "AQA="
+        }
+      }
+    },
+    {
+      "model": "Item",
+      "key": "i12",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "i12"
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t1",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t1"
+        },
+        "label": {
+          "kind": "string",
+          "value": "red"
+        },
+        "on": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.5
+        },
+        "weight": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t2",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t2"
+        },
+        "label": {
+          "kind": "string",
+          "value": "green"
+        },
+        "on": {
+          "kind": "date",
+          "value": "2026-01-02"
+        },
+        "score": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "weight": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t3",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t3"
+        },
+        "label": {
+          "kind": "string",
+          "value": "blue"
+        },
+        "weight": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t4",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t4"
+        },
+        "label": {
+          "kind": "string",
+          "value": "re>d"
+        },
+        "on": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.5
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t5",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t5"
+        },
+        "score": {
+          "kind": "float",
+          "value": 2.5
+        },
+        "weight": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t6",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t6"
+        },
+        "label": {
+          "kind": "string",
+          "value": "a b"
+        },
+        "on": {
+          "kind": "date",
+          "value": "2026-03-01"
+        },
+        "weight": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "Tag",
+      "key": "t7",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "t7"
+        },
+        "label": {
+          "kind": "string",
+          "value": "="
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o1",
+      "props": {
+        "active": {
+          "kind": "bool",
+          "value": true
+        },
+        "joined": {
+          "kind": "datetime",
+          "value": "2025-01-01T00:00:00Z"
+        },
+        "key": {
+          "kind": "string",
+          "value": "o1"
+        },
+        "level": {
+          "kind": "int",
+          "value": 1
+        },
+        "name": {
+          "kind": "string",
+          "value": "Ann"
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o2",
+      "props": {
+        "active": {
+          "kind": "bool",
+          "value": false
+        },
+        "joined": {
+          "kind": "datetime",
+          "value": "2025-06-01T12:00:00Z"
+        },
+        "key": {
+          "kind": "string",
+          "value": "o2"
+        },
+        "level": {
+          "kind": "int",
+          "value": 2
+        },
+        "name": {
+          "kind": "string",
+          "value": "Bob"
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o3",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "o3"
+        },
+        "level": {
+          "kind": "int",
+          "value": 2
+        },
+        "name": {
+          "kind": "string",
+          "value": "Cy"
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o4",
+      "props": {
+        "active": {
+          "kind": "bool",
+          "value": true
+        },
+        "joined": {
+          "kind": "datetime",
+          "value": "2025-01-01T00:00:00Z"
+        },
+        "key": {
+          "kind": "string",
+          "value": "o4"
+        },
+        "level": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o5",
+      "props": {
+        "active": {
+          "kind": "bool",
+          "value": false
+        },
+        "key": {
+          "kind": "string",
+          "value": "o5"
+        },
+        "name": {
+          "kind": "string",
+          "value": "ann"
+        }
+      }
+    },
+    {
+      "model": "Owner",
+      "key": "o6",
+      "props": {
+        "active": {
+          "kind": "bool",
+          "value": true
+        },
+        "joined": {
+          "kind": "datetime",
+          "value": "2026-01-01T00:00:00Z"
+        },
+        "key": {
+          "kind": "string",
+          "value": "o6"
+        },
+        "level": {
+          "kind": "int",
+          "value": 1
+        },
+        "name": {
+          "kind": "string",
+          "value": "Dee <dee@x>"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "model": "LINKS",
+      "key": "l01",
+      "from": "i01",
+      "to": "i02",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l01"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l02",
+      "from": "i01",
+      "to": "i03",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l02"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "y"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "score": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-02-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l03",
+      "from": "i01",
+      "to": "i04",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l03"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l04",
+      "from": "i02",
+      "to": "i05",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l04"
+        },
+        "score": {
+          "kind": "float",
+          "value": 2.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l05",
+      "from": "i03",
+      "to": "i05",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l05"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "y"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2025-12-31"
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l06",
+      "from": "i04",
+      "to": "i05",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l06"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "z>"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-03-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l07",
+      "from": "i02",
+      "to": "i03",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l07"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "score": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "w": {
+          "kind": "int",
+          "value": 5
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l08",
+      "from": "i02",
+      "to": "i03",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l08"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "y"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "score": {
+          "kind": "float",
+          "value": -1.0
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-02-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l09",
+      "from": "i05",
+      "to": "i06",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l09"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "score": {
+          "kind": "float",
+          "value": 2.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l10",
+      "from": "i06",
+      "to": "i05",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l10"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "w": {
+          "kind": "int",
+          "value": 4
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l11",
+      "from": "i07",
+      "to": "i08",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l11"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "a b"
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-04-01"
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l12",
+      "from": "i08",
+      "to": "i09",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l12"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "y"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "score": {
+          "kind": "float",
+          "value": 3.5
+        },
+        "w": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l13",
+      "from": "i09",
+      "to": "i07",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l13"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-02-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l14",
+      "from": "i06",
+      "to": "i07",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l14"
+        },
+        "score": {
+          "kind": "float",
+          "value": 1.5
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-05-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l15",
+      "from": "i10",
+      "to": "i10",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l15"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "self"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "score": {
+          "kind": "float",
+          "value": 0.0
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-01-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 7
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l16",
+      "from": "i09",
+      "to": "i01",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l16"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "x"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": false
+        },
+        "score": {
+          "kind": "float",
+          "value": 2.5
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l17",
+      "from": "i11",
+      "to": "i10",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l17"
+        },
+        "kind": {
+          "kind": "string",
+          "value": "y"
+        },
+        "ok": {
+          "kind": "bool",
+          "value": true
+        },
+        "since": {
+          "kind": "date",
+          "value": "2026-03-01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 5
+        }
+      }
+    },
+    {
+      "model": "LINKS",
+      "key": "l18",
+      "from": "i04",
+      "to": "i08",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "l18"
+        },
+        "score": {
+          "kind": "float",
+          "value": -1.0
+        },
+        "w": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g01",
+      "from": "i01",
+      "to": "t1",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "1.5"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g01"
+        },
+        "note": {
+          "kind": "string",
+          "value": "first"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g02",
+      "from": "i01",
+      "to": "t2",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "2"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g02"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g03",
+      "from": "i02",
+      "to": "t1",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "g03"
+        },
+        "note": {
+          "kind": "string",
+          "value": "a=b"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g04",
+      "from": "i03",
+      "to": "t1",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "1.5"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g04"
+        },
+        "note": {
+          "kind": "string",
+          "value": "second"
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g05",
+      "from": "i03",
+      "to": "t3",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "-1"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g05"
+        },
+        "note": {
+          "kind": "string",
+          "value": "x y"
+        },
+        "w": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g06",
+      "from": "i04",
+      "to": "t2",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "0.5"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g06"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g07",
+      "from": "i05",
+      "to": "t4",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "g07"
+        },
+        "note": {
+          "kind": "string",
+          "value": "first"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g08",
+      "from": "i06",
+      "to": "t4",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "2"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g08"
+        },
+        "note": {
+          "kind": "string",
+          "value": "~"
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g09",
+      "from": "i07",
+      "to": "t5",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "10"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g09"
+        },
+        "w": {
+          "kind": "int",
+          "value": 3
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g10",
+      "from": "i08",
+      "to": "t5",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "1.5"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g10"
+        },
+        "note": {
+          "kind": "string",
+          "value": "last"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g11",
+      "from": "i09",
+      "to": "t1",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "g11"
+        },
+        "note": {
+          "kind": "string",
+          "value": "first"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "TAGGED",
+      "key": "g12",
+      "from": "i10",
+      "to": "t6",
+      "props": {
+        "amt": {
+          "kind": "decimal",
+          "value": "0.5"
+        },
+        "key": {
+          "kind": "string",
+          "value": "g12"
+        },
+        "note": {
+          "kind": "string",
+          "value": "!="
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w01",
+      "from": "o1",
+      "to": "i01",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT60S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w01"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": true
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "0.5"
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w02",
+      "from": "o1",
+      "to": "i02",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "w02"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": false
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "1"
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w03",
+      "from": "o2",
+      "to": "i02",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT30S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w03"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": true
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w04",
+      "from": "o2",
+      "to": "i05",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT60S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w04"
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "0.25"
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w05",
+      "from": "o3",
+      "to": "i07",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "w05"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": true
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "1"
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w06",
+      "from": "o4",
+      "to": "i10",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT0S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w06"
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "0.5"
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w07",
+      "from": "o5",
+      "to": "i01",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT3600S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w07"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": false
+        }
+      }
+    },
+    {
+      "model": "OWNS",
+      "key": "w08",
+      "from": "o1",
+      "to": "i06",
+      "props": {
+        "dur": {
+          "kind": "duration",
+          "value": "PT30S"
+        },
+        "key": {
+          "kind": "string",
+          "value": "w08"
+        },
+        "primary": {
+          "kind": "bool",
+          "value": true
+        },
+        "share": {
+          "kind": "decimal",
+          "value": "0.75"
+        }
+      }
+    },
+    {
+      "model": "RELATED",
+      "key": "r01",
+      "from": "t1",
+      "to": "t2",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "r01"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    },
+    {
+      "model": "RELATED",
+      "key": "r02",
+      "from": "t2",
+      "to": "t1",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "r02"
+        },
+        "w": {
+          "kind": "int",
+          "value": 2
+        }
+      }
+    },
+    {
+      "model": "RELATED",
+      "key": "r03",
+      "from": "t3",
+      "to": "t3",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "r03"
+        }
+      }
+    },
+    {
+      "model": "RELATED",
+      "key": "r04",
+      "from": "t5",
+      "to": "t6",
+      "props": {
+        "key": {
+          "kind": "string",
+          "value": "r04"
+        },
+        "w": {
+          "kind": "int",
+          "value": 1
+        }
+      }
+    }
+  ]
+}

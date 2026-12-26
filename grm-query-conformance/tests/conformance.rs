@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use grm_query_conformance::answers::{ANSWERS_FILE, render};
+use grm_query_conformance::answers::{ANSWERS_FILE, GRAPH_FILE, render, render_graph};
 use grm_query_conformance::compare::judge;
 use grm_query_conformance::corpus::{corpus, undecided};
 use grm_query_conformance::engine::Engine;
@@ -41,6 +41,13 @@ fn expected_answers_file_is_current() {
     let graph = reference_graph();
     let text = render(&graph, &corpus(&graph));
     if let Err(message) = check_or_update(ANSWERS_FILE, &text) {
+        panic!("{message}");
+    }
+}
+
+#[test]
+fn graph_file_is_current() {
+    if let Err(message) = check_or_update(GRAPH_FILE, &render_graph(&reference_graph())) {
         panic!("{message}");
     }
 }
@@ -231,6 +238,7 @@ fn every_not_expressible_group_names_suites_and_a_reason() {
     let reasons = [
         NotExpressible::EmptyValue,
         NotExpressible::OperatorInValue,
+        NotExpressible::DuplicateFilterKey,
         NotExpressible::GatewayReturnEdge,
     ]
     .map(NotExpressible::reason);

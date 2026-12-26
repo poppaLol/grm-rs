@@ -2,8 +2,8 @@
   "groups": [
     {
       "reason": "empty-value-in-command-text",
-      "explanation": "Command text cannot hold an empty filter value. The tokenizer removes quotes before a term is split, so `name~\"\"` becomes `name~`, and a term with nothing after its operator is refused as an invalid query term. The gRPC service carries these queries as typed requests.",
-      "suites": ["cli-service", "cli-service-explain", "cli-service-profile", "gateway", "gateway-explain", "gateway-profile"],
+      "explanation": "Command text cannot hold an empty filter value. The tokenizer removes quotes before a term is split, so `name~\"\"` becomes `name~`, and a term with nothing after its operator is refused as an invalid query term. The structured surfaces (gRPC, `grm_node_find`, Python) carry these queries.",
+      "suites": ["cli-service", "cli-service-explain", "cli-service-profile", "gateway", "gateway-explain", "gateway-profile", "mcp-local-explain", "mcp-local-profile", "mcp-grpc-explain", "mcp-grpc-profile"],
       "cases": [
         {"id": "q-02beec9f8f", "repro": "node.find Ghost name~\"\" via=in:GHOSTED:Item return=root limit=0"},
         {"id": "q-0579a147c0", "repro": "node.find Item grp~\"\""},
@@ -27,8 +27,8 @@
     },
     {
       "reason": "operator-in-value-in-command-text",
-      "explanation": "Command text splits a term at the first operator it finds, looking for `!=`, `>=`, `<=`, `>`, `<`, `~`, `=` in that order anywhere in the term, and refuses `>>` and `<<`. A value that holds an operator preferred over the term's own (`name~>`), or that makes a longer operator with it (`label<=` for label `<` `=`), moves the split, and quoting does not protect it. The gRPC service carries these queries as typed requests.",
-      "suites": ["cli-service", "cli-service-explain", "cli-service-profile", "gateway", "gateway-explain", "gateway-profile"],
+      "explanation": "Command text splits a term at the first operator it finds, looking for `!=`, `>=`, `<=`, `>`, `<`, `~`, `=` in that order anywhere in the term, and refuses `>>` and `<<`. A value that holds an operator preferred over the term's own (`name~>`), or that makes a longer operator with it (`label<=` for label `<` `=`), moves the split, and quoting does not protect it. The structured surfaces carry these queries.",
+      "suites": ["cli-service", "cli-service-explain", "cli-service-profile", "gateway", "gateway-explain", "gateway-profile", "mcp-local-explain", "mcp-local-profile", "mcp-grpc-explain", "mcp-grpc-profile"],
       "cases": [
         {"id": "q-0421c2e2e1", "repro": "node.find Owner active>true via=out:OWNS:Item via=out:TAGGED:Tag edge.note~< return=end order=key:asc offset=1"},
         {"id": "q-046bdf7fc9", "repro": "node.find Ghost name~~ via=in:GHOSTED:Item end.grp~< return=end"},

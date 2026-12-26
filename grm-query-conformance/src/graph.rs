@@ -20,23 +20,25 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use crate::value::{Kind, Val};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Field {
     pub name: &'static str,
     pub kind: Kind,
     pub required: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NodeModel {
     pub name: &'static str,
     pub id_field: &'static str,
     pub fields: Vec<Field>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EdgeModel {
     pub name: &'static str,
     pub from: &'static str,
@@ -45,7 +47,7 @@ pub struct EdgeModel {
     pub fields: Vec<Field>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Node {
     pub model: &'static str,
     pub key: &'static str,
@@ -53,7 +55,7 @@ pub struct Node {
     pub props: BTreeMap<&'static str, Val>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Edge {
     pub model: &'static str,
     pub key: &'static str,
@@ -63,7 +65,7 @@ pub struct Edge {
     pub props: BTreeMap<&'static str, Val>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Graph {
     pub node_models: Vec<NodeModel>,
     pub edge_models: Vec<EdgeModel>,
