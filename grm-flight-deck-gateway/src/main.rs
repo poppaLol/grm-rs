@@ -15,6 +15,7 @@ use axum::{
 use grm_rs::{
     EdgeFindRequest, ExplainRequest, NodeFindRequest, ProfileRequest, QueryRequest, QueryTerm,
     RuntimeField, RuntimeSchemaListResponse, RuntimeValueType, StoredNode, StoredRel,
+    TraversalDirection, TraversalReturn, TraversalStepRequest,
     runtime::{SessionCommand, parse_command_line},
 };
 use grm_service_api::{
@@ -30,6 +31,13 @@ const DEFAULT_MODEL_LIMIT: usize = 5_000;
 // cap high enough for real workspace browsing while avoiding accidental 100k
 // row graph renders through the local UI gateway.
 const MAX_MODEL_LIMIT: usize = 25_000;
+// A focus fetch walks outwards from one record. Both bounds are fixed here, not
+// by the caller: the walk makes service calls per record it expands, so depth
+// and the record cap are what keep one request small.
+const DEFAULT_FOCUS_DEPTH: usize = 2;
+const MAX_FOCUS_DEPTH: usize = 3;
+const DEFAULT_FOCUS_RECORD_CAP: usize = 500;
+const MAX_FOCUS_RECORD_CAP: usize = 2_000;
 const DEFAULT_FLIGHT_DECK_ALLOWED_ORIGINS: &str =
     "http://127.0.0.1:8081,http://localhost:8081,http://127.0.0.1:3001,http://localhost:3001";
 
@@ -41,6 +49,59 @@ struct AppState {
 #[derive(Deserialize)]
 struct SnapshotQuery {
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FocusQuery {
+    model: String,
+    /// Text as it arrived; parsed here so a bad id gets a plain message.
+    id: String,
+    depth: Option<usize>,
+    cap: Option<usize>,
+    incoming: Option<bool>,
+}
+
+/// One focus fetch, with its bounds already applied.
+#[derive(Debug, Clone)]
+struct FocusRequest {
+    model: String,
+    id: i64,
+    depth: usize,
+    record_cap: usize,
+    incoming: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlightDeckFocusResponse {
+    workspace: String,
+    root: FlightDeckFocusRoot,
+    /// Links walked out from the root, after clamping to `max_depth`.
+    depth: usize,
+    max_depth: usize,
+    /// Most records one response holds, after clamping.
+    record_cap: usize,
+    /// Whether links arriving at each record were walked as well as links leaving it.
+    incoming: bool,
+    /// True when the record cap stopped the walk: the result is then incomplete.
+    truncated: bool,
+    /// Distance from the root at which the cap stopped the walk.
+    truncated_at_depth: Option<usize>,
+    /// Records within the depth that were reached but not walked from.
+    unexpanded_records: usize,
+    omitted_edges: usize,
+    partial_reason: Option<String>,
+    /// Service requests this fetch made, the workspace open and close excluded.
+    service_calls: usize,
+    /// Record id -> links from the root.
+    depths: BTreeMap<String, usize>,
+    result: FlightDeckSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FlightDeckFocusRoot {
+    id: String,
+    model: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -402,6 +463,52 @@ async fn query_command(
         })
 }
 
+async fn focus(
+    State(state): State<AppState>,
+    Path(workspace): Path<String>,
+    Query(query): Query<FocusQuery>,
+) -> Result<Json<FlightDeckFocusResponse>, (StatusCode, String)> {
+    let request =
+        bounded_focus_request(query).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    load_focus(state.grpc_endpoint.to_string(), workspace, request)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            // The request is at fault, not the service, and these messages hold
+            // only what the request and the schema say.
+            FocusLoadError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            FocusLoadError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            error => redacted_gateway_error("focus", &error),
+        })
+}
+
+/// Applies the focus bounds: depth within 1..=MAX_FOCUS_DEPTH and the record
+/// cap within 1..=MAX_FOCUS_RECORD_CAP, as the snapshot limit is clamped.
+fn bounded_focus_request(query: FocusQuery) -> Result<FocusRequest, String> {
+    let model = query.model.trim();
+    if model.is_empty() {
+        return Err("focus needs a node model".into());
+    }
+    let id = query
+        .id
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "focus id must be a whole number".to_string())?;
+    Ok(FocusRequest {
+        model: model.into(),
+        id,
+        depth: query
+            .depth
+            .unwrap_or(DEFAULT_FOCUS_DEPTH)
+            .clamp(1, MAX_FOCUS_DEPTH),
+        record_cap: query
+            .cap
+            .unwrap_or(DEFAULT_FOCUS_RECORD_CAP)
+            .clamp(1, MAX_FOCUS_RECORD_CAP),
+        incoming: query.incoming.unwrap_or(false),
+    })
+}
+
 fn redacted_gateway_error(
     operation: &'static str,
     _error: &dyn std::error::Error,
@@ -544,6 +651,377 @@ async fn load_query_command(
             })
         }
     }
+}
+
+async fn load_focus(
+    endpoint: impl Into<String>,
+    workspace: impl Into<String>,
+    request: FocusRequest,
+) -> Result<FlightDeckFocusResponse, FocusLoadError> {
+    let endpoint = endpoint.into();
+    let workspace = workspace.into();
+    let tls = GrpcClientTlsOptions::from_env().map_err(GrpcWorkspaceClientError::TlsConfig)?;
+    let mut client = GrpcWorkspaceClient::connect_with_format_and_tls(
+        endpoint,
+        workspace.clone(),
+        GrpcWorkspaceMode::Open,
+        DurabilityFormat::Binary,
+        tls,
+    )
+    .await?;
+
+    match collect_focus(&mut client, workspace, request).await {
+        Ok(response) => {
+            client.close().await.map_err(FocusLoadError::Close)?;
+            Ok(response)
+        }
+        Err(FocusFailure::BadRequest(message)) => {
+            let _ = client.close().await;
+            Err(FocusLoadError::BadRequest(message))
+        }
+        Err(FocusFailure::NotFound(message)) => {
+            let _ = client.close().await;
+            Err(FocusLoadError::NotFound(message))
+        }
+        Err(FocusFailure::Service(primary)) => {
+            let close_error = client.close().await.err().map(|error| error.to_string());
+            Err(FocusLoadError::Focus {
+                primary,
+                close_error,
+            })
+        }
+    }
+}
+
+/// Why a focus fetch gave no result.
+#[derive(Debug)]
+enum FocusFailure {
+    Service(GrpcWorkspaceClientError),
+    /// The schema has no such node model.
+    BadRequest(String),
+    /// The model has no record with that id.
+    NotFound(String),
+}
+
+impl From<GrpcWorkspaceClientError> for FocusFailure {
+    fn from(error: GrpcWorkspaceClientError) -> Self {
+        Self::Service(error)
+    }
+}
+
+/// One relationship model to walk from records of one node model.
+struct FocusHop {
+    edge_model: String,
+    direction: TraversalDirection,
+    /// The model at the far end of the link.
+    other_model: String,
+}
+
+/// The relationship models that leave `model`, then, when asked, those that
+/// arrive at it, each in name order so a fetch walks the same way every time.
+fn focus_hops(schema: &RuntimeSchemaListResponse, model: &str, incoming: bool) -> Vec<FocusHop> {
+    let mut hops = schema
+        .edge_models
+        .iter()
+        .filter(|edge| edge.from_model == model)
+        .map(|edge| FocusHop {
+            edge_model: edge.name.clone(),
+            direction: TraversalDirection::Out,
+            other_model: edge.to_model.clone(),
+        })
+        .collect::<Vec<_>>();
+    hops.sort_by(|left, right| left.edge_model.cmp(&right.edge_model));
+    if incoming {
+        let mut arriving = schema
+            .edge_models
+            .iter()
+            .filter(|edge| edge.to_model == model)
+            .map(|edge| FocusHop {
+                edge_model: edge.name.clone(),
+                direction: TraversalDirection::In,
+                other_model: edge.from_model.clone(),
+            })
+            .collect::<Vec<_>>();
+        arriving.sort_by(|left, right| left.edge_model.cmp(&right.edge_model));
+        hops.extend(arriving);
+    }
+    hops
+}
+
+/// Walks outwards from the root record, level by level, by typed requests the
+/// service already answers: `edge.find` by endpoint for the links of one
+/// record, then one traversal `node.find` for the records at their far ends.
+/// Nothing is taken from a snapshot, so the result does not depend on the
+/// snapshot limit. The walk stops at `depth` links or at `record_cap` records,
+/// whichever comes first, and says when the cap was what stopped it.
+async fn collect_focus(
+    client: &mut GrpcWorkspaceClient,
+    workspace: String,
+    request: FocusRequest,
+) -> Result<FlightDeckFocusResponse, FocusFailure> {
+    let schema = client.schema_list().await?;
+    let summary = client.summary().await?;
+    let mut service_calls = 2;
+    if !schema
+        .node_models
+        .iter()
+        .any(|model| model.name == request.model)
+    {
+        return Err(FocusFailure::BadRequest(format!(
+            "unknown node model '{}'",
+            request.model
+        )));
+    }
+    let root = client
+        .find_nodes(NodeFindRequest {
+            model: request.model.clone(),
+            id: Some(request.id),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await?
+        .nodes
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            FocusFailure::NotFound(format!(
+                "no {} record with id {}",
+                request.model, request.id
+            ))
+        })?;
+    service_calls += 1;
+
+    let cap = request.record_cap;
+    let mut nodes = BTreeMap::from([(root.id, root)]);
+    let mut depths = BTreeMap::from([(request.id, 0usize)]);
+    let mut edges: BTreeMap<i64, StoredRel> = BTreeMap::new();
+    let mut frontier = vec![(request.id, request.model.clone())];
+    let mut truncated_at_depth = None;
+    let mut unexpanded_records = 0;
+
+    'walk: for level in 0..request.depth {
+        let mut next = Vec::new();
+        for (index, (record_id, model)) in frontier.iter().enumerate() {
+            for hop in focus_hops(&schema, model, request.incoming) {
+                // One more than the cap can hold, so a cut-off link list shows.
+                let (from, to) = match hop.direction {
+                    TraversalDirection::In => (None, Some(*record_id)),
+                    _ => (Some(*record_id), None),
+                };
+                let found = client
+                    .find_edges(EdgeFindRequest {
+                        model: hop.edge_model.clone(),
+                        from,
+                        to,
+                        limit: Some(cap + 1),
+                        ..Default::default()
+                    })
+                    .await?;
+                service_calls += 1;
+                let links_cut_off = found.edges.len() > cap;
+                let far_end = |edge: &StoredRel| match hop.direction {
+                    TraversalDirection::In => edge.from,
+                    _ => edge.to,
+                };
+                let mut unseen = Vec::new();
+                for edge in found.edges.into_iter().take(cap) {
+                    let other = far_end(&edge);
+                    if !nodes.contains_key(&other) && !unseen.contains(&other) {
+                        unseen.push(other);
+                    }
+                    edges.insert(edge.id, edge);
+                }
+                if !unseen.is_empty() {
+                    // The far ends of those links, in one traversal request.
+                    let reached = client
+                        .find_nodes(NodeFindRequest {
+                            model: model.clone(),
+                            id: Some(*record_id),
+                            traversals: vec![TraversalStepRequest {
+                                direction: hop.direction,
+                                edge_model: Some(hop.edge_model.clone()),
+                                end_model: hop.other_model.clone(),
+                            }],
+                            return_mode: Some(TraversalReturn::End),
+                            limit: Some(cap + 1),
+                            ..Default::default()
+                        })
+                        .await?;
+                    service_calls += 1;
+                    let mut reached = reached
+                        .nodes
+                        .into_iter()
+                        .map(|node| (node.id, node))
+                        .collect::<BTreeMap<_, _>>();
+                    for other in unseen {
+                        if nodes.len() >= cap {
+                            truncated_at_depth = Some(level + 1);
+                            break;
+                        }
+                        let node = match reached.remove(&other) {
+                            Some(node) => Some(node),
+                            // The traversal answer was itself bounded; ask for the record.
+                            None => {
+                                service_calls += 1;
+                                client
+                                    .find_nodes(NodeFindRequest {
+                                        model: hop.other_model.clone(),
+                                        id: Some(other),
+                                        limit: Some(1),
+                                        ..Default::default()
+                                    })
+                                    .await?
+                                    .nodes
+                                    .into_iter()
+                                    .next()
+                            }
+                        };
+                        if let Some(node) = node {
+                            depths.insert(node.id, level + 1);
+                            next.push((node.id, hop.other_model.clone()));
+                            nodes.insert(node.id, node);
+                        }
+                    }
+                }
+                if links_cut_off && truncated_at_depth.is_none() {
+                    truncated_at_depth = Some(level + 1);
+                }
+                if truncated_at_depth.is_some() {
+                    // Records of this level not yet walked from, and, when deeper
+                    // levels were still to come, those reached so far on the next.
+                    unexpanded_records = frontier.len() - index - 1;
+                    if level + 1 < request.depth {
+                        unexpanded_records += next.len();
+                    }
+                    break 'walk;
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    let (edges, omitted_edges) =
+        include_edges_with_known_endpoints(&nodes, edges.into_values().collect());
+    let truncated = truncated_at_depth.is_some();
+    let partial_reason = truncated.then(|| {
+        let mut reason = format!(
+            "the focus stopped at its cap of {cap} records, {} from the focused record; records and links beyond the cap are not shown",
+            match truncated_at_depth {
+                Some(1) => "1 link".to_string(),
+                Some(depth) => format!("{depth} links"),
+                None => "0 links".to_string(),
+            }
+        );
+        if omitted_edges > 0 {
+            reason.push_str(&format!(
+                "; {omitted_edges} links were left out because the record at one end was not loaded"
+            ));
+        }
+        reason
+    });
+
+    let schema_node_models = schema
+        .node_models
+        .iter()
+        .map(|model| FlightDeckSchemaNodeModel {
+            name: model.name.clone(),
+            id_field: model.id_field_name.clone(),
+            fields: schema_fields(&model.fields),
+        })
+        .collect::<Vec<_>>();
+    let schema_edge_models = schema
+        .edge_models
+        .iter()
+        .map(|model| FlightDeckSchemaEdgeModel {
+            name: model.name.clone(),
+            from_model: model.from_model.clone(),
+            to_model: model.to_model.clone(),
+            id_field: model.id_field_name.clone(),
+            fields: schema_fields(&model.fields),
+        })
+        .collect::<Vec<_>>();
+    let schema_edges = schema_edge_models
+        .iter()
+        .map(|model| FlightDeckSchemaEdge {
+            model: model.name.clone(),
+            from_model: model.from_model.clone(),
+            to_model: model.to_model.clone(),
+        })
+        .collect::<Vec<_>>();
+    let nodes = nodes
+        .into_values()
+        .map(flight_deck_node)
+        .collect::<Vec<_>>();
+    let edges = edges
+        .into_values()
+        .map(flight_deck_edge)
+        .collect::<Vec<_>>();
+    let mut workspace_summary = flight_deck_workspace_summary(
+        workspace.clone(),
+        summary,
+        FlightDeckSummaryInput {
+            scope: FlightDeckSummaryScope::QueryResult {
+                truncated_node_models: Vec::new(),
+                truncated_edge_models: Vec::new(),
+            },
+            loaded_node_counts: loaded_node_counts_from_flight_deck_nodes(&nodes),
+            loaded_edge_counts: loaded_edge_counts_from_flight_deck_edges(&edges),
+            loaded_node_count: nodes.len(),
+            loaded_edge_count: edges.len(),
+            model_limit: cap,
+            omitted_edges,
+        },
+    );
+    if truncated {
+        // Complete here means complete for the focus, not for the workspace.
+        workspace_summary.completeness.complete = false;
+        workspace_summary.completeness.reason = partial_reason.clone();
+    }
+
+    Ok(FlightDeckFocusResponse {
+        workspace: workspace.clone(),
+        root: FlightDeckFocusRoot {
+            id: request.id.to_string(),
+            model: request.model,
+        },
+        depth: request.depth,
+        max_depth: MAX_FOCUS_DEPTH,
+        record_cap: cap,
+        incoming: request.incoming,
+        truncated,
+        truncated_at_depth,
+        unexpanded_records,
+        omitted_edges,
+        partial_reason: partial_reason.clone(),
+        service_calls,
+        depths: depths
+            .into_iter()
+            .map(|(id, depth)| (id.to_string(), depth))
+            .collect(),
+        result: FlightDeckSnapshot {
+            workspace,
+            summary: workspace_summary,
+            node_models: schema_node_models
+                .iter()
+                .map(|model| model.name.clone())
+                .collect(),
+            edge_models: schema_edge_models
+                .iter()
+                .map(|model| model.name.clone())
+                .collect(),
+            schema_node_models,
+            schema_edge_models,
+            schema_edges,
+            nodes,
+            edges,
+            model_limit: cap,
+            omitted_edges,
+            partial_reason,
+        },
+    })
 }
 
 /// Why a query gave no result: the service failed, or a filter value in the
@@ -1732,6 +2210,50 @@ enum QueryLoadError {
     FilterValue(String),
 }
 
+#[derive(Debug)]
+enum FocusLoadError {
+    Focus {
+        primary: GrpcWorkspaceClientError,
+        close_error: Option<String>,
+    },
+    Close(GrpcWorkspaceClientError),
+    BadRequest(String),
+    NotFound(String),
+}
+
+impl fmt::Display for FocusLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Focus {
+                primary,
+                close_error,
+            } => {
+                write!(f, "{primary}")?;
+                if let Some(close_error) = close_error {
+                    write!(
+                        f,
+                        "; additionally failed to close workspace handle after focus error: {close_error}"
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Close(error) => write!(f, "failed to close workspace handle: {error}"),
+            Self::BadRequest(message) | Self::NotFound(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for FocusLoadError {}
+
+impl From<GrpcWorkspaceClientError> for FocusLoadError {
+    fn from(error: GrpcWorkspaceClientError) -> Self {
+        Self::Focus {
+            primary: error,
+            close_error: None,
+        }
+    }
+}
+
 impl fmt::Display for QueryLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1869,6 +2391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(visual_projection),
         )
         .route("/api/workspaces/:workspace/query", post(query_command))
+        .route("/api/workspaces/:workspace/focus", get(focus))
         .with_state(AppState {
             grpc_endpoint: grpc_endpoint.into(),
         })
