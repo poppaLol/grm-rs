@@ -3,8 +3,9 @@
 //!
 //! Every surface that holds a value as text and a schema to type it against
 //! does so here: the local session for the filters and assignments of a
-//! command, and the service-mode CLI before it sends a request, since the
-//! service accepts typed values only. The same text is therefore accepted, or
+//! command, and every client of the service that takes command text (the
+//! service-mode CLI, the MCP server and the Flight Deck gateway) before it
+//! sends a request, since the service accepts typed values only. The same text is therefore accepted, or
 //! rejected with the same message, wherever it is typed.
 //!
 //! Typing does not depend on the filter operator: `age>=30` and `age~30` both
@@ -14,7 +15,10 @@
 use serde_json::Value;
 
 use super::catalog::{RuntimeField, RuntimeNodeModel, RuntimeRelModel};
-use super::ops::{PredicateOp, PropertyPredicate};
+use super::ops::{
+    EdgeFindRequest, NodeFindRequest, PredicateOp, PropertyPredicate, RuntimeSchemaListResponse,
+    TraversalDirection,
+};
 use super::value::validate_value_for_kind;
 use crate::{GrmError, Result};
 
@@ -120,6 +124,108 @@ impl<'a> FieldOwner<'a> {
                 declared.value_type.keyword(),
             ))
         })
+    }
+}
+
+/// The models a `node.find` names, as a schema defines them: its root model
+/// and, when it traverses and every step's end model is known, the last step's
+/// end model and link.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeFindModels<'a> {
+    pub root: &'a RuntimeNodeModel,
+    pub end: Option<&'a RuntimeNodeModel>,
+    pub last_link: Option<&'a RuntimeRelModel>,
+}
+
+impl<'a> NodeFindModels<'a> {
+    /// `None` when the schema does not define the root model.
+    pub fn resolve(
+        request: &NodeFindRequest,
+        schema: &'a RuntimeSchemaListResponse,
+    ) -> Option<Self> {
+        let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
+        let root = node_model(&request.model)?;
+        let mut models = NodeFindModels {
+            root,
+            end: None,
+            last_link: None,
+        };
+        let mut current = root;
+        let mut last_link = None;
+        for step in &request.traversals {
+            let Some(end) = node_model(&step.end_model) else {
+                return Some(models);
+            };
+            last_link = match &step.edge_model {
+                Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
+                None => sole_link_between(schema, &current.name, &end.name, step.direction),
+            };
+            current = end;
+        }
+        if !request.traversals.is_empty() {
+            models.end = Some(current);
+            models.last_link = last_link;
+        }
+        Some(models)
+    }
+}
+
+/// The link a `via=<dir>:*:<End>` step resolves to: the only link joining the two
+/// models in that direction. Anything else is left for the service to report.
+fn sole_link_between<'a>(
+    schema: &'a RuntimeSchemaListResponse,
+    start: &str,
+    end: &str,
+    direction: TraversalDirection,
+) -> Option<&'a RuntimeRelModel> {
+    let forward = |link: &RuntimeRelModel| link.from_model == start && link.to_model == end;
+    let backward = |link: &RuntimeRelModel| link.to_model == start && link.from_model == end;
+    let mut links = schema.edge_models.iter().filter(|link| match direction {
+        TraversalDirection::Out => forward(link),
+        TraversalDirection::In => backward(link),
+        TraversalDirection::Both => forward(link) || backward(link),
+    });
+    let link = links.next()?;
+    links.next().is_none().then_some(link)
+}
+
+impl NodeFindRequest {
+    /// Types the filter values of a `node.find` that are still the text the
+    /// user gave, from the declared field types, for a client of the service:
+    /// the service accepts typed values only. Root filters use the root model,
+    /// `end.` filters the last traversal step's end model, and `edge.`/`rel.`
+    /// filters its link.
+    ///
+    /// Models, links and fields the schema does not know are left as text so
+    /// the service reports them.
+    pub fn type_text_filters(&mut self, schema: &RuntimeSchemaListResponse) -> Result<()> {
+        let Some(models) = NodeFindModels::resolve(self, schema) else {
+            return Ok(());
+        };
+        FieldOwner::model(models.root).type_text_filters(&mut self.predicates)?;
+        let Some(end) = models.end else {
+            return Ok(());
+        };
+        FieldOwner::model(end).type_text_filters(&mut self.end_predicates)?;
+        if let Some(link) = models.last_link {
+            FieldOwner::link(link).type_text_filters(&mut self.edge_predicates)?;
+        }
+        Ok(())
+    }
+}
+
+impl EdgeFindRequest {
+    /// Types the filter values of an `edge.find` that are still the text the
+    /// user gave; see [`NodeFindRequest::type_text_filters`].
+    pub fn type_text_filters(&mut self, schema: &RuntimeSchemaListResponse) -> Result<()> {
+        if let Some(link) = schema
+            .edge_models
+            .iter()
+            .find(|model| model.name == self.model)
+        {
+            FieldOwner::link(link).type_text_filters(&mut self.predicates)?;
+        }
+        Ok(())
     }
 }
 
@@ -539,6 +645,169 @@ mod tests {
                     .into()
             )
             .to_string()
+        );
+    }
+
+    /// A schema with `Thing` and `Other` models: one link `Joins` from
+    /// `Thing` to `Thing`, and two links, `Holds` and `Keeps`, from `Thing`
+    /// to `Other`.
+    fn schema() -> RuntimeSchemaListResponse {
+        let other =
+            RuntimeNodeModel::new("Other", "other_id", BackendIdType::Int64, fields()).unwrap();
+        let link = |name: &str, to: &str| {
+            RuntimeRelModel::new(name, "Thing", to, "link_id", BackendIdType::Int64, fields())
+                .unwrap()
+        };
+        RuntimeSchemaListResponse {
+            node_models: vec![thing(), other],
+            edge_models: vec![joins(), link("Holds", "Other"), link("Keeps", "Other")],
+            backend_id_type: BackendIdType::Int64,
+        }
+    }
+
+    fn node_find(model: &str, terms: &[(&str, &str)]) -> NodeFindRequest {
+        NodeFindRequest::from_adapter_query_terms(
+            model,
+            terms.iter().map(|(key, value)| crate::QueryTerm {
+                key: (*key).to_string(),
+                value: (*value).to_string(),
+            }),
+        )
+        .unwrap()
+    }
+
+    fn values(predicates: &[PropertyPredicate]) -> Vec<&Value> {
+        predicates
+            .iter()
+            .map(|predicate| &predicate.value)
+            .collect()
+    }
+
+    #[test]
+    fn node_find_filters_are_typed_by_the_root_the_end_model_and_the_last_link() {
+        let schema = schema();
+
+        // A named link, and a `*` step that only one link fits.
+        for via in [
+            "out:Joins:Thing",
+            "out:*:Thing",
+            "in:*:Thing",
+            "both:*:Thing",
+        ] {
+            let mut request = node_find(
+                "Thing",
+                &[
+                    ("i>=", "5"),
+                    ("via", via),
+                    ("end.d", "2024-06-01"),
+                    ("edge.by", "AQ=="),
+                ],
+            );
+            request.type_text_filters(&schema).unwrap();
+            assert_eq!(values(&request.predicates), [&json!(5)], "{via}");
+            assert_eq!(
+                values(&request.end_predicates),
+                [&tagged("date", "2024-06-01")],
+                "{via}"
+            );
+            assert_eq!(
+                values(&request.edge_predicates),
+                [&tagged("bytes", "AQ==")],
+                "{via}"
+            );
+        }
+
+        // The last step decides, whatever came before it.
+        let mut request = node_find(
+            "Thing",
+            &[
+                ("via", "out:Joins:Thing"),
+                ("via", "out:Holds:Other"),
+                ("end.i", "5"),
+                ("edge.i", "6"),
+            ],
+        );
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.end_predicates), [&json!(5)]);
+        assert_eq!(values(&request.edge_predicates), [&json!(6)]);
+
+        let models = NodeFindModels::resolve(&request, &schema).unwrap();
+        assert_eq!(models.root.name, "Thing");
+        assert_eq!(models.end.map(|model| model.name.as_str()), Some("Other"));
+        assert_eq!(
+            models.last_link.map(|link| link.name.as_str()),
+            Some("Holds")
+        );
+    }
+
+    #[test]
+    fn node_find_filters_the_schema_cannot_place_are_left_as_text() {
+        let schema = schema();
+
+        // A `*` step that two links fit: the end model is known, the link is not.
+        let mut request = node_find(
+            "Thing",
+            &[("via", "out:*:Other"), ("end.i", "5"), ("edge.i", "6")],
+        );
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.end_predicates), [&json!(5)]);
+        assert_eq!(values(&request.edge_predicates), [&json!("6")]);
+
+        // An end model the schema does not define: the root is still typed.
+        let mut request = node_find(
+            "Thing",
+            &[
+                ("i", "4"),
+                ("via", "out:Joins:Nope"),
+                ("end.i", "5"),
+                ("edge.i", "6"),
+            ],
+        );
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.predicates), [&json!(4)]);
+        assert_eq!(values(&request.end_predicates), [&json!("5")]);
+        assert_eq!(values(&request.edge_predicates), [&json!("6")]);
+
+        // A root model the schema does not define: nothing is typed.
+        let mut request = node_find("Nope", &[("i", "4")]);
+        assert!(NodeFindModels::resolve(&request, &schema).is_none());
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.predicates), [&json!("4")]);
+
+        // Text that does not fit is refused with the owner it belongs to.
+        let mut request = node_find("Thing", &[("via", "out:Joins:Thing"), ("edge.i", "abc")]);
+        assert_eq!(
+            request.type_text_filters(&schema).unwrap_err().to_string(),
+            "constraint violation: predicate field 'i' for link 'Joins' must be int: \
+             expected int value, got 'abc'"
+        );
+    }
+
+    #[test]
+    fn edge_find_filters_are_typed_by_the_link() {
+        let schema = schema();
+        let edge_find = |model: &str, field: &str, value: &str| {
+            EdgeFindRequest::from_adapter_filter_values(
+                model,
+                std::collections::BTreeMap::from([(field.to_string(), json!(value))]),
+            )
+            .unwrap()
+        };
+
+        let mut request = edge_find("Joins", "d>=", "2024-06-01");
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.predicates), [&tagged("date", "2024-06-01")]);
+
+        // A link the schema does not define is left for the service to judge.
+        let mut request = edge_find("Nope", "i", "5");
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(values(&request.predicates), [&json!("5")]);
+
+        let mut request = edge_find("Joins", "i", "abc");
+        assert_eq!(
+            request.type_text_filters(&schema).unwrap_err().to_string(),
+            "constraint violation: predicate field 'i' for link 'Joins' must be int: \
+             expected int value, got 'abc'"
         );
     }
 
