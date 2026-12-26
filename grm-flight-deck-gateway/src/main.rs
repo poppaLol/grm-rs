@@ -38,6 +38,8 @@ const DEFAULT_FOCUS_DEPTH: usize = 2;
 const MAX_FOCUS_DEPTH: usize = 3;
 const DEFAULT_FOCUS_RECORD_CAP: usize = 500;
 const MAX_FOCUS_RECORD_CAP: usize = 2_000;
+// Most links read for one relationship model across one level of a focus.
+const MAX_FOCUS_LEVEL_LINKS: usize = 8_000;
 const DEFAULT_FLIGHT_DECK_ALLOWED_ORIGINS: &str =
     "http://127.0.0.1:8081,http://localhost:8081,http://127.0.0.1:3001,http://localhost:3001";
 
@@ -81,13 +83,14 @@ struct FlightDeckFocusResponse {
     max_depth: usize,
     /// Most records one response holds, after clamping.
     record_cap: usize,
-    /// Whether links arriving at each record were walked as well as links leaving it.
+    /// Whether links arriving at each walked record were read as well as links
+    /// leaving it. A record such a link comes from is shown, never walked from.
     incoming: bool,
     /// True when the record cap stopped the walk: the result is then incomplete.
     truncated: bool,
     /// Distance from the root at which the cap stopped the walk.
     truncated_at_depth: Option<usize>,
-    /// Records within the depth that were reached but not walked from.
+    /// Records within the depth whose links were not all read before the cap.
     unexpanded_records: usize,
     omitted_edges: usize,
     partial_reason: Option<String>,
@@ -709,6 +712,13 @@ impl From<GrpcWorkspaceClientError> for FocusFailure {
     }
 }
 
+/// A path of outgoing relationship models from the root, and the node model
+/// of the records at its end.
+struct FocusPath {
+    steps: Vec<TraversalStepRequest>,
+    end_model: String,
+}
+
 /// One relationship model to walk from records of one node model.
 struct FocusHop {
     edge_model: String,
@@ -749,11 +759,23 @@ fn focus_hops(schema: &RuntimeSchemaListResponse, model: &str, incoming: bool) -
 }
 
 /// Walks outwards from the root record, level by level, by typed requests the
-/// service already answers: `edge.find` by endpoint for the links of one
-/// record, then one traversal `node.find` for the records at their far ends.
-/// Nothing is taken from a snapshot, so the result does not depend on the
-/// snapshot limit. The walk stops at `depth` links or at `record_cap` records,
-/// whichever comes first, and says when the cap was what stopped it.
+/// service already answers. Nothing is taken from a snapshot, so the result
+/// does not depend on the snapshot limit.
+///
+/// A level is fetched whole, not record by record. The service has no "one of
+/// these ids" filter, but a traversal `node.find` from the root along a path
+/// of relationship models reaches every record at the end of that path at
+/// once: asked for its last links (`return=edge`) and then for the records at
+/// their far ends (`return=end`), it answers for the whole level in two
+/// requests. So the number of requests follows the relationship models
+/// touched, not the number of records.
+///
+/// Records reached over a link that arrives at a walked record are shown but
+/// never walked from: walking up to a parent and back down would bring in all
+/// of its other children, which have nothing to do with the focus.
+///
+/// The walk stops at `depth` links or at `record_cap` records, whichever
+/// comes first, and says when the cap was what stopped it.
 async fn collect_focus(
     client: &mut GrpcWorkspaceClient,
     workspace: String,
@@ -795,110 +817,151 @@ async fn collect_focus(
     let mut nodes = BTreeMap::from([(root.id, root)]);
     let mut depths = BTreeMap::from([(request.id, 0usize)]);
     let mut edges: BTreeMap<i64, StoredRel> = BTreeMap::new();
-    let mut frontier = vec![(request.id, request.model.clone())];
+    // Records to walk from: the root, and whatever an outgoing link reaches.
+    let mut walked = BTreeSet::from([request.id]);
+    // Paths of outgoing relationship models from the root that reach this level.
+    let mut paths = vec![FocusPath {
+        steps: Vec::new(),
+        end_model: request.model.clone(),
+    }];
+    let mut level_records = 1;
     let mut truncated_at_depth = None;
     let mut unexpanded_records = 0;
 
     'walk: for level in 0..request.depth {
-        let mut next = Vec::new();
-        for (index, (record_id, model)) in frontier.iter().enumerate() {
-            for hop in focus_hops(&schema, model, request.incoming) {
-                // One more than the cap can hold, so a cut-off link list shows.
-                let (from, to) = match hop.direction {
-                    TraversalDirection::In => (None, Some(*record_id)),
-                    _ => (Some(*record_id), None),
+        let fetches = paths
+            .iter()
+            .flat_map(|path| {
+                focus_hops(&schema, &path.end_model, request.incoming)
+                    .into_iter()
+                    .map(move |hop| (path, hop))
+            })
+            .collect::<Vec<_>>();
+        let mut next_paths = Vec::new();
+        let mut next_records = 0;
+        for (index, (path, hop)) in fetches.iter().enumerate() {
+            let mut steps = path.steps.clone();
+            steps.push(TraversalStepRequest {
+                direction: hop.direction,
+                edge_model: Some(hop.edge_model.clone()),
+                end_model: hop.other_model.clone(),
+            });
+            let outgoing = !matches!(hop.direction, TraversalDirection::In);
+            // The links of this relationship for every record of the level at
+            // once; one more than the bound, so a cut-off link list shows.
+            let found = client
+                .find_node_results(NodeFindRequest {
+                    model: request.model.clone(),
+                    id: Some(request.id),
+                    traversals: steps.clone(),
+                    return_mode: Some(TraversalReturn::Edge),
+                    limit: Some(MAX_FOCUS_LEVEL_LINKS + 1),
+                    ..Default::default()
+                })
+                .await?;
+            service_calls += 1;
+            let links_cut_off = found.edges.len() > MAX_FOCUS_LEVEL_LINKS;
+            let mut unseen = Vec::new();
+            let mut unseen_ids = BTreeSet::new();
+            let mut reaches_new_records = false;
+            for edge in found.edges.into_iter().take(MAX_FOCUS_LEVEL_LINKS) {
+                let (near, far) = if outgoing {
+                    (edge.from, edge.to)
+                } else {
+                    (edge.to, edge.from)
                 };
-                let found = client
-                    .find_edges(EdgeFindRequest {
-                        model: hop.edge_model.clone(),
-                        from,
-                        to,
-                        limit: Some(cap + 1),
+                // A path can pass through records the cap left out.
+                if !nodes.contains_key(&near) {
+                    continue;
+                }
+                if !nodes.contains_key(&far) {
+                    if unseen_ids.insert(far) {
+                        unseen.push(far);
+                    }
+                } else if outgoing && walked.insert(far) {
+                    // Seen before only at the end of an arriving link.
+                    reaches_new_records = true;
+                    next_records += 1;
+                }
+                edges.insert(edge.id, edge);
+            }
+            if !unseen.is_empty() {
+                // The records at the far ends, by the same traversal.
+                let reached = client
+                    .find_nodes(NodeFindRequest {
+                        model: request.model.clone(),
+                        id: Some(request.id),
+                        traversals: steps.clone(),
+                        return_mode: Some(TraversalReturn::End),
+                        limit: Some(MAX_FOCUS_LEVEL_LINKS + 1),
                         ..Default::default()
                     })
                     .await?;
                 service_calls += 1;
-                let links_cut_off = found.edges.len() > cap;
-                let far_end = |edge: &StoredRel| match hop.direction {
-                    TraversalDirection::In => edge.from,
-                    _ => edge.to,
-                };
-                let mut unseen = Vec::new();
-                for edge in found.edges.into_iter().take(cap) {
-                    let other = far_end(&edge);
-                    if !nodes.contains_key(&other) && !unseen.contains(&other) {
-                        unseen.push(other);
+                let mut reached = reached
+                    .nodes
+                    .into_iter()
+                    .map(|node| (node.id, node))
+                    .collect::<BTreeMap<_, _>>();
+                for other in unseen {
+                    if nodes.len() >= cap {
+                        truncated_at_depth = Some(level + 1);
+                        break;
                     }
-                    edges.insert(edge.id, edge);
-                }
-                if !unseen.is_empty() {
-                    // The far ends of those links, in one traversal request.
-                    let reached = client
-                        .find_nodes(NodeFindRequest {
-                            model: model.clone(),
-                            id: Some(*record_id),
-                            traversals: vec![TraversalStepRequest {
-                                direction: hop.direction,
-                                edge_model: Some(hop.edge_model.clone()),
-                                end_model: hop.other_model.clone(),
-                            }],
-                            return_mode: Some(TraversalReturn::End),
-                            limit: Some(cap + 1),
-                            ..Default::default()
-                        })
-                        .await?;
-                    service_calls += 1;
-                    let mut reached = reached
-                        .nodes
-                        .into_iter()
-                        .map(|node| (node.id, node))
-                        .collect::<BTreeMap<_, _>>();
-                    for other in unseen {
-                        if nodes.len() >= cap {
-                            truncated_at_depth = Some(level + 1);
-                            break;
+                    let node = match reached.remove(&other) {
+                        Some(node) => Some(node),
+                        // The traversal answer was itself bounded; ask for the record.
+                        None => {
+                            service_calls += 1;
+                            client
+                                .find_nodes(NodeFindRequest {
+                                    model: hop.other_model.clone(),
+                                    id: Some(other),
+                                    limit: Some(1),
+                                    ..Default::default()
+                                })
+                                .await?
+                                .nodes
+                                .into_iter()
+                                .next()
                         }
-                        let node = match reached.remove(&other) {
-                            Some(node) => Some(node),
-                            // The traversal answer was itself bounded; ask for the record.
-                            None => {
-                                service_calls += 1;
-                                client
-                                    .find_nodes(NodeFindRequest {
-                                        model: hop.other_model.clone(),
-                                        id: Some(other),
-                                        limit: Some(1),
-                                        ..Default::default()
-                                    })
-                                    .await?
-                                    .nodes
-                                    .into_iter()
-                                    .next()
-                            }
-                        };
-                        if let Some(node) = node {
-                            depths.insert(node.id, level + 1);
-                            next.push((node.id, hop.other_model.clone()));
-                            nodes.insert(node.id, node);
+                    };
+                    if let Some(node) = node {
+                        depths.insert(node.id, level + 1);
+                        if outgoing {
+                            walked.insert(node.id);
+                            reaches_new_records = true;
+                            next_records += 1;
                         }
+                        nodes.insert(node.id, node);
                     }
-                }
-                if links_cut_off && truncated_at_depth.is_none() {
-                    truncated_at_depth = Some(level + 1);
-                }
-                if truncated_at_depth.is_some() {
-                    // Records of this level not yet walked from, and, when deeper
-                    // levels were still to come, those reached so far on the next.
-                    unexpanded_records = frontier.len() - index - 1;
-                    if level + 1 < request.depth {
-                        unexpanded_records += next.len();
-                    }
-                    break 'walk;
                 }
             }
+            if outgoing && reaches_new_records {
+                next_paths.push(FocusPath {
+                    steps,
+                    end_model: hop.other_model.clone(),
+                });
+            }
+            if links_cut_off && truncated_at_depth.is_none() {
+                truncated_at_depth = Some(level + 1);
+            }
+            if truncated_at_depth.is_some() {
+                // The records of this level when some of its relationships
+                // were never fetched, and, when deeper levels were still to
+                // come, those queued for the next.
+                if index + 1 < fetches.len() {
+                    unexpanded_records += level_records;
+                }
+                if level + 1 < request.depth {
+                    unexpanded_records += next_records;
+                }
+                break 'walk;
+            }
         }
-        frontier = next;
-        if frontier.is_empty() {
+        paths = next_paths;
+        level_records = next_records;
+        if paths.is_empty() {
             break;
         }
     }

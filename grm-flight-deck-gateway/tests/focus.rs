@@ -18,6 +18,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 
 const SLICES: usize = 12;
 const CRITERIA_PER_SLICE: usize = 2;
+const SMALL_SLICES: usize = 2;
 
 struct Gateway {
     process: Child,
@@ -27,6 +28,8 @@ struct Gateway {
     url: String,
     roadmap: i64,
     other_roadmap: i64,
+    small_roadmap: i64,
+    product: i64,
     slices: Vec<i64>,
     decision: i64,
 }
@@ -65,8 +68,9 @@ async fn edge(workspace: &mut GrpcWorkspaceClient, model: &str, from: i64, to: i
 impl Gateway {
     /// Roadmap -HAS_SLICE-> Slice -HAS_CRITERION-> Criterion -HAS_NOTE-> Note
     /// -HAS_DEEP-> Deep, four links end to end, with one Decision that points
-    /// at the first slice (so it is incoming to that slice) and a second
-    /// roadmap that owns nothing.
+    /// at the first slice (so it is incoming to that slice). One Product owns
+    /// that roadmap and two more: one with nothing under it, and a small one
+    /// with two slices of its own.
     async fn start() -> Self {
         let workspace_root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -86,7 +90,15 @@ impl Gateway {
             GrpcWorkspaceClient::connect(&endpoint, "focus", GrpcWorkspaceMode::Create)
                 .await
                 .unwrap();
-        for model in ["Roadmap", "Slice", "Criterion", "Note", "Deep", "Decision"] {
+        for model in [
+            "Product",
+            "Roadmap",
+            "Slice",
+            "Criterion",
+            "Note",
+            "Deep",
+            "Decision",
+        ] {
             workspace
                 .define_node(DefineNodeRequest {
                     name: model.into(),
@@ -101,6 +113,7 @@ impl Gateway {
                 .unwrap();
         }
         for (name, from, to) in [
+            ("HAS_ROADMAP", "Product", "Roadmap"),
             ("HAS_SLICE", "Roadmap", "Slice"),
             ("HAS_CRITERION", "Slice", "Criterion"),
             ("HAS_NOTE", "Criterion", "Note"),
@@ -144,6 +157,24 @@ impl Gateway {
         }
         let decision = node(&mut workspace, "Decision", "Decision").await;
         edge(&mut workspace, "INFORMS_SLICE", decision, slices[0]).await;
+        let small_roadmap = node(&mut workspace, "Roadmap", "Small roadmap").await;
+        for index in 0..SMALL_SLICES {
+            let slice = node(&mut workspace, "Slice", &format!("Small slice {index}")).await;
+            edge(&mut workspace, "HAS_SLICE", small_roadmap, slice).await;
+            for criterion in 0..CRITERIA_PER_SLICE {
+                let criterion = node(
+                    &mut workspace,
+                    "Criterion",
+                    &format!("Small criterion {index}.{criterion}"),
+                )
+                .await;
+                edge(&mut workspace, "HAS_CRITERION", slice, criterion).await;
+            }
+        }
+        let product = node(&mut workspace, "Product", "Product").await;
+        for owned in [roadmap, other_roadmap, small_roadmap] {
+            edge(&mut workspace, "HAS_ROADMAP", product, owned).await;
+        }
         workspace.close().await.unwrap();
 
         let http_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -169,6 +200,8 @@ impl Gateway {
             url: format!("http://{http_addr}/api/workspaces/focus"),
             roadmap,
             other_roadmap,
+            small_roadmap,
+            product,
             slices,
             decision,
         };
@@ -283,13 +316,14 @@ async fn focus_walks_outgoing_links_to_the_default_depth_whatever_the_snapshot_l
             .as_array()
             .unwrap()
             .len(),
-        5
+        6
     );
 
-    // schema + summary + root, one edge.find for the root's only outgoing
-    // relationship and one traversal for its far ends, then the same pair for
-    // each slice.
-    assert_eq!(response["serviceCalls"], 3 + 2 + 2 * SLICES);
+    // schema + summary + root; the root's only outgoing relationship, links
+    // then records; then the slices' only outgoing relationship, links then
+    // records, for all twelve slices at once. Fetching per record this was
+    // 3 + 2 + 2 * SLICES = 29.
+    assert_eq!(response["serviceCalls"], 7);
 
     // A snapshot bounded below the slice count loses slices; the focus does not.
     let snapshot: Value = gateway
@@ -364,10 +398,9 @@ async fn focus_says_when_the_record_cap_cut_the_result_short() {
     assert_eq!(capped["truncatedAtDepth"], 1);
     assert_eq!(capped["result"]["nodes"].as_array().unwrap().len(), 4);
     assert_eq!(models(&capped), counts(&[("Roadmap", 1), ("Slice", 3)]));
-    // Only links with both ends loaded are returned. The link list was itself
-    // read up to the cap, so one fetched link lost its far end.
+    // Only links with both ends loaded are returned; the rest are counted.
     assert_eq!(capped["result"]["edges"].as_array().unwrap().len(), 3);
-    assert_eq!(capped["omittedEdges"], 1);
+    assert_eq!(capped["omittedEdges"], SLICES - 3);
     // The three slices that were reached were never walked from.
     assert_eq!(capped["unexpandedRecords"], 3);
     let reason = capped["partialReason"].as_str().unwrap();
@@ -504,7 +537,8 @@ async fn focus_walks_incoming_links_only_when_asked() {
         .map(|node| node["id"].as_str().unwrap())
         .collect::<BTreeSet<_>>();
     assert_eq!(ids.len(), both["result"]["nodes"].as_array().unwrap().len());
-    assert_eq!(ids.len(), 1 + SLICES + SLICES * CRITERIA_PER_SLICE + 1);
+    // The decision, and the product that owns the roadmap.
+    assert_eq!(ids.len(), 1 + SLICES + SLICES * CRITERIA_PER_SLICE + 2);
 
     // From the slice itself: its roadmap and its decision arrive, its criteria leave.
     let slice = gateway
@@ -528,4 +562,133 @@ async fn focus_walks_incoming_links_only_when_asked() {
         models(&slice_out),
         counts(&[("Criterion", CRITERIA_PER_SLICE), ("Slice", 1)])
     );
+}
+
+#[tokio::test]
+async fn focus_does_not_walk_from_records_that_only_point_at_the_focus() {
+    let gateway = Gateway::start().await;
+    let root = gateway.roadmap;
+    let product = gateway.product.to_string();
+
+    // The product owns three roadmaps. It points at the focused one, so it is
+    // shown, one link out; walking on from it would bring in its other
+    // roadmaps and their slices, which have nothing to do with the focus.
+    let focus = gateway
+        .focus(&format!("model=Roadmap&id={root}&depth=3&incoming=true"))
+        .await;
+    assert_eq!(focus["truncated"], false);
+    assert_eq!(focus["depths"][&product], 1);
+    assert_eq!(
+        models(&focus),
+        counts(&[
+            ("Criterion", SLICES * CRITERIA_PER_SLICE),
+            ("Decision", 1),
+            ("Note", CRITERIA_PER_SLICE),
+            ("Product", 1),
+            ("Roadmap", 1),
+            ("Slice", SLICES)
+        ])
+    );
+    for other in [gateway.other_roadmap, gateway.small_roadmap] {
+        assert!(
+            !focus["depths"]
+                .as_object()
+                .unwrap()
+                .contains_key(&other.to_string()),
+            "a sibling roadmap was reached through the product"
+        );
+    }
+    // Only the link to the focused roadmap comes with the product.
+    let owned = focus["result"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["model"] == "HAS_ROADMAP")
+        .count();
+    assert_eq!(owned, 1);
+
+    // The same from a slice: its roadmap and its decision are shown, and the
+    // roadmap's other slices are not.
+    let slice = gateway
+        .focus(&format!(
+            "model=Slice&id={}&depth=3&incoming=true",
+            gateway.slices[0]
+        ))
+        .await;
+    assert_eq!(
+        models(&slice),
+        counts(&[
+            ("Criterion", CRITERIA_PER_SLICE),
+            ("Decision", 1),
+            ("Deep", CRITERIA_PER_SLICE),
+            ("Note", CRITERIA_PER_SLICE),
+            ("Roadmap", 1),
+            ("Slice", 1)
+        ])
+    );
+
+    // Walking down is unaffected: from the product, the roadmaps are
+    // children, and their slices follow.
+    let down = gateway
+        .focus(&format!("model=Product&id={product}&depth=2&incoming=true"))
+        .await;
+    assert_eq!(
+        models(&down),
+        counts(&[
+            ("Product", 1),
+            ("Roadmap", 3),
+            ("Slice", SLICES + SMALL_SLICES)
+        ])
+    );
+}
+
+#[tokio::test]
+async fn focus_service_calls_follow_relationships_not_the_number_of_children() {
+    let gateway = Gateway::start().await;
+
+    // Twelve slices or two: the same relationships are read, once per level.
+    let wide = gateway
+        .focus(&format!("model=Roadmap&id={}", gateway.roadmap))
+        .await;
+    let narrow = gateway
+        .focus(&format!("model=Roadmap&id={}", gateway.small_roadmap))
+        .await;
+    assert_eq!(
+        models(&wide),
+        counts(&[
+            ("Criterion", SLICES * CRITERIA_PER_SLICE),
+            ("Roadmap", 1),
+            ("Slice", SLICES)
+        ])
+    );
+    assert_eq!(
+        models(&narrow),
+        counts(&[
+            ("Criterion", SMALL_SLICES * CRITERIA_PER_SLICE),
+            ("Roadmap", 1),
+            ("Slice", SMALL_SLICES)
+        ])
+    );
+    assert_eq!(wide["serviceCalls"], 7);
+    assert_eq!(narrow["serviceCalls"], wide["serviceCalls"]);
+
+    // With arriving links read as well, each level adds one request per
+    // relationship that touches its model, and one more where records are new:
+    // root: HAS_SLICE (2), HAS_ROADMAP in (2); slices: HAS_CRITERION (2),
+    // HAS_SLICE in (1, nothing new), INFORMS_SLICE in (2).
+    let both = gateway
+        .focus(&format!(
+            "model=Roadmap&id={}&incoming=true",
+            gateway.roadmap
+        ))
+        .await;
+    assert_eq!(both["serviceCalls"], 3 + 4 + 5);
+    let both_narrow = gateway
+        .focus(&format!(
+            "model=Roadmap&id={}&incoming=true",
+            gateway.small_roadmap
+        ))
+        .await;
+    // No decision informs the small roadmap's slices, so one request fewer.
+    assert_eq!(both_narrow["serviceCalls"], 3 + 4 + 4);
 }

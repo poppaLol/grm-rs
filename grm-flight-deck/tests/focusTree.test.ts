@@ -31,7 +31,8 @@ const SCHEMA = [
   { model: "HAS_DEEP", fromModel: "Note", toModel: "Deep" },
   { model: "DEPENDS_ON", fromModel: "Slice", toModel: "Slice" },
   { model: "INFORMS", fromModel: "Decision", toModel: "Slice" },
-  { model: "INFORMS_ROADMAP", fromModel: "Decision", toModel: "Roadmap" }
+  { model: "INFORMS_ROADMAP", fromModel: "Decision", toModel: "Roadmap" },
+  { model: "HAS_ROADMAP", fromModel: "Product", toModel: "Roadmap" }
 ];
 
 function graphOf(nodes: FlightDeckNode[], edges: FlightDeckEdge[]): FlightDeckSnapshot {
@@ -184,13 +185,71 @@ test("a record linked from several places is drawn under each, and walked from o
   // Alpha sees Bravo depending on it only because incoming links were walked.
   assert.deepEqual(childIds(alpha, "in:DEPENDS_ON"), ["10"]);
   assert.equal(tree.recordCount, 8);
-  // Alpha under Bravo, Bravo under Alpha, and the decision and Bravo under each other.
-  assert.equal(tree.repeatCount, 4);
+  // Alpha under Bravo, Bravo under Alpha, and the decision again under Bravo. Nothing hangs
+  // off the decision: it points at the roadmap, so it is shown and not walked from.
+  assert.deepEqual(branch(tree.root, "in:INFORMS_ROADMAP").children[0].branches, []);
+  assert.equal(tree.repeatCount, 3);
 
   const outOnly = buildFocusTree(focus())!;
   const alphaOut = branch(outOnly.root, "out:HAS_SLICE").children.find((child) => child.node.id === "11")!;
   assert.ok(!alphaOut.branches.some((entry) => entry.direction === "in"));
   assert.equal(outOnly.root.branches.length, 1);
+});
+
+test("a record that points at the focus is shown but never walked from", () => {
+  // A product owns three roadmaps; the second has a slice of its own.
+  const owned = graphOf(
+    [
+      node("p", "Product", { title: "Product" }),
+      node("1", "Roadmap", { title: "Focused" }),
+      node("2", "Roadmap", { title: "Sibling" }),
+      node("3", "Roadmap", { title: "Other sibling" }),
+      node("10", "Slice", { title: "Slice" }),
+      node("19", "Slice", { title: "Sibling's slice" }),
+      node("50", "Decision", { title: "Decision" }),
+      node("59", "Slice", { title: "Another slice the decision informs" })
+    ],
+    [
+      edge("o1", "HAS_ROADMAP", "p", "1"),
+      edge("o2", "HAS_ROADMAP", "p", "2"),
+      edge("o3", "HAS_ROADMAP", "p", "3"),
+      edge("s1", "HAS_SLICE", "1", "10"),
+      edge("s2", "HAS_SLICE", "2", "19"),
+      edge("d1", "INFORMS", "50", "10"),
+      edge("d2", "INFORMS", "50", "59")
+    ]
+  );
+  const response = focusFromSnapshot(owned, request({ depth: 3, incoming: true }))!;
+  // The product and the decision are there; the siblings, and what hangs off them, are not.
+  assert.deepEqual(ids(response), ["1", "10", "50", "p"]);
+  assert.deepEqual(response.depths, { "1": 0, p: 1, "10": 1, "50": 2 });
+  assert.deepEqual(response.result.edges.map((entry) => entry.id).sort(), ["d1", "o1", "s1"]);
+  const tree = buildFocusTree(response)!;
+  const product = branch(tree.root, "in:HAS_ROADMAP").children[0];
+  assert.equal(product.node.id, "p");
+  assert.equal(product.walked, false);
+  assert.deepEqual(product.branches, []);
+  const slice = branch(tree.root, "out:HAS_SLICE").children[0];
+  assert.equal(slice.walked, true);
+  const decision = branch(slice, "in:INFORMS").children[0];
+  assert.equal(decision.node.id, "50");
+  assert.deepEqual(decision.branches, []);
+  assert.equal(tree.recordCount, 4);
+
+  // The tree draws nothing under an arriving record even when the result holds its links,
+  // as a result from an older gateway would.
+  const everything: FlightDeckFocusResponse = {
+    ...response,
+    depths: Object.fromEntries(owned.nodes.map((entry) => [entry.id, 1])),
+    result: { ...response.result, nodes: owned.nodes, edges: owned.edges }
+  };
+  const guarded = buildFocusTree(everything)!;
+  assert.deepEqual(branch(guarded.root, "in:HAS_ROADMAP").children[0].branches, []);
+  assert.equal(guarded.recordCount, 4);
+
+  // Walking down is unaffected: from the product, every roadmap and its slices.
+  const down = focusFromSnapshot(owned, request({ model: "Product", id: "p", depth: 2, incoming: true }))!;
+  assert.deepEqual(ids(down), ["1", "10", "19", "2", "3", "p"]);
 });
 
 test("records at the depth limit are leaves", () => {
