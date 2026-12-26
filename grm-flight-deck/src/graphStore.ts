@@ -5,9 +5,12 @@ import type {
   ConnectionProfile,
   ConnectionSettings,
   FlightDeckEvent,
+  FlightDeckFocusResponse,
   FlightDeckQueryResponse,
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
+  FocusRequest,
+  FocusState,
   GraphView,
   GraphFilter,
   GraphSelection,
@@ -62,6 +65,8 @@ export interface FlightDeckGraphStoreState {
   visualProjection: FlightDeckVisualProjection | null;
   selection: GraphSelection | null;
   selectedItem: SelectedGraphItem | null;
+  /** The focus view: one record and what hangs off it. Null when the Data view shows the snapshot. */
+  focus: FocusState | null;
   connectionStatus: ConnectionStatusKind;
   status: string;
   statusDetail: string;
@@ -104,6 +109,11 @@ export interface FlightDeckGraphStore {
   loadVisualProjection: (projection: FlightDeckVisualProjection | null) => void;
   markConnectionFailed: (message: string) => void;
   selectGraphItem: (selection: GraphSelection | null) => void;
+  /** Starts a focus fetch: a new record (drilling down keeps a trail back) or the same one again. */
+  openFocus: (request: FocusRequest) => void;
+  loadFocusResult: (response: FlightDeckFocusResponse) => void;
+  failFocus: (message: string) => void;
+  clearFocus: () => void;
   selectWorkspacePanel: (panel: WorkspacePanel) => void;
   setGraphView: (view: GraphView) => void;
   setConnectionDetailsOpen: (open: boolean) => void;
@@ -135,6 +145,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     visualProjection: null,
     selection: null,
     selectedItem: null,
+    focus: null,
     connectionStatus: "idle",
     status: initialProfile ? "Ready for a local service connection." : "Not connected.",
     statusDetail: "",
@@ -260,6 +271,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         ...state,
         connectionStatus: "loading",
         selection: null,
+        focus: null,
         lastError: "",
         status: useFixtureData ? "Loading fixture snapshot..." : "Connecting to service...",
         statusDetail: ""
@@ -293,6 +305,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         visualProjection: null,
         selection: null,
         selectedItem: null,
+        focus: null,
         connectionStatus: "failed",
         lastError: message,
         status: "Connection failed.",
@@ -303,6 +316,53 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     },
     selectGraphItem: (selection) => {
       setState({ ...state, selection });
+    },
+    openFocus: (request) => {
+      const current = state.focus;
+      if (!current) {
+        setState({
+          ...state,
+          focus: { request, trail: [], status: "loading", result: null, error: "", returnSelection: state.selection }
+        });
+        return;
+      }
+      const sameRecord = (a: FocusRequest, b: FocusRequest) => a.model === b.model && a.id === b.id;
+      if (sameRecord(current.request, request)) {
+        // The same focus again (a refresh, or another depth): what is on screen stays until the answer.
+        setState({ ...state, focus: { ...current, request, status: "loading", error: "" } });
+        return;
+      }
+      // Stepping back to a record on the trail shortens it; anything else is a drill-down.
+      const back = current.trail.findIndex((crumb) => sameRecord(crumb.request, request));
+      const root = current.result?.result.nodes.find((node) => node.id === current.result?.root.id);
+      const trail = back >= 0
+        ? current.trail.slice(0, back)
+        : [...current.trail, { request: current.request, label: root?.label ?? `${current.request.model} ${current.request.id}` }];
+      setState({ ...state, focus: { ...current, request, trail, status: "loading", result: null, error: "" } });
+    },
+    loadFocusResult: (response) => {
+      const current = state.focus;
+      if (!current || current.request.model !== response.root.model || current.request.id !== response.root.id) {
+        return;
+      }
+      // The same focus fetched again (a refresh, or other bounds) keeps a selection that is
+      // still part of it. A new focus starts on its own record.
+      const again = current.result !== null;
+      const held = again && (state.selection?.kind === "node" && response.result.nodes.some((node) => node.id === state.selection?.id)
+        || state.selection?.kind === "edge" && response.result.edges.some((edge) => edge.id === state.selection?.id));
+      setState({
+        ...state,
+        focus: { ...current, status: "ready", result: response, error: "" },
+        selection: held ? state.selection : { kind: "node", id: response.root.id }
+      });
+    },
+    failFocus: (message) => {
+      if (!state.focus) return;
+      setState({ ...state, focus: { ...state.focus, status: "failed", error: message } });
+    },
+    clearFocus: () => {
+      if (!state.focus) return;
+      setState({ ...state, focus: null, selection: state.focus.returnSelection });
     },
     selectWorkspacePanel: (panel) => {
       setState({ ...state, activeWorkspacePanel: panel, selection: null });
@@ -391,6 +451,8 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         normalizedSnapshot: normalizeSnapshot(snapshot),
         filter: DEFAULT_GRAPH_FILTER,
         selection: null,
+        // A query result is shown in the graph, so the focus view steps aside.
+        focus: null,
         lastExecutedQuery: context,
         queryStatus: "succeeded",
         queryMessage: response.evidence.label,
@@ -450,6 +512,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         visualProjection: null,
         selection: null,
         selectedItem: null,
+        focus: null,
         lastExecutedQuery: null,
         queryStatus: "idle",
         queryMessage: "",
@@ -492,10 +555,17 @@ export function sanitizeConnectionProfile(profile: ConnectionProfile): Connectio
   };
 }
 
+/** True when the Data view is showing the focus view's own result instead of the snapshot. */
+export function focusIsShown(state: Pick<FlightDeckGraphStoreState, "focus" | "activeWorkspacePanel" | "graphView">): boolean {
+  return state.focus !== null && state.activeWorkspacePanel === "query" && state.graphView === "data";
+}
+
 function deriveState(state: FlightDeckGraphStoreState): FlightDeckGraphStoreState {
   const visibleSnapshot = state.snapshot ? filterSnapshot(state.snapshot, state.filter) : null;
-  const selection = keepSelectionIfVisible(state.selection, visibleSnapshot);
-  const selectedItem = selection ? selectedItemFromSnapshot(selection, visibleSnapshot, state.visualProjection) : null;
+  // The focus view selects among the records it fetched, which the bounded snapshot may not hold.
+  const selectable = focusIsShown(state) && state.focus?.result ? state.focus.result.result : visibleSnapshot;
+  const selection = keepSelectionIfVisible(state.selection, selectable);
+  const selectedItem = selection ? selectedItemFromSnapshot(selection, selectable, state.visualProjection) : null;
   const events = state.snapshot
     ? [
         ...eventsForSnapshot(state.snapshot, visibleSnapshot),
@@ -818,6 +888,7 @@ function disconnectedWorkspace() {
     visualProjection: null,
     selection: null,
     selectedItem: null,
+    focus: null,
     connectionStatus: "idle" as const,
     status: "Not connected.",
     statusDetail: "",

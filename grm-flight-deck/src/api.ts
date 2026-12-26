@@ -1,11 +1,14 @@
-import { fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "./fixtures";
+import { fixtureFocusSnapshot, fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "./fixtures";
+import { focusFromSnapshot } from "./focusTree";
 import type {
   ConnectionSettings,
+  FlightDeckFocusResponse,
   FlightDeckQueryResponse,
   FlightDeckSecurityAuditStatus,
   FlightDeckSecurityStatus,
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
+  FocusRequest,
   GraphFilter,
   JsonValue
 } from "./types";
@@ -133,6 +136,43 @@ export async function executeQueryCommand(
 
   const result = await response.json() as FlightDeckQueryResponse;
   return { ...result, result: { ...result.result, source: "service" } };
+}
+
+/**
+ * Fetches one record and what is linked to it, by traversal from that record. The gateway
+ * bounds the depth and the number of records, and the response says when the cap cut it short.
+ */
+export async function fetchFocus(
+  settings: ConnectionSettings,
+  request: FocusRequest,
+  signal?: AbortSignal
+): Promise<FlightDeckFocusResponse> {
+  if (settings.useFixtureData) {
+    const focus = focusFromSnapshot(fixtureFocusSnapshot, request);
+    if (!focus) {
+      throw new Error(`no ${request.model} record with id ${request.id}`);
+    }
+    const workspace = settings.workspace.trim() || fixtureFocusSnapshot.workspace;
+    return { ...focus, workspace, result: { ...focus.result, workspace } };
+  }
+
+  const encodedWorkspace = encodeURIComponent(settings.workspace.trim());
+  const baseUrl = settings.serviceBaseUrl.trim().replace(/\/$/, "");
+  const query = new URLSearchParams({
+    model: request.model,
+    id: request.id,
+    depth: String(request.depth),
+    incoming: String(request.incoming)
+  });
+  const response = await fetch(`${baseUrl}/api/workspaces/${encodedWorkspace}/focus?${query}`, { signal });
+
+  if (!response.ok) {
+    const diagnostic = await response.text();
+    throw new Error(diagnostic || `focus request failed: HTTP ${response.status}`);
+  }
+
+  const focus = await response.json() as FlightDeckFocusResponse;
+  return { ...focus, result: { ...focus.result, source: "service" } };
 }
 
 export function filterSnapshot(

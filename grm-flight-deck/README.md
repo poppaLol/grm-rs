@@ -90,7 +90,10 @@ The gateway also exposes:
 curl http://127.0.0.1:3001/api/security/status
 curl http://127.0.0.1:3001/api/security/audit/status
 curl 'http://127.0.0.1:3001/api/workspaces/flight-deck-demo/visual-projection?limit=50'
+curl 'http://127.0.0.1:3001/api/workspaces/flight-deck-demo/focus?model=RoadmapItem&id=13&depth=2&incoming=true'
 ```
+
+The focus endpoint is described under [Focus View](#focus-view).
 
 The visual projection endpoint returns generated default labels, color tokens,
 groups, layout hints, and detail-field ordering from runtime schema metadata. It
@@ -180,6 +183,98 @@ advisory view, not inferred domain containment. Rules persist in the existing
 profile/workspace browser overlay; graph data and generated defaults are not
 modified. Nested regions and spatial pinning are deferred.
 
+## Focus View
+
+The focus view starts from one record and shows what hangs off it as a
+branching tree: the record at the left, one branch per relationship model
+under it, the linked records under each branch, and so on outwards. The use it
+was built for is following one roadmap item: its work slices, and under each
+slice its acceptance criteria, estimates, risks, open questions and the
+decisions that inform it. Nothing in it names a model; the branches come from
+the loaded schema's relationship models and the links themselves.
+
+Open it from the Data tab in any of three ways: select a record and choose
+`Focus on this record` in the selection panel, double-click a record in the 2D
+or 3D graph, or enter a model and record id beside the query controls. The
+view replaces the graph until `Clear focus` (or `All records` in the
+breadcrumb), which returns to the graph and the selection that was there.
+
+- **Bounds.** `1`, `2`, `3` choose how many links out from the focused record
+  to show; the default is 2 and the most is 3. `Out` follows only links leaving
+  each record; `Out + in` (the default in the UI) also follows links arriving
+  at it, so a decision that points at a work slice shows under that slice,
+  in a branch marked with a left arrow.
+- **Layout.** A tree drawn in 3D with every box in a fixed place: distance from
+  the focused record runs left to right, and the records of a branch run front
+  to back with the first nearest the camera, as the 3D ordered bands do.
+  Connectors are straight lines on the ground. Records cannot be dragged.
+  `Top` looks straight down for reading; `3D` returns to the angled view.
+- **Order.** Within a branch, records are ordered by the field chosen for
+  their model under Design, Ordered Bands, with that feature's handling
+  (numbers ascending, dates by time, finished records first, parked ones last).
+  Without a choice: a numeric `rank` when the records have one, otherwise
+  status with finished records first, otherwise name. Each branch says which
+  field ordered it. Records with nothing under them wrap four to a row.
+- **Status.** A record with a `status` is coloured by it, using the same
+  grouping and colours as the 3D status floors: the leading words of the free
+  text decide between done, in progress, planned and parked, and anything else
+  is "other status". A record without a status has a neutral slate face. Every
+  record carries a stripe in its model's colour, since the model palette shares
+  hues with the status colours and could not stand in for them.
+- **Repeats.** A record linked from several records in the tree is drawn under
+  each of them, faded and marked with a hooked arrow everywhere but the first;
+  what hangs off it is drawn only at the first.
+- **Drill down.** Select a record in the tree to read its fields in the
+  selection panel, then `Focus on this record` (or double-click it) to make it
+  the root. The breadcrumb keeps the trail back.
+- **Refresh.** The refresh button fetches the same focus again and keeps the
+  camera where it is.
+
+The gateway fetches a focus by traversal from the chosen record, not from the
+snapshot, so it is complete for that record whatever the snapshot limit:
+
+```text
+GET /api/workspaces/<workspace>/focus?model=<NodeModel>&id=<record id>[&depth=1..3][&cap=1..2000][&incoming=true|false]
+```
+
+`depth` defaults to 2 and is clamped to 1..3. `cap` is the most records one
+response holds; it defaults to 500 and is clamped to 1..2000. `incoming`
+defaults to false. The response carries the records and links, the schema, the
+distance of each record from the root, and the bounds that were applied. When
+the cap stops the walk, `truncated` is true, `truncatedAtDepth` says how far
+out it stopped and `partialReason` says so in words; the view shows that
+warning above the tree. An unknown model or an id that is not a whole number
+is a 400, and a record that does not exist is a 404.
+
+One fetch makes one `edge.find` per record walked and relationship model that
+touches that record's model, plus one traversal `node.find` for each of those
+that finds new records. A roadmap item with thirty slices in a schema with many
+relationship models is several hundred small requests, and depth 3 multiplies
+that again, so a wide focus at depth 3 can take seconds.
+
+Limits, plainly:
+
+- It is only as live as the graph. It shows what has been written to the
+  workspace, as of the last fetch or refresh. There are no push updates; an
+  agent's progress appears when the agent writes a status and the view is
+  refreshed.
+- It is bounded: three links out and 2,000 records at most, 500 by default in
+  the UI, and the tree stops drawing at 4,000 boxes. A truncated result fills
+  breadth first, so the records nearest the root arrive first and later
+  branches are the ones cut.
+- It is read-only. Nothing can be edited from it, and the endpoint has no write
+  form.
+- One focus at a time, in 3D only. A browser without WebGL is returned to the
+  graph with a message.
+- The query bar's search and filters apply to the graph, not to the focus
+  tree, and executing a query leaves the focus view to show its result.
+- Records in the tree are picked with a pointer. Keyboard users can reach a
+  record by entering its model and id.
+- In fixture mode the focus walks the fixture snapshot plus a small set of
+  subordinate records (acceptance criteria, effort estimates, risks, open
+  questions and decisions) that the snapshot itself does not load, much as a
+  service focus reaches records a bounded snapshot leaves out.
+
 Explain/Profile panes remain beside Query. For `session.explain ...` and
 `session.profile ...` commands, they show service/runtime evidence returned by
 the typed workspace path. For local snapshot filtering and Schema mode
@@ -245,19 +340,25 @@ mode with the generated projection; container maps appear only after a local
 Design rule configures them, and "Reset to generated defaults" returns there.
 
 Gateway HTTP regression tests use an isolated service and temporary workspace:
-`cargo test -p grm-flight-deck-gateway`.
+`cargo test -p grm-flight-deck-gateway`. They cover the focus endpoint's depth
+bound, record cap and truncation flag, unknown records and models, typed ids,
+and link direction.
 
 ## Browser Regression Tests
 
 Run `npm run test:e2e` from `grm-flight-deck`. Playwright uses local fixtures,
 starts Vite if needed, and reuses an existing dev server. No live datasource
 records are modified. The system Chromium executable defaults to
-`/snap/bin/chromium`; override it with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`.
+`/snap/bin/chromium`; override it with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`. The
+tests use port 8081 and reuse whatever is already serving there; set
+`GRM_FLIGHT_DECK_E2E_PORT` to run them on another port.
 
 Coverage includes node shapes, density, roles and palette; edge styles,
 direction, weights, stroke patterns and label visibility; container presentation
 and collapse; all layout presets on desktop and mobile; layout persistence,
-manual arrangement, Fit, panel toggles, and connection/profile actions. Tests
+manual arrangement, Fit, panel toggles, connection/profile actions, and the
+focus view (entry by id and from a selection, depth and direction, drill-down,
+the breadcrumb trail, refresh, clear, and a missing record). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.
 Failures retain screenshots and traces; `npx playwright show-report` opens the
 HTML report.
@@ -275,6 +376,9 @@ HTML report.
 - Real data is loaded through the read-only local HTTP adapter, which opens a
   GRM service workspace and asks for typed schema, node.find, edge.find,
   explain, and profile requests through the existing gRPC workspace client.
+- The focus view is fed by a read-only gateway endpoint that walks outwards
+  from one record through typed edge.find and node.find requests, bounded by
+  depth and a record cap.
 - The graph filter is a client-side delimiter over a bounded snapshot, not a
   public GRM query language. The Data command bar is a read-only text adapter
   over typed GRM requests.

@@ -34,6 +34,8 @@ interface Graph3DCanvasProps {
   onDimensionChange: (dimension: RenderDimension) => void;
   /** The app's current selection, so it survives a rebuild and a switch from 2D. */
   selection?: GraphSelection | null;
+  /** When set, double-clicking a record opens the focus view on it. */
+  onFocusRecord?: (model: string, id: string) => void;
 }
 
 type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number; fx?: number; fy?: number; fz?: number };
@@ -67,6 +69,8 @@ const FLY_TO_NODE_PX = 16;
 const FREE_GRAVITY = 0.02;
 // Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
 const LINK_PICK_RATIO = 0.0045;
+// Two clicks on a record within this long open the focus view on it.
+const DOUBLE_CLICK_MS = 450;
 // Schema nodes start from the data floor plan, shrunk to schema link lengths.
 const SCHEMA_SEED_SCALE = 0.35;
 
@@ -128,7 +132,8 @@ export default function Graph3DCanvas({
   refreshing = false,
   onOpenDetails,
   onDimensionChange,
-  selection = null
+  selection = null,
+  onFocusRecord
 }: Graph3DCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Graph | null>(null);
@@ -139,8 +144,9 @@ export default function Graph3DCanvas({
   // The selected record itself, so the selection ring can follow it as the layout moves.
   const selectedNodeRef = useRef<ForceNode | null>(null);
   const selectedLinkRef = useRef<string | null>(null);
-  const callbacksRef = useRef({ onSelect, onHover });
-  callbacksRef.current = { onSelect, onHover };
+  const callbacksRef = useRef({ onSelect, onHover, onFocusRecord });
+  callbacksRef.current = { onSelect, onHover, onFocusRecord };
+  const lastClickRef = useRef<{ id: string; time: number } | null>(null);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   // Set by the scene effect: marks a record or link as selected without reporting it back.
@@ -244,6 +250,15 @@ export default function Graph3DCanvas({
         callbacksRef.current.onHover(link?.render ? `${link.render.model}: ${link.render.label}` : null);
       })
       .onNodeClick((node) => {
+        const now = performance.now();
+        const last = lastClickRef.current;
+        lastClickRef.current = { id: node.id, time: now };
+        // Schema cards are models, not records: there is nothing to focus on.
+        if (last && last.id === node.id && now - last.time < DOUBLE_CLICK_MS && node.render.kind !== "schema-model" && callbacksRef.current.onFocusRecord) {
+          lastClickRef.current = null;
+          callbacksRef.current.onFocusRecord(node.render.model, entityIdOfNode(node));
+          return;
+        }
         setSelectedLink(null);
         setSelected(node);
         callbacksRef.current.onSelect({

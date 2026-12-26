@@ -93,6 +93,53 @@ export interface FlightDeckSnapshotCompleteness {
 }
 
 
+/** One focus: a record, how many links to walk out from it, and whether to walk links arriving at each record. */
+export interface FocusRequest {
+  model: string;
+  id: string;
+  depth: number;
+  incoming: boolean;
+}
+
+/** The gateway's answer to a focus fetch: the record and what is within `depth` links of it. */
+export interface FlightDeckFocusResponse {
+  workspace: string;
+  root: { id: string; model: string };
+  /** Links walked, after the gateway's bound. */
+  depth: number;
+  maxDepth: number;
+  recordCap: number;
+  incoming: boolean;
+  /** True when the record cap stopped the walk, so the result is incomplete. */
+  truncated: boolean;
+  truncatedAtDepth?: number | null;
+  unexpandedRecords: number;
+  omittedEdges: number;
+  partialReason?: string | null;
+  serviceCalls: number;
+  /** Record id -> links from the root. */
+  depths: Record<string, number>;
+  result: FlightDeckSnapshot;
+}
+
+/** A record the focus has been on, for the breadcrumb. */
+export interface FocusCrumb {
+  request: FocusRequest;
+  label: string;
+}
+
+export interface FocusState {
+  request: FocusRequest;
+  /** Earlier focuses, oldest first, that drilling down led away from. */
+  trail: FocusCrumb[];
+  status: "loading" | "ready" | "failed";
+  /** The last result fetched; kept on screen while the same focus is fetched again. */
+  result: FlightDeckFocusResponse | null;
+  error: string;
+  /** The selection in the view the focus was opened from, restored when it is cleared. */
+  returnSelection: GraphSelection | null;
+}
+
 export interface FlightDeckVisualProjection {
   workspace: string;
   provenance: FlightDeckVisualProjectionProvenance;

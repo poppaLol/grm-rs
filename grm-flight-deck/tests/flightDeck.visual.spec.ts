@@ -1,7 +1,8 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import type { Core } from "cytoscape";
 import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
-import { fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
+import { fixtureFocusSnapshot, fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
+import { focusFromSnapshot } from "../src/focusTree";
 
 const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 const VISUAL_OVERLAY_STORAGE_KEY = "grm-flight-deck.visual-overlays.v1";
@@ -1362,6 +1363,180 @@ test.describe("flight-deck 3D fallback", () => {
     await expect(graphCanvas(page)).toBeVisible();
     expect(await page.evaluate((key) => localStorage.getItem(key), RENDER_DIMENSION_STORAGE_KEY)).toBe("2d");
     expect(uncaught).toEqual([]);
+  });
+});
+
+test.describe("flight-deck focus view", () => {
+  type FocusBox = { key: string; kind: string; recordId?: string; x: number; y: number; z: number; h: number; repeat: boolean };
+  type FocusHost = HTMLElement & {
+    __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+    __flightDeckFocusLayout: { boxes: FocusBox[] };
+  };
+
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  async function focusById(page: Page, model: string, id: string) {
+    const form = page.getByRole("form", { name: "Focus on a record" });
+    await form.getByLabel("Focus model").selectOption(model);
+    await form.getByLabel("Record id").fill(id);
+    await form.getByRole("button", { name: "Focus" }).click();
+  }
+
+  async function clickRecord(page: Page, recordId: string, clicks = 1) {
+    const canvas = page.getByTestId("focus-3d");
+    // Let the camera finish moving before asking where the box is on screen.
+    await page.waitForTimeout(900);
+    const point = await canvas.evaluate((element, id) => {
+      const host = element as FocusHost;
+      const box = host.__flightDeckFocusLayout.boxes.find((entry) => entry.recordId === id && !entry.repeat)!;
+      const screen = host.__flightDeckFocus.graph2ScreenCoords(box.x, box.y + box.h / 2, box.z);
+      const rect = element.getBoundingClientRect();
+      return { x: rect.left + screen.x, y: rect.top + screen.y };
+    }, recordId);
+    // The 3D view resolves the object under the pointer on its next frame, so hover first.
+    await page.mouse.move(point.x, point.y);
+    await page.waitForTimeout(250);
+    for (let i = 0; i < clicks; i += 1) await page.mouse.click(point.x, point.y);
+  }
+
+  test("focuses on a record by model and id, draws its tree, and bounds it by depth and direction", async ({ page }) => {
+    await focusById(page, "RoadmapItem", "13");
+    const canvas = page.getByTestId("focus-3d");
+    await expect(canvas.locator("canvas").first()).toBeVisible({ timeout: 15_000 });
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+    // The root, its four slices, the product context it belongs to and the decision that
+    // informs it, then everything one more link out.
+    const depthTwo = focusFromSnapshot(fixtureFocusSnapshot, { model: "RoadmapItem", id: "13", depth: 2, incoming: true })!;
+    await expect(canvas).toHaveAttribute("data-record-count", String(depthTwo.result.nodes.length));
+    expect(depthTwo.result.nodes.some((node) => node.model === "AcceptanceCriterion")).toBe(true);
+    // The 2D graph is replaced, not drawn underneath.
+    await expect(page.locator(".graph-canvas")).toHaveCount(1);
+
+    // The focused record is selected, so its fields are in the selection panel.
+    const selection = page.getByRole("complementary", { name: "Selection", exact: true });
+    await expect(selection.getByRole("heading", { name: "Build the GRM flight-deck" })).toBeVisible();
+    await expect(selection.getByText("The focus view is on this record.")).toBeVisible();
+    await expect(canvas).toHaveAttribute("data-selected-node", "13");
+    const crumbs = page.getByRole("navigation", { name: "Focus path" });
+    await expect(crumbs.locator("[aria-current=location]")).toHaveText("Build the GRM flight-deck");
+    await expect(page.locator(".focus-summary")).toContainText("within 2 links, links out and in");
+    await expect(page.locator(".focus-truncated")).toHaveCount(0);
+
+    // Boxes are painted: status colours on a dark ground.
+    await page.waitForTimeout(900);
+    const painted = await canvas.evaluate((element) => {
+      const webgl = element.querySelector("canvas") as HTMLCanvasElement;
+      const copy = document.createElement("canvas");
+      copy.width = webgl.width;
+      copy.height = webgl.height;
+      const context = copy.getContext("2d")!;
+      context.drawImage(webgl, 0, 0);
+      const pixels = context.getImageData(0, 0, copy.width, copy.height).data;
+      let count = 0;
+      for (let offset = 0; offset < pixels.length; offset += 4) {
+        if (Math.abs(pixels[offset] - 10) + Math.abs(pixels[offset + 1] - 13) + Math.abs(pixels[offset + 2] - 14) > 24) count += 1;
+      }
+      return count;
+    });
+    expect(painted).toBeGreaterThan(500);
+
+    const depth = page.getByRole("group", { name: "Links out from the focused record" });
+    await expect(depth.getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+    await depth.getByRole("button", { name: "1" }).click();
+    await expect(canvas).toHaveAttribute("data-record-count", "7");
+    await expect(depth.getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "true");
+    // Links out only: the product context and the decision, which point at the roadmap item, go.
+    await page.getByRole("group", { name: "Link directions" }).getByRole("button", { name: "Out", exact: true }).click();
+    await expect(canvas).toHaveAttribute("data-record-count", "5");
+    await depth.getByRole("button", { name: "3" }).click();
+    const depthThree = focusFromSnapshot(fixtureFocusSnapshot, { model: "RoadmapItem", id: "13", depth: 3, incoming: false })!;
+    await expect(canvas).toHaveAttribute("data-record-count", String(depthThree.result.nodes.length));
+    await expect(crumbs.locator("[aria-current=location]")).toHaveText("Build the GRM flight-deck");
+  });
+
+  test("drills down from a selected record, steps back along the trail, refreshes and clears", async ({ page }) => {
+    await focusById(page, "RoadmapItem", "13");
+    const canvas = page.getByTestId("focus-3d");
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+
+    // Click a work slice: the selection panel shows it, with a control to focus on it.
+    await clickRecord(page, "568");
+    const selection = page.getByRole("complementary", { name: "Selection", exact: true });
+    await expect(selection.getByRole("heading", { name: "Design graph regions and local visual overlays" })).toBeVisible();
+    await expect(canvas).toHaveAttribute("data-selected-node", "568");
+    await selection.getByRole("button", { name: "Focus on this record" }).click();
+    await expect(canvas).toHaveAttribute("data-focus-root", "WorkSlice:568");
+    const crumbs = page.getByRole("navigation", { name: "Focus path" });
+    await expect(crumbs.locator("[aria-current=location]")).toHaveText("Design graph regions and local visual overlays");
+    await expect(crumbs.getByRole("button", { name: "Build the GRM flight-deck" })).toBeVisible();
+    // The slice's decisions point at it, so they are in the tree; a record not in the bounded
+    // snapshot can still be selected and read.
+    await clickRecord(page, "951");
+    await expect(selection.getByRole("heading", { name: "Review designs with a real delivery workspace" })).toBeVisible();
+    await expect(selection.locator(".kind")).toContainText("Decision");
+
+    // Double-clicking a record focuses on it too.
+    await clickRecord(page, "951", 2);
+    await expect(canvas).toHaveAttribute("data-focus-root", "Decision:951");
+    await expect(crumbs.getByRole("button")).toHaveCount(3);
+
+    // Back along the trail to the roadmap item.
+    await crumbs.getByRole("button", { name: "Build the GRM flight-deck" }).click();
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+    await expect(crumbs.getByRole("button")).toHaveCount(1);
+
+    // Refresh fetches the same focus again.
+    await page.getByRole("button", { name: "Refresh focus" }).click();
+    await expect(page.getByText("Focus refreshed")).toBeVisible();
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+
+    await page.getByRole("button", { name: "Clear focus" }).click();
+    await expect(page.getByTestId("focus-3d")).toHaveCount(0);
+    await expect(graphCanvas(page)).toBeVisible();
+    expect((await renderedGraph(page)).nodes).toHaveLength(fixtureSnapshot.nodes.length);
+  });
+
+  test("focuses from the selection panel of the graph, and returns to that selection", async ({ page }) => {
+    await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById("14").emit("tap");
+    });
+    const selection = page.getByRole("complementary", { name: "Selection", exact: true });
+    await expect(selection.getByRole("heading", { name: "Deliver a secure typed API" })).toBeVisible();
+    await selection.getByRole("button", { name: "Focus on this record" }).click();
+    const canvas = page.getByTestId("focus-3d");
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+    await expect(page.locator(".focus-summary")).toContainText("links out and in");
+
+    await page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "All records" }).click();
+    await expect(page.getByTestId("focus-3d")).toHaveCount(0);
+    await expect(selection.getByRole("heading", { name: "Deliver a secure typed API" })).toBeVisible();
+
+    // Schema models are not records: no focus control there.
+    await openSchemaMode(page);
+    await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.nodes().first().emit("tap");
+    });
+    await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Focus on this record" })).toHaveCount(0);
+  });
+
+  test("a record that does not exist is reported, and the view can be left", async ({ page }) => {
+    await focusById(page, "RoadmapItem", "9999");
+    await expect(page.getByRole("alert").filter({ hasText: "Could not focus on RoadmapItem 9999: no RoadmapItem record with id 9999" })).toBeVisible();
+    await page.locator(".focus-error").getByRole("button", { name: "Clear focus" }).click();
+    await expect(page.getByTestId("focus-3d")).toHaveCount(0);
+    await expect(graphCanvas(page)).toBeVisible();
   });
 });
 

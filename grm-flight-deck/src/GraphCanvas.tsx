@@ -27,6 +27,8 @@ interface GraphCanvasProps {
   onOpenDetails?: () => void;
   /** When set, the toolbar offers a 2D/3D switch. */
   onDimensionChange?: (dimension: RenderDimension) => void;
+  /** When set, double-clicking a record opens the focus view on it. */
+  onFocusRecord?: (model: string, id: string) => void;
 }
 
 type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
@@ -47,9 +49,13 @@ export function GraphCanvas({
   refreshing = false,
   onLayoutStyleChange,
   onOpenDetails,
-  onDimensionChange
+  onDimensionChange,
+  onFocusRecord
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // Read when the double-click happens, so a new callback does not rebuild the graph.
+  const onFocusRecordRef = useRef(onFocusRecord);
+  onFocusRecordRef.current = onFocusRecord;
   const reticuleRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Core | null>(null);
   const manualPositionsRef = useRef<{ snapshot: FlightDeckSnapshot; graphView: GraphView; positions: Record<string, cytoscape.Position> } | null>(null);
@@ -397,6 +403,13 @@ export function GraphCanvas({
           props: data.props ?? {}
         });
         window.requestAnimationFrame(updateReticule);
+      });
+
+      graph.on("dbltap", "node", (event) => {
+        const data = event.target.data();
+        const id = String(data.anchorId ?? data.id);
+        // Schema cards are models, not records: there is nothing to focus on.
+        if (!id.startsWith("schema-node:")) onFocusRecordRef.current?.(data.model, id);
       });
 
       graph.on("tap", "edge", (event) => {
