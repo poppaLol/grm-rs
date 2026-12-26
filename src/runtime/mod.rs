@@ -80,5 +80,5 @@ pub use value::{
     PrimitiveKind, compare_typed_value_order, compare_typed_values, parse_typed_value,
     typed_json_object, typed_value_kind, typed_value_payload, validate_value_for_kind,
 };
-pub use value_typing::{FieldOwner, split_filter_key};
+pub use value_typing::{FieldOwner, NodeFindModels, split_filter_key};
 pub use workspace::Workspace;

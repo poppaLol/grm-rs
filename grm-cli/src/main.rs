@@ -17,9 +17,9 @@ use grm_rs::runtime::{
 };
 use grm_rs::{
     CliSession, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
-    ExplainRequest, FieldOwner, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest,
+    ExplainRequest, NodeCreateRequest, NodeDeleteRequest, NodeFindModels, NodeFindRequest,
     NodeUpdateRequest, ProfileRequest, QueryRequest, QueryTerm, RuntimeNodeModel, RuntimeRelModel,
-    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection, TraversalReturn,
+    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalReturn,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
@@ -1085,7 +1085,7 @@ impl<'a> ServiceCliSession<'a> {
             && request.end_predicates.is_empty()
             && request.edge_predicates.is_empty());
         if has_predicates && let Some(schema) = self.schema_for_typing().await {
-            type_node_find_predicates(&mut request, schema)?;
+            request.type_text_filters(schema)?;
         }
         Ok(request)
     }
@@ -1104,7 +1104,7 @@ impl<'a> ServiceCliSession<'a> {
             return Ok(request);
         }
         match self.schema_for_typing().await {
-            Some(schema) => type_edge_find_predicates(&mut request, schema)?,
+            Some(schema) => request.type_text_filters(schema)?,
             // Without the schema, keep the earlier guess from the text alone so
             // int, float and bool filters go on working for such a principal.
             None => {
@@ -1510,7 +1510,7 @@ fn node_find_returns(
     request: &NodeFindRequest,
     schema: Option<&RuntimeSchemaListResponse>,
 ) -> FindReturns {
-    let models = schema.and_then(|schema| node_find_models(request, schema));
+    let models = schema.and_then(|schema| NodeFindModels::resolve(request, schema));
     if request.traversals.is_empty() || request.return_mode == Some(TraversalReturn::Root) {
         return FindReturns::Nodes(models.map(|models| RowShape::from(models.root)));
     }
@@ -1625,114 +1625,13 @@ fn guessed_values(values: BTreeMap<String, String>) -> BTreeMap<String, Value> {
 }
 
 /// Turns `edge.find` terms into the adapter filter map. Values stay as the text the
-/// user typed; `type_edge_find_predicates` then types property filters from the
+/// user typed; `EdgeFindRequest::type_text_filters` then types property filters from the
 /// schema.
 fn terms_to_json_filters(terms: Vec<grm_rs::QueryTerm>) -> BTreeMap<String, Value> {
     terms
         .into_iter()
         .map(|term| (term.key, Value::String(term.value)))
         .collect()
-}
-
-/// Types the lexical filter values of a service-mode `node.find` from the declared
-/// field types, as the local session does, so the service receives canonical typed
-/// values. Root filters use the root model, `end.` filters the last traversal step's
-/// end model, and `edge.`/`rel.` filters its link model.
-///
-/// Models, links and fields the schema does not know are left as text so the
-/// service reports them.
-fn type_node_find_predicates(
-    request: &mut NodeFindRequest,
-    schema: &RuntimeSchemaListResponse,
-) -> grm_rs::Result<()> {
-    let Some(models) = node_find_models(request, schema) else {
-        return Ok(());
-    };
-    let root = models.root;
-    FieldOwner::model(root).type_text_filters(&mut request.predicates)?;
-    let Some(end) = models.end else {
-        return Ok(());
-    };
-    FieldOwner::model(end).type_text_filters(&mut request.end_predicates)?;
-    if let Some(link) = models.last_link {
-        FieldOwner::link(link).type_text_filters(&mut request.edge_predicates)?;
-    }
-    Ok(())
-}
-
-/// The models a `node.find` names, as the schema defines them: its root model
-/// and, when it traverses and every step's end model is known, the last step's
-/// end model and link.
-struct NodeFindModels<'a> {
-    root: &'a RuntimeNodeModel,
-    end: Option<&'a RuntimeNodeModel>,
-    last_link: Option<&'a RuntimeRelModel>,
-}
-
-/// `None` when the schema does not define the root model.
-fn node_find_models<'a>(
-    request: &NodeFindRequest,
-    schema: &'a RuntimeSchemaListResponse,
-) -> Option<NodeFindModels<'a>> {
-    let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
-    let root = node_model(&request.model)?;
-    let mut models = NodeFindModels {
-        root,
-        end: None,
-        last_link: None,
-    };
-    let mut current = root;
-    let mut last_link = None;
-    for step in &request.traversals {
-        let Some(end) = node_model(&step.end_model) else {
-            return Some(models);
-        };
-        last_link = match &step.edge_model {
-            Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
-            None => sole_link_between(schema, &current.name, &end.name, step.direction),
-        };
-        current = end;
-    }
-    if !request.traversals.is_empty() {
-        models.end = Some(current);
-        models.last_link = last_link;
-    }
-    Some(models)
-}
-
-/// Types the lexical filter values of a service-mode `edge.find`; see
-/// `type_node_find_predicates`.
-fn type_edge_find_predicates(
-    request: &mut EdgeFindRequest,
-    schema: &RuntimeSchemaListResponse,
-) -> grm_rs::Result<()> {
-    if let Some(link) = schema
-        .edge_models
-        .iter()
-        .find(|model| model.name == request.model)
-    {
-        FieldOwner::link(link).type_text_filters(&mut request.predicates)?;
-    }
-    Ok(())
-}
-
-/// The link a `via=<dir>:*:<End>` step resolves to: the only link joining the two
-/// models in that direction. Anything else is left for the service to report.
-fn sole_link_between<'a>(
-    schema: &'a RuntimeSchemaListResponse,
-    start: &str,
-    end: &str,
-    direction: TraversalDirection,
-) -> Option<&'a RuntimeRelModel> {
-    let forward = |link: &RuntimeRelModel| link.from_model == start && link.to_model == end;
-    let backward = |link: &RuntimeRelModel| link.to_model == start && link.from_model == end;
-    let mut links = schema.edge_models.iter().filter(|link| match direction {
-        TraversalDirection::Out => forward(link),
-        TraversalDirection::In => backward(link),
-        TraversalDirection::Both => forward(link) || backward(link),
-    });
-    let link = links.next()?;
-    links.next().is_none().then_some(link)
 }
 
 fn parse_scalar(raw: &str) -> Value {
