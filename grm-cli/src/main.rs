@@ -17,10 +17,9 @@ use grm_rs::runtime::{
 };
 use grm_rs::{
     CliSession, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
-    ExplainRequest, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest,
-    ProfileRequest, PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel,
-    RuntimeRelModel, RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection,
-    TraversalReturn,
+    ExplainRequest, FieldOwner, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest,
+    NodeUpdateRequest, ProfileRequest, QueryRequest, QueryTerm, RuntimeNodeModel, RuntimeRelModel,
+    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalDirection, TraversalReturn,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
@@ -1650,18 +1649,13 @@ fn type_node_find_predicates(
         return Ok(());
     };
     let root = models.root;
-    type_lexical_predicates(&mut request.predicates, &root.fields, "model", &root.name)?;
+    FieldOwner::model(root).type_text_filters(&mut request.predicates)?;
     let Some(end) = models.end else {
         return Ok(());
     };
-    type_lexical_predicates(&mut request.end_predicates, &end.fields, "model", &end.name)?;
+    FieldOwner::model(end).type_text_filters(&mut request.end_predicates)?;
     if let Some(link) = models.last_link {
-        type_lexical_predicates(
-            &mut request.edge_predicates,
-            &link.fields,
-            "link",
-            &link.name,
-        )?;
+        FieldOwner::link(link).type_text_filters(&mut request.edge_predicates)?;
     }
     Ok(())
 }
@@ -1717,7 +1711,7 @@ fn type_edge_find_predicates(
         .iter()
         .find(|model| model.name == request.model)
     {
-        type_lexical_predicates(&mut request.predicates, &link.fields, "link", &link.name)?;
+        FieldOwner::link(link).type_text_filters(&mut request.predicates)?;
     }
     Ok(())
 }
@@ -1739,27 +1733,6 @@ fn sole_link_between<'a>(
     });
     let link = links.next()?;
     links.next().is_none().then_some(link)
-}
-
-/// Parses each filter value still held as text with its field's declared type,
-/// through the same `parse_typed_value` rules the local session applies. Id fields
-/// are not declared fields, so they pass through for the service to parse.
-fn type_lexical_predicates(
-    predicates: &mut [PropertyPredicate],
-    fields: &[RuntimeField],
-    owner_kind: &str,
-    owner_name: &str,
-) -> grm_rs::Result<()> {
-    for predicate in predicates {
-        let Value::String(raw) = &predicate.value else {
-            continue;
-        };
-        let Some(field) = fields.iter().find(|field| field.name == predicate.field) else {
-            continue;
-        };
-        predicate.value = field.parse_text(raw, "predicate field", owner_kind, owner_name)?;
-    }
-    Ok(())
 }
 
 fn parse_scalar(raw: &str) -> Value {

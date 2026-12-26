@@ -21,6 +21,7 @@ use super::command_input::{
 };
 use super::format_migration::{MigrationOperator, StorageCounts, WorkspaceCreateOptions};
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
+use super::value_typing::{FieldOwner, split_filter_key};
 use super::{DurabilityFormat, DurableOperation};
 use crate::backend::{
     AccessPath, ExecutionPlan, GraphStore, PlanStep, PlanStepKind, PlannerStepMetadata,
@@ -2567,25 +2568,7 @@ impl SessionState {
         predicates: &[SessionPredicate],
         model: &RuntimeNodeModel,
     ) -> Result<Vec<(String, CompareOp, Value)>> {
-        let mut parsed = Vec::new();
-        for predicate in predicates {
-            let Some(field) = model.field(&predicate.field) else {
-                return Err(crate::GrmError::Constraint(format!(
-                    "unknown field '{}' for model '{}'",
-                    predicate.field, model.name
-                )));
-            };
-
-            let value = predicate_value(
-                &predicate.value,
-                field.value_type,
-                &predicate.field,
-                "model",
-                &model.name,
-            )?;
-            parsed.push((predicate.field.clone(), predicate.op, value));
-        }
-        Ok(parsed)
+        typed_filters(FieldOwner::model(model), predicates)
     }
 
     fn parse_rel_predicates(
@@ -2593,25 +2576,7 @@ impl SessionState {
         predicates: &[SessionPredicate],
         model: &RuntimeRelModel,
     ) -> Result<Vec<(String, CompareOp, Value)>> {
-        let mut parsed = Vec::new();
-        for predicate in predicates {
-            let Some(field) = model.field(&predicate.field) else {
-                return Err(crate::GrmError::Constraint(format!(
-                    "unknown field '{}' for link '{}'",
-                    predicate.field, model.name
-                )));
-            };
-
-            let value = predicate_value(
-                &predicate.value,
-                field.value_type,
-                &predicate.field,
-                "link",
-                &model.name,
-            )?;
-            parsed.push((predicate.field.clone(), predicate.op, value));
-        }
-        Ok(parsed)
+        typed_filters(FieldOwner::link(model), predicates)
     }
 
     fn parse_node_find_query(
@@ -6259,10 +6224,10 @@ fn parse_node_find_terms(
             }
             _ if raw_key.starts_with("end.") => {
                 let inner = raw_key.trim_start_matches("end.");
-                let (field, op) = split_predicate_key(inner)?;
+                let (field, op) = split_filter_key(inner);
                 query.end_predicates.push(SessionPredicate {
                     field: field.to_string(),
-                    op,
+                    op: op.into(),
                     value: SessionPredicateValue::Lexical(raw_value.to_string()),
                 });
             }
@@ -6271,15 +6236,15 @@ fn parse_node_find_terms(
                     .strip_prefix("edge.")
                     .or_else(|| raw_key.strip_prefix("rel."))
                     .unwrap_or(raw_key);
-                let (field, op) = split_predicate_key(inner)?;
+                let (field, op) = split_filter_key(inner);
                 query.edge_predicates.push(SessionPredicate {
                     field: field.to_string(),
-                    op,
+                    op: op.into(),
                     value: SessionPredicateValue::Lexical(raw_value.to_string()),
                 });
             }
             _ => {
-                let (field, op) = split_predicate_key(raw_key)?;
+                let (field, op) = split_filter_key(raw_key);
                 if field == "id" || field == model.id_field_name {
                     return Err(crate::GrmError::Constraint(format!(
                         "backend id filter '{field}' only supports '='"
@@ -6287,7 +6252,7 @@ fn parse_node_find_terms(
                 }
                 query.predicates.push(SessionPredicate {
                     field: field.to_string(),
-                    op,
+                    op: op.into(),
                     value: SessionPredicateValue::Lexical(raw_value.to_string()),
                 });
             }
@@ -6327,7 +6292,7 @@ fn parse_edge_find_query(
                 query.id_filter = Some(parse_backend_id(raw_value, rel_id_type, key)?);
             }
             _ => {
-                let (field, op) = split_predicate_key(raw_key)?;
+                let (field, op) = split_filter_key(raw_key);
                 if field == "id" || field == model.id_field_name || field == "from" || field == "to"
                 {
                     return Err(crate::GrmError::Constraint(format!(
@@ -6336,41 +6301,13 @@ fn parse_edge_find_query(
                 }
                 query.predicates.push(SessionPredicate {
                     field: field.to_string(),
-                    op,
+                    op: op.into(),
                     value: SessionPredicateValue::Lexical(raw_value.clone()),
                 });
             }
         }
     }
     Ok(query)
-}
-
-fn split_predicate_key(raw_key: &str) -> Result<(&str, CompareOp)> {
-    for (suffix, op) in [
-        ("!", "Ne"),
-        (">=", "Ge"),
-        ("<=", "Le"),
-        (">", "Gt"),
-        ("<", "Lt"),
-        ("~", "Contains"),
-    ] {
-        if let Some(field) = raw_key.strip_suffix(suffix) {
-            if field.is_empty() {
-                break;
-            }
-            let op = match op {
-                "Ne" => CompareOp::Ne,
-                "Ge" => CompareOp::Ge,
-                "Le" => CompareOp::Le,
-                "Gt" => CompareOp::Gt,
-                "Lt" => CompareOp::Lt,
-                _ => CompareOp::Contains,
-            };
-            return Ok((field, op));
-        }
-    }
-
-    Ok((raw_key, CompareOp::Eq))
 }
 
 fn parse_order_term(raw: &str) -> Result<Vec<SessionOrder>> {
@@ -6435,30 +6372,27 @@ fn session_predicate(predicate: &PropertyPredicate) -> SessionPredicate {
     }
 }
 
-fn predicate_value(
-    value: &SessionPredicateValue,
-    value_type: RuntimeValueType,
-    field: &str,
-    model_kind: &str,
-    model_name: &str,
-) -> Result<Value> {
-    match value {
-        SessionPredicateValue::Lexical(raw) => RuntimeField {
-            name: field.to_string(),
-            value_type,
-            required: false,
-        }
-        .parse_text(raw, "predicate field", model_kind, model_name),
-        SessionPredicateValue::Typed(value)
-            if validate_value_for_kind(value_type.into(), value) =>
-        {
-            Ok(value.clone())
-        }
-        SessionPredicateValue::Typed(_) => Err(crate::GrmError::Constraint(format!(
-            "predicate field '{field}' for {model_kind} '{model_name}' must be {}",
-            value_type.keyword()
-        ))),
-    }
+/// Types the filters of a find against the fields of the model or link they
+/// apply to: text as the user gave it is parsed, and a value that arrived
+/// typed is checked.
+fn typed_filters(
+    owner: FieldOwner<'_>,
+    predicates: &[SessionPredicate],
+) -> Result<Vec<(String, CompareOp, Value)>> {
+    predicates
+        .iter()
+        .map(|predicate| {
+            let value = match &predicate.value {
+                SessionPredicateValue::Lexical(raw) => {
+                    owner.type_filter_text(&predicate.field, raw)?
+                }
+                SessionPredicateValue::Typed(value) => {
+                    owner.check_filter_value(&predicate.field, value)?
+                }
+            };
+            Ok((predicate.field.clone(), predicate.op, value))
+        })
+        .collect()
 }
 
 fn session_sort_direction(direction: OrderDirection) -> SortDirection {

@@ -14,11 +14,10 @@ use grm_rs::{
     EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
     ExplainRequest, FieldSpec, FieldValueType, GraphClient, KernelValue, MigrationOperator,
     Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
-    NodeUpdateRequest, OrderDirection, OrderSpec, PredicateOp, ProfileRequest, PropertyPredicate,
-    QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
-    RuntimeResponse, RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState,
-    StoredNode, StoredRel, TraversalDirection, TraversalReturn, TraversalStepRequest,
-    WorkspaceCreateOptions,
+    NodeUpdateRequest, OrderDirection, OrderSpec, ProfileRequest, PropertyPredicate, QueryRequest,
+    QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
+    RuntimeValueType, SessionBatchParams, SessionFindResult, SessionState, StoredNode, StoredRel,
+    TraversalDirection, TraversalReturn, TraversalStepRequest, WorkspaceCreateOptions,
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
@@ -1741,7 +1740,7 @@ fn collect_filter_predicates(
         let raw_key = key
             .extract::<String>()
             .map_err(|_| PyTypeError::new_err("mapping keys must be strings"))?;
-        let (field, op) = split_python_predicate_key(&raw_key)?;
+        let (field, op) = grm_rs::split_filter_key(&raw_key);
         predicates.push(PropertyPredicate {
             field: field.to_string(),
             op,
@@ -1783,24 +1782,6 @@ fn collect_via_steps(via: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<TraversalSt
     }
 
     Ok(steps)
-}
-
-fn split_python_predicate_key(raw_key: &str) -> PyResult<(&str, PredicateOp)> {
-    for (suffix, op) in [
-        ("!", PredicateOp::Ne),
-        (">=", PredicateOp::Ge),
-        ("<=", PredicateOp::Le),
-        (">", PredicateOp::Gt),
-        ("<", PredicateOp::Lt),
-        ("~", PredicateOp::Contains),
-    ] {
-        if let Some(field) = raw_key.strip_suffix(suffix) {
-            if !field.is_empty() {
-                return Ok((field, op));
-            }
-        }
-    }
-    Ok((raw_key, PredicateOp::Eq))
 }
 
 fn parse_python_direction(raw: &str) -> PyResult<TraversalDirection> {

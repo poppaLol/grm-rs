@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::batch::{SessionBatchOp, SessionBatchParams, SessionBatchResponse};
 use super::parser::QueryTerm;
+use super::value_typing::split_filter_key;
 use crate::{
     CompareOp, DurableOperation, GrmError, Result, RuntimeField, RuntimeNodeModel, RuntimeRelModel,
     RuntimeValueType, StoredNode, StoredRel,
@@ -366,7 +367,7 @@ impl EdgeFindRequest {
                 "from" => request.from = Some(parse_i64_value(&raw_value, "from")?),
                 "to" => request.to = Some(parse_i64_value(&raw_value, "to")?),
                 _ => {
-                    let (field, op) = split_filter_key(&raw_key)?;
+                    let (field, op) = split_filter_key(&raw_key);
                     if field == "id" || field == "from" || field == "to" {
                         return Err(GrmError::Constraint(format!(
                             "special filter '{field}' only supports '='"
@@ -571,26 +572,6 @@ fn default_batch_response() -> SessionBatchResponse {
     SessionBatchResponse::Summary
 }
 
-fn split_filter_key(raw_key: &str) -> Result<(&str, PredicateOp)> {
-    for (suffix, op) in [
-        ("!", PredicateOp::Ne),
-        (">=", PredicateOp::Ge),
-        ("<=", PredicateOp::Le),
-        (">", PredicateOp::Gt),
-        ("<", PredicateOp::Lt),
-        ("~", PredicateOp::Contains),
-    ] {
-        if let Some(field) = raw_key.strip_suffix(suffix) {
-            if field.is_empty() {
-                break;
-            }
-            return Ok((field, op));
-        }
-    }
-
-    Ok((raw_key, PredicateOp::Eq))
-}
-
 fn parse_order_value(raw: &str) -> Result<Vec<OrderSpec>> {
     let mut order = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -638,7 +619,7 @@ fn push_node_find_adapter_value(
         "return" => request.return_mode = Some(parse_traversal_return_value(&raw_value)?),
         _ if raw_key.starts_with("end.") => {
             let inner = raw_key.trim_start_matches("end.");
-            let (field, op) = split_filter_key(inner)?;
+            let (field, op) = split_filter_key(inner);
             request.end_predicates.push(PropertyPredicate {
                 field: field.to_string(),
                 op,
@@ -650,7 +631,7 @@ fn push_node_find_adapter_value(
                 .strip_prefix("edge.")
                 .or_else(|| raw_key.strip_prefix("rel."))
                 .unwrap_or(raw_key.as_str());
-            let (field, op) = split_filter_key(inner)?;
+            let (field, op) = split_filter_key(inner);
             request.edge_predicates.push(PropertyPredicate {
                 field: field.to_string(),
                 op,
@@ -658,7 +639,7 @@ fn push_node_find_adapter_value(
             });
         }
         _ => {
-            let (field, op) = split_filter_key(&raw_key)?;
+            let (field, op) = split_filter_key(&raw_key);
             if field == "id" {
                 return Err(GrmError::Constraint(
                     "backend id filter 'id' only supports '='".into(),
