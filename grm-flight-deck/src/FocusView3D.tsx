@@ -84,7 +84,7 @@ export default function FocusView3D({
   focusRef.current = focus;
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
-  const [angle, setAngle] = useState<ViewAngle>("3d");
+  const [angle, setAngle] = useState<ViewAngle>("top");
   const angleRef = useRef(angle);
   angleRef.current = angle;
   // The camera is framed afresh for a new focus or new bounds, and left alone on a refresh.
