@@ -1,5 +1,10 @@
 name: Publish Docker Image
 
+# Publishes three images from the root Dockerfile, all with the same tags:
+#   lauriebart/grm      service (default target)
+#   lauriebart/grm-mcp  MCP server (target grm-mcp-runtime)
+#   lauriebart/grm-cli  grm CLI (target grm-cli-runtime)
+
 on:
   push:
     branches:
@@ -16,12 +21,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE_NAME: lauriebart/grm
+  IMAGE_NAMESPACE: lauriebart
 
 jobs:
-  # Each platform builds and smoke-tests on a native runner, then pushes an
-  # untagged image by digest. The merge job joins the digests under the
-  # published tags as one multi-platform image.
+  # Each platform builds and smoke-tests on a native runner, then pushes each
+  # image untagged, by digest. The merge job joins the digests under the
+  # published tags as one multi-platform image per repository.
+  #
+  # The three images share one builder stage, so the Rust build runs once per
+  # platform: the first build writes the cache and the later ones only read it.
   build:
     name: Build, verify, and push (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -71,14 +79,70 @@ jobs:
           sleep 3
           docker inspect --format='{{.State.Running}}' grm-smoke | grep '^true$'
 
+      - name: Build MCP smoke-test image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: grm-mcp-runtime
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: grm-mcp:smoke
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+
+      - name: Build CLI smoke-test image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: grm-cli-runtime
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: grm-cli:smoke
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+
+      # Neither needs a service: the MCP server answers one initialize request
+      # over stdio, and the CLI runs one command in an in-memory session.
+      - name: Smoke test MCP and CLI startup
+        run: |
+          initialize='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
+          docker run --rm --interactive --network none grm-mcp:smoke \
+            grm-mcp --transport stdio <<< "$initialize" \
+            | grep --fixed-strings '"serverInfo":{"name":"grm-mcp"'
+          docker run --rm --interactive --network none grm-cli:smoke \
+            grm session <<< 'session.help' \
+            | grep --fixed-strings 'model.define'
+
       - name: Generate image metadata
         id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE_NAMESPACE }}/grm
           labels: |
             org.opencontainers.image.title=GRM local workspace service
             org.opencontainers.image.description=Typed GRM gRPC workspace service
+
+      - name: Generate MCP image metadata
+        id: metadata-mcp
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAMESPACE }}/grm-mcp
+          labels: |
+            org.opencontainers.image.title=GRM MCP server
+            org.opencontainers.image.description=MCP server for GRM workspaces, over stdio or HTTP
+
+      - name: Generate CLI image metadata
+        id: metadata-cli
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAMESPACE }}/grm-cli
+          labels: |
+            org.opencontainers.image.title=GRM CLI
+            org.opencontainers.image.description=The grm command-line client and offline workspace tools
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
@@ -96,29 +160,77 @@ jobs:
           build-args: |
             GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
           labels: ${{ steps.metadata.outputs.labels }}
-          tags: ${{ env.IMAGE_NAME }}
+          tags: ${{ env.IMAGE_NAMESPACE }}/grm
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
 
-      - name: Export digest
-        run: |
-          mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+      - name: Build and push MCP image by digest
+        id: build-mcp
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: grm-mcp-runtime
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
+          labels: ${{ steps.metadata-mcp.outputs.labels }}
+          tags: ${{ env.IMAGE_NAMESPACE }}/grm-mcp
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
 
-      - name: Upload digest
+      - name: Build and push CLI image by digest
+        id: build-cli
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: grm-cli-runtime
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          build-args: |
+            GRM_BUILD_REVISION=${{ env.GRM_BUILD_REVISION }}
+          labels: ${{ steps.metadata-cli.outputs.labels }}
+          tags: ${{ env.IMAGE_NAMESPACE }}/grm-cli
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+
+      # One directory per image, named after its repository, holding an empty
+      # file named after this platform's digest.
+      - name: Export digests
+        run: |
+          export_digest() {
+            mkdir -p "$DIGESTS_DIR/$1"
+            touch "$DIGESTS_DIR/$1/${2#sha256:}"
+          }
+          export_digest grm "$SERVICE_DIGEST"
+          export_digest grm-mcp "$MCP_DIGEST"
+          export_digest grm-cli "$CLI_DIGEST"
+        env:
+          DIGESTS_DIR: ${{ runner.temp }}/digests
+          SERVICE_DIGEST: ${{ steps.build.outputs.digest }}
+          MCP_DIGEST: ${{ steps.build-mcp.outputs.digest }}
+          CLI_DIGEST: ${{ steps.build-cli.outputs.digest }}
+
+      - name: Upload digests
         uses: actions/upload-artifact@v4
         with:
           name: digests-${{ env.PLATFORM_PAIR }}
-          path: ${{ runner.temp }}/digests/*
+          path: ${{ runner.temp }}/digests
           if-no-files-found: error
           retention-days: 1
 
   merge:
-    name: Publish multi-platform tags
+    name: Publish multi-platform tags (${{ matrix.image }})
     runs-on: ubuntu-latest
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - grm
+          - grm-mcp
+          - grm-cli
 
     steps:
       - name: Download digests
@@ -135,7 +247,7 @@ jobs:
         id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=match,pattern=grm-v(.*),group=1
@@ -148,7 +260,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Create and push manifest list
-        working-directory: ${{ runner.temp }}/digests
+        working-directory: ${{ runner.temp }}/digests/${{ matrix.image }}
         run: |
           mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           sources=()
@@ -156,6 +268,8 @@ jobs:
             sources+=("${IMAGE_NAME}@sha256:${digest}")
           done
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
 
       - name: Inspect published image
-        run: docker buildx imagetools inspect "${{ env.IMAGE_NAME }}:${{ steps.metadata.outputs.version }}"
+        run: docker buildx imagetools inspect "${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:${{ steps.metadata.outputs.version }}"

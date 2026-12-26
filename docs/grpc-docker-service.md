@@ -74,18 +74,80 @@ Stop the foreground container from another shell with:
 docker stop grm
 ```
 
+## Run The Published MCP And CLI Images
+
+Two more images are published from the same commit, with the same tags as the
+service:
+
+| Image | Contains | Default command |
+| --- | --- | --- |
+| `lauriebart/grm` | `grm-local-workspace-server`, `grm-cert-fingerprint` | the service on `0.0.0.0:50051` |
+| `lauriebart/grm-mcp` | `grm-mcp` | the MCP server over HTTP on `0.0.0.0:8080`, path `/mcp` |
+| `lauriebart/grm-cli` | `grm` | none; name the command, starting with `grm` |
+
+All three are built for `linux/amd64` and `linux/arm64`, so Docker pulls the
+native one on Apple Silicon. Use the same tag for all three: a `sha-<commit>`
+tag pins them to one commit.
+
+For an MCP client that starts its server over stdio, such as Claude Desktop,
+run the MCP image with `--interactive` and point it at the service. With the
+service published on the host's port 50051 as above:
+
+```json
+{
+  "mcpServers": {
+    "grm": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "--interactive",
+        "--add-host=host.docker.internal:host-gateway",
+        "--env", "GRM_BACKEND=grpc",
+        "--env", "GRM_SERVICE_ENDPOINT=http://host.docker.internal:50051",
+        "--env", "GRM_WORKSPACE_REF=my-workspace",
+        "--env", "GRM_SERVICE_WORKSPACE_MODE=create-or-open",
+        "lauriebart/grm-mcp:latest",
+        "grm-mcp", "--transport", "stdio"
+      ]
+    }
+  }
+}
+```
+
+Run the CLI against the same service:
+
+```bash
+docker run --rm --interactive --tty \
+  --add-host=host.docker.internal:host-gateway \
+  --env GRM_BACKEND=grpc \
+  --env GRM_SERVICE_ENDPOINT=http://host.docker.internal:50051 \
+  --env GRM_WORKSPACE_REF=my-workspace \
+  --env GRM_SERVICE_WORKSPACE_MODE=open \
+  lauriebart/grm-cli:latest grm session
+```
+
+When the client runs in the same Compose project or Docker network as the
+service, use the service's container name in `GRM_SERVICE_ENDPOINT` and leave
+out `--add-host`. The images run as the non-root user `grm`.
+
 ## Automated Docker Hub Publishing
 
-GitHub Actions publishes `lauriebart/grm` through
-`.github/workflows/docker-publish.yml`. Configure these repository settings:
+GitHub Actions publishes `lauriebart/grm`, `lauriebart/grm-mcp` and
+`lauriebart/grm-cli` through `.github/workflows/docker-publish.yml`. Configure
+these repository settings:
 
 - Actions variable `DOCKERHUB_USERNAME`: `lauriebart`
 - Actions secret `DOCKERHUB_TOKEN`: a Docker Hub access token with permission
-  to push `lauriebart/grm`
+  to push all three repositories
 
-The workflow builds and smoke-runs the container before logging in and pushing.
+The three Docker Hub repositories are public. The workflow fails as a whole if
+it cannot push one of them, so a new image name needs its repository, and a
+token that can write to it, before the first run.
+
+The workflow builds each platform on a native runner, and builds and
+smoke-runs all three images before logging in and pushing.
 A push to `main` updates `latest` and publishes an immutable `sha-<commit>` tag.
 A Git tag such as `grm-v0.1.0` publishes `0.1.0` and the immutable SHA tag.
+Every image gets the same tags.
 The workflow can also be started manually from GitHub Actions.
 
 Use a Docker Hub access token rather than storing the account password. The
