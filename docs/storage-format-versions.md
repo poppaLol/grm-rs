@@ -152,8 +152,8 @@ grm workspace upgrade-format --bin|--json <path> --operator <name>
 
 It refuses to run while another process holds the workspace lock, so stop the
 service first. The `grm` CLI is not part of the service image; for a Docker
-deployment, run the `grm-cli-runtime` image stage built at the same version
-against the stopped volume. Try it on a restored copy before the live
+deployment, run the published `lauriebart/grm-cli` image, at the same tag as
+the service, against the stopped volume. Try it on a restored copy before the live
 workspace.
 
 ## Creating a workspace at version 1

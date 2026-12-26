@@ -203,6 +203,11 @@ docker run --rm --name grm \
   lauriebart/grm:latest
 ```
 
+The MCP server and the `grm` CLI are published with the same tags, as
+`lauriebart/grm-mcp` and `lauriebart/grm-cli`. All three images are built for
+`linux/amd64` and `linux/arm64`. See
+[Run The Published MCP And CLI Images](docs/grpc-docker-service.md#run-the-published-mcp-and-cli-images).
+
 Or build the current checkout with Docker Compose:
 
 ```bash

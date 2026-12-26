@@ -71,6 +71,10 @@ omit local load, autocommit, import, and export arguments:
 }
 ```
 
+To run the MCP server from the published `lauriebart/grm-mcp` image instead of
+a local build, see
+[Run The Published MCP And CLI Images](../grpc-docker-service.md#run-the-published-mcp-and-cli-images).
+
 Use `create` once for a new workspace and `open` when reconnecting to it.
 Binary persistence is the default. The agent still sees GRM's structured MCP
 tools; gRPC is the workspace storage mode behind the adapter, not an additional
