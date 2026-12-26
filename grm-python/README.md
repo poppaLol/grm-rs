@@ -14,11 +14,11 @@ Install the latest published release from PyPI:
 python -m pip install grm-rs
 ```
 
-Pin a published release when reproducibility matters (the 0.3.0 candidate is not
+Pin a published release when reproducibility matters (the 0.4.0 candidate is not
 on PyPI until the release workflow publishes it):
 
 ```bash
-python -m pip install grm-rs==0.2.0
+python -m pip install grm-rs==0.3.0
 ```
 
 The distribution package is named `grm-rs`; the import package is `grm_rs`.

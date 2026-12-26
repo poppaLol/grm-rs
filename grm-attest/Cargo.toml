@@ -1,6 +1,6 @@
 [package]
 name = "grm-attest"
-version = "0.1.1"
+version = "0.4.0"
 edition = "2024"
 description = "Session seals for GRM attribution: a hash-chained, signed record of a work session that a human or a named service closes."
 repository = "https://github.com/poppaLol/grm-rs"

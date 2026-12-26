@@ -1,0 +1,145 @@
+# Changelog
+
+Notable changes to GRM, newest first. From 0.4.0 every piece of the project
+carries the same version number: the Rust crates, the Python package, the
+Docker images and the Flight Deck. See [Versioning](#versioning) at the end.
+
+GRM is pre-1.0. A minor release (0.x.0) may change behaviour; this file says
+where.
+
+## 0.4.0
+
+The previous release was Python package 0.3.0 (tag `grm-python-v0.3.0`). The
+Rust crates were at 0.1.1 and the last versioned service image was
+`grm-v0.2.0`; all of them move to 0.4.0 here.
+
+### Changes that can break existing use
+
+**CLI in service mode**
+
+- Results print as the local CLI prints them. Default and table output for
+  finds has a count line, the model's id-field name, the declared field order
+  and no labels column. `model.list` and `link.list` print one table each.
+  Write confirmations name the model and id. `format=jsonl` is unchanged.
+- Commands are read as the local CLI reads them. Filter and written values are
+  typed from the schema's field types, not guessed from their text, so `2026`
+  for a string field stays a string and a date is sent as a date.
+- A bare `model.define` or `link.define` (the wizard) is refused in service
+  mode with the one-line form shown.
+- Service errors print the engine's message, not the gRPC status and metadata.
+- `session.explain` and `session.profile` reject `format=`.
+
+**CLI in both modes**
+
+- `node.update` and `edge.update` reject an attempt to set the id, the id
+  field, or `from`/`to`. The local CLI used to ignore these silently.
+
+**Query results**
+
+- A traversing `node.find` with an `end.` or `edge.` filter now checks every
+  path to a record, not only the first one found. Queries that lost rows
+  return more.
+- A range filter (`>`, `>=`, `<`, `<=`) on the starting model of a traversing
+  `node.find` now works for every field type. For anything but an int or a
+  float it used to return no rows without an error.
+- Range filters and `order` on a `bytes` field compare byte values, not the
+  base64 text.
+- `0.0` and `-0.0` are one value in property index lookups.
+- The Flight Deck gateway's query endpoint returns no rows for `limit=0`. It
+  used to return one.
+
+**Python bindings and MCP**
+
+- A filter value given as a plain string for a field that is not a string is
+  read as that field's type (`"2026-12-25"` for a date field, `"5"` for an
+  int). It used to be refused. A string that does not fit the type is refused
+  by the client with the field, its owner and the expected type. Values given
+  already typed are checked as before, and writes are unchanged: a create or
+  update still needs correctly typed values.
+
+**Neo4j backend**
+
+- Returned values keep information that used to be dropped: a time keeps its
+  offset, a datetime in a named zone keeps the zone name, and a node or
+  relationship inside a list or map keeps its id, labels or type and end
+  points. A path is `{nodes, relationships}` in traversal order.
+- Integers from -16 to -1 read as themselves; they used to read as 240 to
+  255. A duration is an ISO-8601 string with months, days and seconds kept
+  apart. A point is `{srid, x, y}` or `{srid, x, y, z}` instead of an error.
+- A native query that returns one column which is not a node or relationship,
+  such as `RETURN count(n)`, returns that value. It used to return an empty
+  row.
+- The backend builds against neo4rs 0.9 (a release candidate at the time of
+  this release).
+- Code that worked around any of the old values needs changing.
+
+**Service**
+
+- Traversal authorization follows the operation-family grants, as other
+  operations do. Check a secured service's policy against the traversals its
+  clients run.
+- The security audit log keeps 50,000 records, 64 MiB and 30 days by default,
+  where it kept 256 records. A request's audit records are made durable
+  before its effect runs and again before its response; a power cut can lose
+  the outcome records of the request in progress.
+
+### Added
+
+- **Storage format versions.** Workspace files can carry a format header.
+  Today's headerless layout is format version 0, stays the default, and is
+  read and written byte for byte as before. Version 1 is opt-in, through
+  `grm workspace upgrade-format` or a create option on every surface, and is
+  reached by a recorded migration with a verified backup. A local workspace is
+  guarded by a lock file while it is open. See
+  `docs/storage-format-versions.md`.
+- **Idempotency keys.** A write sent to the service with an idempotency key is
+  applied once, even when the request is sent again.
+- **Security policy reload.** The service rereads its security policy on
+  `SIGHUP`, without a restart.
+- **Docker images for MCP and the CLI.** `lauriebart/grm-mcp` and
+  `lauriebart/grm-cli` are published beside `lauriebart/grm`, for amd64 and
+  arm64, with the same tags.
+- **`grm-attest`.** A crate for session seals, with P-384 and ML-DSA hybrid
+  signatures. It is not yet wired into the service.
+- **Python.** `Neo4jSession.execute_query_rows`, and its async form, return
+  the rows of a native query.
+- **CLI.** `model.show` and `link.show` work in service mode. A binding is
+  accepted wherever an id is, in both modes.
+- **Flight Deck.** A 3D graph view with model boxes, workstream grouping and
+  status floors; ordered bands in 2D and 3D; a focus view that shows one
+  record's tree, backed by a bounded read-only gateway endpoint; a refresh
+  button; workspace totals and query completeness; hideable query and
+  connection bars; a 2D fallback where WebGL is missing.
+- **Tests.** A query conformance corpus runs the same queries through the
+  core, the service, the CLI, the gateway, MCP and the Python bindings. The
+  Neo4j tests run in CI.
+
+### Fixed
+
+- A workspace stays available when only its checkpoint fails, is reloaded
+  after a failed autocommit save, and drops unsaved changes after a failed
+  local autocommit save.
+- Clients can reconnect after a secured service restarts, and client handles
+  share one live workspace state.
+- The security audit store opens when its records are out of order, appends
+  in id order, and waits for the disk twice per request instead of about 35
+  times. Batch audit classification is bounded and no longer repeated.
+- The CLI in service mode can define and write `date`, `datetime`, `decimal`,
+  `duration`, `uuid` and `bytes` fields, and filter on fields that are not
+  strings.
+- `format=graph` draws every matched path of a traversal.
+- MCP in Neo4j mode defines a model only once its schema save succeeds.
+- MCP `grm_explain` and `grm_profile` in gRPC mode, and the Flight Deck
+  gateway's query endpoint, accept filters on fields that are not strings.
+- Parent directory sync is skipped on Windows, where it is not supported.
+- Flight Deck: vite 7.3.8.
+
+## Versioning
+
+- One version number covers the Rust crates, the Python package, the Docker
+  images and the Flight Deck. A release bumps all of them together.
+- Tags: `grm-vX.Y.Z` publishes the Docker images with the tag `X.Y.Z`;
+  `grm-python-vX.Y.Z` names the Python release.
+- Every commit on `main` also publishes Docker images tagged `sha-<commit>`.
+- The storage format version of a workspace is separate from the release
+  version and changes only by a recorded migration.

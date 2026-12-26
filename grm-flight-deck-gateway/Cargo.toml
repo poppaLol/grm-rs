@@ -1,6 +1,6 @@
 [package]
 name = "grm-flight-deck-gateway"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "Read-only local HTTP adapter for the GRM flight-deck browser UI."
 license = "Apache-2.0"
