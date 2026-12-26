@@ -303,7 +303,12 @@ impl ServiceMcpBackend {
     }
 
     pub(crate) async fn node_find(&self, params: NodeFindParams) -> GrmResult<Value> {
-        let request = params.into_node_find_request()?;
+        let mut request = params.into_node_find_request()?;
+        if request.has_text_filters()
+            && let Some(schema) = self.schema_for_typing().await
+        {
+            request.type_text_filters(&schema)?;
+        }
         self.execute_value(proto::runtime_request::Request::FindNodes(proto_node_find(
             request,
         )?))
@@ -344,7 +349,13 @@ impl ServiceMcpBackend {
     }
 
     pub(crate) async fn edge_find(&self, params: EdgeFindParams) -> GrmResult<Value> {
-        let request = EdgeFindRequest::from_adapter_filter_values(params.model, params.filters)?;
+        let mut request =
+            EdgeFindRequest::from_adapter_filter_values(params.model, params.filters)?;
+        if request.has_text_filters()
+            && let Some(schema) = self.schema_for_typing().await
+        {
+            request.type_text_filters(&schema)?;
+        }
         self.execute_value(proto::runtime_request::Request::FindEdges(proto_edge_find(
             request,
         )?))
@@ -457,10 +468,9 @@ impl ServiceMcpBackend {
         reject_introspection_format_terms(terms)?;
         let mut request =
             NodeFindRequest::from_adapter_query_terms(model_name, terms.iter().cloned())?;
-        let has_filters = !(request.predicates.is_empty()
-            && request.end_predicates.is_empty()
-            && request.edge_predicates.is_empty());
-        if has_filters && let Some(schema) = self.schema_for_typing().await {
+        if request.has_text_filters()
+            && let Some(schema) = self.schema_for_typing().await
+        {
             request.type_text_filters(&schema)?;
         }
         Ok(request)
@@ -478,7 +488,7 @@ impl ServiceMcpBackend {
             model_name,
             collect_query_term_values(terms),
         )?;
-        if !request.predicates.is_empty()
+        if request.has_text_filters()
             && let Some(schema) = self.schema_for_typing().await
         {
             request.type_text_filters(&schema)?;

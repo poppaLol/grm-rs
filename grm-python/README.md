@@ -162,6 +162,26 @@ authored_edges = session.node_find(
 )
 ```
 
+A filter value is the field's own Python type, a tagged value, or a `str`. A
+`str` is read as the declared type of the field, by the rule the CLI applies to
+command text, so these find the same rows on a `date` field and an `int` field:
+
+```python
+session.node_find("WorkSession", {"date": "2026-10-08", "minutes>=": "30"})
+session.node_find(
+    "WorkSession",
+    {"date": {"$grm_type": "date", "value": "2026-10-08"}, "minutes>=": 30},
+)
+```
+
+A `str` for a `string` field stays a string, whatever it looks like. A
+`datetime` given as a `str` needs an explicit offset and is compared as that
+instant (`"2026-12-20T10:00:00+01:00"` is `2026-12-20T09:00:00Z`). A `str` that
+does not fit the field raises `GrmError` naming the field and the type it must
+be. This applies to `filters`, `end_filters` and `edge_filters` of `node_find`,
+`explain_node_find` and `profile_node_find`, and to `edge_find`, on `Session`
+and `ServiceSession`; values given to create and update calls are not converted.
+
 Explain and profile use the same query arguments and return structured plan
 data:
 

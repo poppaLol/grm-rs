@@ -8,13 +8,20 @@
 //! sends a request, since the service accepts typed values only. The same text is therefore accepted, or
 //! rejected with the same message, wherever it is typed.
 //!
+//! The structured surfaces (the MCP find tools and the Python bindings) use
+//! the same rule for a filter value given as a plain string: it is the text
+//! of the value, typed here from the field's declared type, so `"2026-10-08"`
+//! finds a `date` and `"42"` stays a string for a `string` field. A value they
+//! give already typed (a number, a boolean, a tagged value) is not text and
+//! is left for the strict check.
+//!
 //! Typing does not depend on the filter operator: `age>=30` and `age~30` both
 //! type `30` as the declared type of `age`. Whether an operator suits a field
 //! is for the engine that evaluates the filter to say.
 
 use serde_json::Value;
 
-use super::catalog::{RuntimeField, RuntimeNodeModel, RuntimeRelModel};
+use super::catalog::{RuntimeField, RuntimeNodeModel, RuntimeRelModel, SessionModelCatalog};
 use super::ops::{
     EdgeFindRequest, NodeFindRequest, PredicateOp, PropertyPredicate, RuntimeSchemaListResponse,
     TraversalDirection,
@@ -127,6 +134,51 @@ impl<'a> FieldOwner<'a> {
     }
 }
 
+/// Where the models and links a find names are looked up: the schema a
+/// service lists, or the catalog of a local session.
+pub trait SchemaModels {
+    /// The node model of this name.
+    fn node_model(&self, name: &str) -> Option<&RuntimeNodeModel>;
+    /// The link of this name.
+    fn link(&self, name: &str) -> Option<&RuntimeRelModel>;
+    /// Every link.
+    fn links(&self) -> impl Iterator<Item = &RuntimeRelModel>;
+}
+
+impl SchemaModels for RuntimeSchemaListResponse {
+    fn node_model(&self, name: &str) -> Option<&RuntimeNodeModel> {
+        self.node_models.iter().find(|model| model.name == name)
+    }
+
+    fn link(&self, name: &str) -> Option<&RuntimeRelModel> {
+        self.edge_models.iter().find(|model| model.name == name)
+    }
+
+    fn links(&self) -> impl Iterator<Item = &RuntimeRelModel> {
+        self.edge_models.iter()
+    }
+}
+
+impl SchemaModels for SessionModelCatalog {
+    fn node_model(&self, name: &str) -> Option<&RuntimeNodeModel> {
+        self.get_node_model(name)
+    }
+
+    fn link(&self, name: &str) -> Option<&RuntimeRelModel> {
+        self.get_rel_model(name)
+    }
+
+    fn links(&self) -> impl Iterator<Item = &RuntimeRelModel> {
+        self.list_rel_models().into_iter()
+    }
+}
+
+fn holds_text(predicates: &[PropertyPredicate]) -> bool {
+    predicates
+        .iter()
+        .any(|predicate| predicate.value.is_string())
+}
+
 /// The models a `node.find` names, as a schema defines them: its root model
 /// and, when it traverses and every step's end model is known, the last step's
 /// end model and link.
@@ -139,11 +191,8 @@ pub struct NodeFindModels<'a> {
 
 impl<'a> NodeFindModels<'a> {
     /// `None` when the schema does not define the root model.
-    pub fn resolve(
-        request: &NodeFindRequest,
-        schema: &'a RuntimeSchemaListResponse,
-    ) -> Option<Self> {
-        let node_model = |name: &str| schema.node_models.iter().find(|model| model.name == name);
+    pub fn resolve(request: &NodeFindRequest, schema: &'a impl SchemaModels) -> Option<Self> {
+        let node_model = |name: &str| schema.node_model(name);
         let root = node_model(&request.model)?;
         let mut models = NodeFindModels {
             root,
@@ -157,7 +206,7 @@ impl<'a> NodeFindModels<'a> {
                 return Some(models);
             };
             last_link = match &step.edge_model {
-                Some(name) => schema.edge_models.iter().find(|model| &model.name == name),
+                Some(name) => schema.link(name),
                 None => sole_link_between(schema, &current.name, &end.name, step.direction),
             };
             current = end;
@@ -173,14 +222,14 @@ impl<'a> NodeFindModels<'a> {
 /// The link a `via=<dir>:*:<End>` step resolves to: the only link joining the two
 /// models in that direction. Anything else is left for the service to report.
 fn sole_link_between<'a>(
-    schema: &'a RuntimeSchemaListResponse,
+    schema: &'a impl SchemaModels,
     start: &str,
     end: &str,
     direction: TraversalDirection,
 ) -> Option<&'a RuntimeRelModel> {
     let forward = |link: &RuntimeRelModel| link.from_model == start && link.to_model == end;
     let backward = |link: &RuntimeRelModel| link.to_model == start && link.from_model == end;
-    let mut links = schema.edge_models.iter().filter(|link| match direction {
+    let mut links = schema.links().filter(|link| match direction {
         TraversalDirection::Out => forward(link),
         TraversalDirection::In => backward(link),
         TraversalDirection::Both => forward(link) || backward(link),
@@ -190,6 +239,14 @@ fn sole_link_between<'a>(
 }
 
 impl NodeFindRequest {
+    /// Whether any filter value is still text, so that there is something for
+    /// [`NodeFindRequest::type_text_filters`] to type.
+    pub fn has_text_filters(&self) -> bool {
+        holds_text(&self.predicates)
+            || holds_text(&self.end_predicates)
+            || holds_text(&self.edge_predicates)
+    }
+
     /// Types the filter values of a `node.find` that are still the text the
     /// user gave, from the declared field types, for a client of the service:
     /// the service accepts typed values only. Root filters use the root model,
@@ -198,7 +255,7 @@ impl NodeFindRequest {
     ///
     /// Models, links and fields the schema does not know are left as text so
     /// the service reports them.
-    pub fn type_text_filters(&mut self, schema: &RuntimeSchemaListResponse) -> Result<()> {
+    pub fn type_text_filters(&mut self, schema: &impl SchemaModels) -> Result<()> {
         let Some(models) = NodeFindModels::resolve(self, schema) else {
             return Ok(());
         };
@@ -215,14 +272,16 @@ impl NodeFindRequest {
 }
 
 impl EdgeFindRequest {
+    /// Whether any filter value is still text; see
+    /// [`NodeFindRequest::has_text_filters`].
+    pub fn has_text_filters(&self) -> bool {
+        holds_text(&self.predicates)
+    }
+
     /// Types the filter values of an `edge.find` that are still the text the
     /// user gave; see [`NodeFindRequest::type_text_filters`].
-    pub fn type_text_filters(&mut self, schema: &RuntimeSchemaListResponse) -> Result<()> {
-        if let Some(link) = schema
-            .edge_models
-            .iter()
-            .find(|model| model.name == self.model)
-        {
+    pub fn type_text_filters(&mut self, schema: &impl SchemaModels) -> Result<()> {
+        if let Some(link) = schema.link(&self.model) {
             FieldOwner::link(link).type_text_filters(&mut self.predicates)?;
         }
         Ok(())
@@ -808,6 +867,150 @@ mod tests {
             request.type_text_filters(&schema).unwrap_err().to_string(),
             "constraint violation: predicate field 'i' for link 'Joins' must be int: \
              expected int value, got 'abc'"
+        );
+    }
+
+    /// A structured surface gives a filter value as JSON. A string is the text
+    /// of the value and is typed from the declared type, so a string field
+    /// keeps text that looks like a number; anything else arrived typed and
+    /// is not converted.
+    #[test]
+    fn a_structured_find_types_plain_strings_and_leaves_typed_values_alone() {
+        let schema = schema();
+        let filters = |pairs: &[(&str, Value)]| -> std::collections::BTreeMap<String, Value> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect()
+        };
+
+        let mut request = NodeFindRequest::from_adapter_filter_values(
+            "Thing",
+            filters(&[
+                ("b", json!("true")),
+                ("d>=", json!("2024-06-01")),
+                ("dec<", json!("12.5")),
+                ("dt<=", json!("2024-06-01T04:04:05+02:00")),
+                ("f>", json!("1.5")),
+                ("i!", json!("42")),
+                ("s", json!("42")),
+                ("u", tagged("uuid", "123e4567-e89b-12d3-a456-426614174000")),
+            ]),
+        )
+        .unwrap();
+        assert!(request.has_text_filters());
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(
+            values(&request.predicates),
+            [
+                &json!(true),
+                &tagged("date", "2024-06-01"),
+                &tagged("decimal", "12.5"),
+                &tagged("datetime", "2024-06-01T02:04:05Z"),
+                &json!(1.5),
+                &json!(42),
+                &json!("42"),
+                &tagged("uuid", "123e4567-e89b-12d3-a456-426614174000"),
+            ]
+        );
+        assert!(
+            request.has_text_filters(),
+            "the string field keeps its text"
+        );
+
+        // Nothing given as text: nothing to type, and nothing is changed.
+        let typed = filters(&[
+            ("i", json!(42)),
+            ("b", json!(true)),
+            ("d", tagged("date", "2024-06-01")),
+            // Typed, and wrong for the field: left for the strict check.
+            ("f", json!(2)),
+            ("dt", tagged("datetime", "2024-06-01T04:04:05+02:00")),
+        ]);
+        let mut request =
+            NodeFindRequest::from_adapter_filter_values("Thing", typed.clone()).unwrap();
+        assert!(!request.has_text_filters());
+        request.type_text_filters(&schema).unwrap();
+        assert_eq!(
+            values(&request.predicates),
+            typed.values().collect::<Vec<_>>()
+        );
+
+        let mut request =
+            EdgeFindRequest::from_adapter_filter_values("Joins", typed.clone()).unwrap();
+        assert!(!request.has_text_filters());
+        let mut request_text =
+            EdgeFindRequest::from_adapter_filter_values("Joins", filters(&[("s", json!("x"))]))
+                .unwrap();
+        assert!(request_text.has_text_filters());
+        request.type_text_filters(&schema).unwrap();
+        request_text.type_text_filters(&schema).unwrap();
+        assert_eq!(
+            values(&request.predicates),
+            typed.values().collect::<Vec<_>>()
+        );
+
+        // Text among the end or link filters counts too.
+        for key in ["end.i", "edge.i"] {
+            let request = node_find("Thing", &[("via", "out:Joins:Thing"), (key, "5")]);
+            assert!(request.has_text_filters(), "{key}");
+        }
+    }
+
+    /// The catalog of a local session answers as the schema a service lists.
+    #[test]
+    fn a_session_catalog_types_filters_as_a_listed_schema_does() {
+        let schema = schema();
+        let mut catalog = SessionModelCatalog::default();
+        for model in &schema.node_models {
+            catalog.register_node_model(model.clone()).unwrap();
+        }
+        for link in &schema.edge_models {
+            catalog.register_rel_model(link.clone()).unwrap();
+        }
+
+        for via in [
+            "out:Joins:Thing",
+            "out:*:Thing",
+            "out:*:Other",
+            "out:Holds:Other",
+        ] {
+            let terms = [
+                ("i>=", "5"),
+                ("via", via),
+                ("end.d", "2024-06-01"),
+                ("edge.by", "AQ=="),
+            ];
+            let mut listed = node_find("Thing", &terms);
+            let mut local = node_find("Thing", &terms);
+            listed.type_text_filters(&schema).unwrap();
+            local.type_text_filters(&catalog).unwrap();
+            for (listed, local) in [
+                (&listed.predicates, &local.predicates),
+                (&listed.end_predicates, &local.end_predicates),
+                (&listed.edge_predicates, &local.edge_predicates),
+            ] {
+                assert_eq!(values(listed), values(local), "{via}");
+            }
+        }
+
+        let edge_find = |value: &str| {
+            EdgeFindRequest::from_adapter_filter_values(
+                "Joins",
+                std::collections::BTreeMap::from([("d<".to_string(), json!(value))]),
+            )
+            .unwrap()
+        };
+        let mut request = edge_find("2024-06-01");
+        request.type_text_filters(&catalog).unwrap();
+        assert_eq!(values(&request.predicates), [&tagged("date", "2024-06-01")]);
+        assert_eq!(
+            edge_find("June")
+                .type_text_filters(&catalog)
+                .unwrap_err()
+                .to_string(),
+            "constraint violation: predicate field 'd' for link 'Joins' must be date: \
+             expected canonical date value YYYY-MM-DD, got 'June'"
         );
     }
 

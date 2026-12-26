@@ -53,6 +53,13 @@ Two things are not decided and are kept out of the pass/fail corpus: contains
 plain strings to date fields. `expected/undecided.json` records what the
 engine does today for a few such queries. It is a record, not a verdict.
 
+The record is of the engine, which takes typed values only. The structured
+clients (the MCP find tools and the Python bindings) do read a filter value
+given as a plain string as the declared type of its field, by the rule command
+text follows, before the engine or the service sees it; that is tested per
+surface in `grm-mcp/tests/structured_filter_typing.rs` and
+`tests/python_filter_typing.py`, not here.
+
 Rows are compared by `key`. An ordered query is held to its order, except
 that rows the `order` cannot tell apart may come back in any order. An
 unordered query is compared as a set. `src/compare.rs` has the details.
