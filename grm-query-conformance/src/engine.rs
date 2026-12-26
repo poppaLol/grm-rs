@@ -47,7 +47,7 @@ pub fn engine_value(value: &Val) -> Value {
     }
 }
 
-fn field_specs(fields: &[Field]) -> Vec<FieldSpec> {
+pub fn field_specs(fields: &[Field]) -> Vec<FieldSpec> {
     fields
         .iter()
         .map(|field| FieldSpec {
@@ -69,7 +69,7 @@ fn field_specs(fields: &[Field]) -> Vec<FieldSpec> {
         .collect()
 }
 
-fn engine_props(props: &BTreeMap<&'static str, Val>) -> BTreeMap<String, Value> {
+pub fn engine_props(props: &BTreeMap<&'static str, Val>) -> BTreeMap<String, Value> {
     props
         .iter()
         .map(|(name, value)| (name.to_string(), engine_value(value)))

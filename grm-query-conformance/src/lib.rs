@@ -6,7 +6,11 @@
 //! - [`compare`]: how an engine's rows are judged against the evaluator.
 //! - [`answers`]: the checked-in expected answers, for tests outside Rust.
 //! - [`known`]: the checked-in list of known failures.
+//! - [`inexpressible`]: the checked-in list of queries a surface cannot write.
 //! - [`engine`]: the in-memory engine, through structured `node.find`.
+//! - [`surface`]: the corpus written for the other surfaces, and the
+//!   bookkeeping of a suite that runs it there.
+//! - [`service`]: a throwaway workspace service holding the reference graph.
 
 pub mod answers;
 pub mod compare;
@@ -14,8 +18,11 @@ pub mod corpus;
 pub mod engine;
 pub mod evaluator;
 pub mod graph;
+pub mod inexpressible;
 pub mod known;
 pub mod query;
+pub mod service;
+pub mod surface;
 pub mod value;
 
 use std::path::PathBuf;

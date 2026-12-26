@@ -18,15 +18,19 @@ It holds four things:
 `tests/evaluator_rules.rs` checks the evaluator itself against answers worked
 out by hand.
 
-Today the engine under test is the in-memory engine through the structured
-`node.find` path (`src/engine.rs`). Other surfaces can reuse the graph, the
-corpus and the judge, or read `expected/answers.json`.
+The engine under test is the in-memory engine through the structured
+`node.find` path (`src/engine.rs`). The same corpus then runs through every
+surface that translates its own input into that request; see
+[The other surfaces](#the-other-surfaces).
 
 ## Run it
 
 ```sh
 cargo test -p grm-query-conformance
 ```
+
+The suites of the other surfaces live with the binaries they drive and run
+with `cargo test --workspace`.
 
 ## The rules the evaluator encodes
 
@@ -70,13 +74,56 @@ a rule changed. A test fails when the file is stale.
 To add a data shape, edit `src/graph.rs`. That changes many answers, so read
 the diff with care.
 
+## The other surfaces
+
+Most query bugs have lived in the layers that turn a surface's input into the
+typed request, not in the engine. So every corpus query also goes through
+each surface, written the way a user of that surface writes it, and the answer
+is judged against the evaluator exactly as the engine's is. Each surface has
+one throwaway server or session for the whole corpus, on a port the operating
+system picks on the loopback interface and a fresh temporary directory.
+
+| Surface | Suites | Input | Where |
+| --- | --- | --- | --- |
+| gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile` | typed protobuf request | `tests/service_grpc.rs` |
+| service-mode CLI | `cli-service`, `cli-service-explain`, `cli-service-profile` | command text | `grm-cli/tests/conformance_corpus.rs` |
+| Flight Deck gateway | `gateway`, `gateway-explain`, `gateway-profile` | command text, posted to the query endpoint | `grm-flight-deck-gateway/tests/conformance_corpus.rs` |
+
+An explain suite requires that explain does not fail for a query that has an
+answer. A profile suite requires that profile reports as many rows as the
+query has, and fails when the query is an error.
+
+`src/surface.rs` writes a query as command text, and `src/service.rs` is the
+throwaway workspace service holding the reference graph.
+
+### Queries a surface cannot write
+
+A query a surface has no way to write is neither a pass nor a failure there.
+`not_expressible.json` lists those queries by reason, with the suites each
+reason applies to. A renderer refuses to write such a query and gives the
+reason; the list must name exactly the queries refused, so a query cannot
+drop out of a suite unseen:
+
+- `NOT LISTED`: a query was refused and is not listed for the suite;
+- `LISTED BUT EXPRESSIBLE`: a listed query was written after all;
+- `LISTED FOR ANOTHER REASON`: the reasons differ.
+
+Command text cannot hold an empty filter value, or a value with an operator
+in it that moves the split of its term. `command_lines_read_back_as_the_query`
+checks the renderer's reading of that grammar against the command parser. The
+gateway also refuses `return=edge` on purpose.
+
 ## Known failures
 
 `known_failures.json` lists the checks that fail today, grouped by apparent
-cause. Each group says what the engine does wrong, which rule decides it, how
-sure we are, and where the issue is. Each check has its id and reproduction.
-A group's `status` is `engine-bug`, or `open-question` when no stated rule
-decides the case.
+cause. Each group says which surface it is seen on, what goes wrong there,
+which rule decides it, how sure we are, and where the issue is (`UNFILED`
+until one is filed). Each check has its id and reproduction, which is the
+query as the surface took it. A group's `surface` is `engine` or one of the
+surfaces above, and every check in it comes from a suite of that surface. Its
+`status` is `engine-bug`, `surface-bug` when the engine is right and the
+surface's translation is wrong, or `open-question` when no stated rule decides
+the case.
 
 The suite holds the list to account in both directions:
 
@@ -85,18 +132,24 @@ The suite holds the list to account in both directions:
 - a check that is listed and no longer exists fails the suite
   (`LISTED BUT GONE`).
 
-So when the engine and the evaluator disagree on a new case:
+To see what a suite found without reading a panic, set
+`GRM_CONFORMANCE_DUMP` to a directory: each surface suite writes
+`<suite>.json` there with its failures and the queries it could not write.
+
+So when the engine, or a surface, and the evaluator disagree on a new case:
 
 1. Work out which side is wrong. If the evaluator misreads a rule, fix the
    evaluator.
-2. If the engine is wrong, do not bend the evaluator and do not delete the
-   case. Add the check to the group with the same cause, or start a group.
-   The failure message gives the id and the reproduction.
+2. If the engine or the surface is wrong, do not bend the evaluator or the
+   renderer and do not delete the case. Add the check to the group with the
+   same cause, or start a group. The failure message gives the id and the
+   reproduction.
 3. If no rule decides it, list it with the status `open-question` and ask.
 
 When an engine fix lands, the suite fails with `LISTED BUT PASSING` until the
 fixed checks are taken off the list.
 
-Check ids are `<suite>/<case id>`. The suites are `conformance` and the
-property suites `pages`, `limit-prefix`, `filter-narrows`, `root-of-edge`,
-`mirror`, `partition` and `profile-rows`.
+Check ids are `<suite>/<case id>`. The engine's suites are `conformance` and
+the property suites `pages`, `limit-prefix`, `filter-narrows`, `root-of-edge`,
+`mirror`, `partition` and `profile-rows`; the surface suites are in the table
+above. `SUITES` in `src/known.rs` is the whole list.

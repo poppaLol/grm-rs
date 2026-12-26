@@ -9,8 +9,10 @@ use grm_query_conformance::corpus::{corpus, undecided};
 use grm_query_conformance::engine::Engine;
 use grm_query_conformance::evaluator::{Outcome, evaluate};
 use grm_query_conformance::graph::reference_graph;
+use grm_query_conformance::surface::{NotExpressible, command_line};
 use grm_query_conformance::value::Kind;
-use grm_query_conformance::{check_or_update, known};
+use grm_query_conformance::value::Val;
+use grm_query_conformance::{check_or_update, inexpressible, known};
 
 #[tokio::test]
 async fn engine_matches_the_reference_evaluator() {
@@ -174,33 +176,186 @@ fn reference_graph_has_the_awkward_shapes() {
     assert!(!graph.edges.iter().any(|edge| edge.model == "GHOSTED"));
 }
 
-/// A listed check with a misspelt suite would never be reconciled.
+/// A listed check with a misspelt suite would never be reconciled, and one
+/// listed under another surface would mislead.
 #[test]
-fn every_known_failure_names_a_suite_and_a_status() {
-    const SUITES: [&str; 8] = [
-        "conformance",
-        "pages",
-        "limit-prefix",
-        "filter-narrows",
-        "root-of-edge",
-        "mirror",
-        "partition",
-        "profile-rows",
-    ];
+fn every_known_failure_names_a_suite_a_surface_and_a_status() {
     let mut ids = BTreeSet::new();
     for group in known::load().groups {
         assert!(
-            ["engine-bug", "open-question"].contains(&group.status.as_str()),
+            ["engine-bug", "surface-bug", "open-question"].contains(&group.status.as_str()),
             "unknown status '{}' for '{}'",
             group.status,
             group.cause
         );
+        assert!(
+            known::SUITES
+                .iter()
+                .any(|(_, surface)| *surface == group.surface),
+            "unknown surface '{}' for '{}'",
+            group.surface,
+            group.cause
+        );
+        assert_eq!(
+            group.status == "engine-bug",
+            group.surface == known::ENGINE && group.status != "open-question",
+            "'{}': an engine group is an engine-bug, a surface group a surface-bug",
+            group.cause
+        );
+        assert!(
+            group.issue == known::UNFILED || group.issue.starts_with("https://"),
+            "'{}': the issue is a link, or {} until one is filed",
+            group.cause,
+            known::UNFILED
+        );
         assert!(!group.checks.is_empty(), "'{}' lists no check", group.cause);
         for check in group.checks {
             let suite = check.id.split('/').next().unwrap_or_default();
-            assert!(SUITES.contains(&suite), "unknown suite in {}", check.id);
+            assert_eq!(
+                known::surface_of(suite),
+                Some(group.surface.as_str()),
+                "{} is not a check of the surface '{}'",
+                check.id,
+                group.surface
+            );
             assert!(!check.repro.is_empty(), "{} has no reproduction", check.id);
             assert!(ids.insert(check.id.clone()), "{} is listed twice", check.id);
         }
     }
+}
+
+/// A group of the not-expressible list names suites that exist and a reason a
+/// renderer gives.
+#[test]
+fn every_not_expressible_group_names_suites_and_a_reason() {
+    let reasons = [
+        NotExpressible::EmptyValue,
+        NotExpressible::OperatorInValue,
+        NotExpressible::GatewayReturnEdge,
+    ]
+    .map(NotExpressible::reason);
+    let graph = reference_graph();
+    let cases = corpus(&graph)
+        .into_iter()
+        .map(|case| (case.id, case.description))
+        .collect::<BTreeMap<_, _>>();
+    for group in inexpressible::load().groups {
+        assert!(
+            reasons.contains(&group.reason.as_str()),
+            "unknown reason '{}'",
+            group.reason
+        );
+        assert!(
+            !group.explanation.is_empty(),
+            "'{}' is not explained",
+            group.reason
+        );
+        assert!(
+            !group.suites.is_empty(),
+            "'{}' names no suite",
+            group.reason
+        );
+        for suite in &group.suites {
+            assert!(
+                known::surface_of(suite).is_some_and(|surface| surface != known::ENGINE),
+                "'{suite}' is not a surface suite"
+            );
+        }
+        let mut ids = BTreeSet::new();
+        for case in &group.cases {
+            assert!(ids.insert(&case.id), "{} is listed twice", case.id);
+            assert_eq!(
+                cases.get(&case.id),
+                Some(&case.repro),
+                "{}: the reproduction is the case's description",
+                case.id
+            );
+        }
+    }
+}
+
+/// The renderer's reading of the command grammar, checked against the
+/// grammar itself: a line it writes parses back to the query's terms, and a
+/// query it refuses to write would not.
+#[test]
+fn command_lines_read_back_as_the_query() {
+    use grm_query_conformance::query::Filter;
+    use grm_rs::runtime::{SessionCommand, parse_command_line};
+
+    let term = |prefix: &str, filter: &Filter| {
+        let value = match &filter.value {
+            Val::String(text)
+            | Val::Bytes(text)
+            | Val::Decimal(text)
+            | Val::Date(text)
+            | Val::DateTime(text)
+            | Val::Duration(text)
+            | Val::Uuid(text) => text.clone(),
+            Val::Int(int) => int.to_string(),
+            Val::Float(float) => format!("{float:?}"),
+            Val::Bool(flag) => flag.to_string(),
+        };
+        // The grammar keeps `=` out of the key and every other operator in
+        // it, with `!=` shortened to `!`.
+        let symbol = match filter.op.symbol() {
+            "=" => "",
+            "!=" => "!",
+            other => other,
+        };
+        (format!("{prefix}{}{symbol}", filter.field), value)
+    };
+    let graph = reference_graph();
+    let mut refused = 0;
+    for case in corpus(&graph) {
+        let query = &case.query;
+        let mut wanted = Vec::new();
+        wanted.extend(query.root_filters.iter().map(|filter| term("", filter)));
+        wanted.extend(query.end_filters.iter().map(|filter| term("end.", filter)));
+        wanted.extend(
+            query
+                .edge_filters
+                .iter()
+                .map(|filter| term("edge.", filter)),
+        );
+        let filters = |terms: &[grm_rs::QueryTerm]| {
+            let mut found = terms
+                .iter()
+                .filter(|term| {
+                    !["via", "return", "order", "limit", "offset"].contains(&term.key.as_str())
+                })
+                .map(|term| (term.key.clone(), term.value.clone()))
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        wanted.sort();
+        match command_line(query) {
+            Ok(line) => {
+                let Ok(SessionCommand::NodeFind { model_name, terms }) = parse_command_line(&line)
+                else {
+                    panic!("{}: `{line}` does not parse as node.find", case.id);
+                };
+                assert_eq!(model_name, query.root, "{}: `{line}`", case.id);
+                assert_eq!(filters(&terms), wanted, "{}: `{line}`", case.id);
+            }
+            Err(_) => {
+                refused += 1;
+                // The description quotes only what the tokenizer needs, so it
+                // is the most natural way to try to write the query.
+                let reads_back = match parse_command_line(&case.description) {
+                    Ok(SessionCommand::NodeFind { terms, .. }) => filters(&terms) == wanted,
+                    _ => false,
+                };
+                assert!(
+                    !reads_back,
+                    "{}: `{}` was refused but reads back",
+                    case.id, case.description
+                );
+            }
+        }
+    }
+    assert!(
+        refused > 0,
+        "the corpus has values command text cannot hold"
+    );
 }
