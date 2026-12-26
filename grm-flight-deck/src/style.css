@@ -1660,3 +1660,192 @@ pre {
   color: #c3d1d0;
   font-size: 0.75rem;
 }
+
+/* Focus view: one record and what hangs off it, as a tree. */
+.focus-crumbs {
+  position: absolute;
+  z-index: 2;
+  top: 0.7rem;
+  left: 0.7rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem;
+  align-items: center;
+  /* Leaves the right of the row to the toolbar. */
+  max-width: calc(100% - 37rem);
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #263139;
+  border-radius: 6px;
+  background: rgb(10 13 14 / 0.82);
+  backdrop-filter: blur(8px);
+  font-size: 0.78rem;
+}
+
+.focus-crumb-step {
+  display: inline-flex;
+  gap: 0.15rem;
+  align-items: center;
+  min-width: 0;
+  color: #6f8385;
+}
+
+.focus-crumb {
+  max-width: 18rem;
+  overflow: hidden;
+  padding: 0.2rem 0.4rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #b7c8ca;
+  font-size: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.focus-crumb:hover {
+  background: #1b2a30;
+  color: #e8edf0;
+}
+
+.focus-crumb.current {
+  background: #1b2a30;
+  color: #ffd166;
+  font-weight: 700;
+}
+
+
+.focus-clear,
+.focus-button {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.graph-toolbar .focus-clear {
+  min-height: 2.25rem;
+  padding: 0 0.6rem;
+  font-size: 0.78rem;
+}
+
+.focus-button {
+  margin-top: 0.75rem;
+}
+
+.focus-here {
+  margin: 0.75rem 0 0;
+}
+
+.focus-notes {
+  position: absolute;
+  z-index: 2;
+  top: 3.3rem;
+  left: 0.7rem;
+  display: grid;
+  gap: 0.3rem;
+  max-width: min(30rem, calc(100% - 1.4rem));
+  pointer-events: none;
+}
+
+.focus-notes p {
+  margin: 0;
+  padding: 0.3rem 0.5rem;
+  border-radius: 5px;
+  background: rgb(10 13 14 / 0.82);
+  color: #98aaa9;
+  font-size: 0.75rem;
+}
+
+.focus-notes .warning {
+  border: 1px solid #6b5521;
+  color: #f0c46f;
+}
+
+.focus-legend {
+  position: absolute;
+  z-index: 2;
+  right: 0.7rem;
+  bottom: 0.7rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.75rem;
+  justify-content: flex-end;
+  max-width: calc(100% - 1.4rem);
+  margin: 0;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid #263139;
+  border-radius: 6px;
+  background: rgb(10 13 14 / 0.82);
+  color: #b7c8ca;
+  font-size: 0.72rem;
+  list-style: none;
+  pointer-events: none;
+}
+
+.focus-legend li {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.focus-swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  border-radius: 2px;
+}
+
+.focus-swatch-model {
+  background: linear-gradient(90deg, #2f9fd0 0 34%, #8f7be8 34% 67%, #d46d7d 67%);
+}
+
+.focus-shell .graph-3d-hint {
+  bottom: 2.9rem;
+}
+
+.focus-shell .rendering-overlay {
+  bottom: 4.6rem;
+}
+
+.focus-error {
+  z-index: 3;
+  align-content: center;
+  gap: 0.75rem;
+  padding: 1rem;
+  color: #f0c46f;
+  text-align: center;
+  pointer-events: auto;
+}
+
+.focus-error p {
+  max-width: 34rem;
+  margin: 0;
+}
+
+.focus-entry {
+  display: flex;
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.focus-entry input {
+  width: 6.5rem;
+}
+
+@media (max-width: 1100px) {
+  .focus-crumbs {
+    max-width: calc(100% - 1.4rem);
+  }
+
+  .focus-shell .graph-toolbar {
+    top: 3.3rem;
+  }
+
+  .focus-notes {
+    display: none;
+  }
+
+  .focus-shell .graph-3d-hint {
+    display: none;
+  }
+}

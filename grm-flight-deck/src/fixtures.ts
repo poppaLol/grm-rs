@@ -188,6 +188,92 @@ export const fixtureSnapshot: FlightDeckSnapshot = {
   partialReason: "Fictional software-delivery fixture; statuses and security controls are illustrative, not live project or service evidence."
 };
 
+// Focus view fixture: what hangs off each work slice, and the decisions that inform slices and
+// roadmap items. Kept apart from the snapshot above, whose record counts other tests rely on;
+// a focus fetch in fixture mode walks the two together, as a service focus fetch reaches
+// records the bounded snapshot may not hold. Statuses are free text with a leading keyword,
+// like the ones agents write.
+const SLICE_CRITERIA: Record<string, string[]> = {
+  completed: ["completed - verified in review", "completed - merged"],
+  active: ["completed - merged", "in progress - under review", "open"],
+  planned: ["open", "open"],
+  blocked: ["in progress - waiting on the decision", "deferred until the blocker clears"]
+};
+
+const focusCriteria = workSlices.flatMap((slice, sliceIndex) => (SLICE_CRITERIA[slice.status] ?? ["open"]).map((status, index) => ({
+  id: String(700 + sliceIndex * 3 + index),
+  slice: slice.id,
+  title: ["Behaviour is covered by a public-boundary test", "Documentation states the limits honestly", "Reviewed with the owning team"][index],
+  status
+})));
+
+const focusEstimates = workSlices.map((slice, index) => ({
+  id: String(800 + index),
+  slice: slice.id,
+  title: `Estimate for slice ${slice.id}`,
+  days: 6 - slice.readiness + (index % 3)
+}));
+
+const focusRisks = workSlices.filter((slice) => slice.status === "active" || slice.status === "blocked").map((slice, index) => ({
+  id: String(850 + index),
+  slice: slice.id,
+  title: slice.status === "blocked" ? "Decision owner is not yet agreed" : "Scope may grow during review",
+  status: slice.status === "blocked" ? "open" : "mitigated - scope fixed for this slice",
+  severity: slice.status === "blocked" ? "high" : "low"
+}));
+
+const focusQuestions = workSlices.filter((slice) => slice.status === "planned" || slice.status === "blocked").map((slice, index) => ({
+  id: String(900 + index),
+  slice: slice.id,
+  title: slice.status === "blocked" ? "Who signs off the blocking decision?" : "Which team reviews this first?",
+  status: index % 4 === 0 ? "answered - recorded in the review notes" : "open"
+}));
+
+const focusDecisions = [
+  { id: "950", title: "Ship the workbench before hosted features", status: "accepted - reviewed with the team", decidedOn: "2026-11-02", roadmaps: ["13"], slices: ["568"] },
+  { id: "951", title: "Review designs with a real delivery workspace", status: "accepted", decidedOn: "2026-11-20", roadmaps: [] as string[], slices: ["568", "569"] },
+  { id: "952", title: "Agent roles need an explicit permission matrix", status: "proposed - awaiting security review", decidedOn: "2026-12-01", roadmaps: ["14"], slices: ["572"] }
+];
+
+const FOCUS_SCHEMA_EDGES = [
+  { model: "HAS_ACCEPTANCE_CRITERION", fromModel: "WorkSlice", toModel: "AcceptanceCriterion" },
+  { model: "HAS_EFFORT_ESTIMATE", fromModel: "WorkSlice", toModel: "EffortEstimate" },
+  { model: "HAS_RISK", fromModel: "WorkSlice", toModel: "Risk" },
+  { model: "HAS_OPEN_QUESTION", fromModel: "WorkSlice", toModel: "OpenQuestion" },
+  { model: "INFORMS_WORK_SLICE", fromModel: "Decision", toModel: "WorkSlice" },
+  { model: "INFORMS_ROADMAP_ITEM", fromModel: "Decision", toModel: "RoadmapItem" }
+];
+
+const focusNodeModels = ["AcceptanceCriterion", "EffortEstimate", "Risk", "OpenQuestion", "Decision"];
+
+/** The fixture snapshot plus the focus view's subordinate records: the graph a fixture focus fetch walks. */
+export const fixtureFocusSnapshot: FlightDeckSnapshot = {
+  ...fixtureSnapshot,
+  summary: undefined,
+  nodeModels: [...fixtureSnapshot.nodeModels, ...focusNodeModels],
+  edgeModels: [...fixtureSnapshot.edgeModels, ...FOCUS_SCHEMA_EDGES.map((edge) => edge.model)],
+  schemaEdges: [...(fixtureSnapshot.schemaEdges ?? []), ...FOCUS_SCHEMA_EDGES],
+  nodes: [
+    ...fixtureSnapshot.nodes,
+    ...focusCriteria.map(({ id, slice: _slice, ...props }) => ({ id, model: "AcceptanceCriterion", label: props.title, props: { acceptanceCriterionId: Number(id), ...props } })),
+    ...focusEstimates.map(({ id, slice: _slice, ...props }) => ({ id, model: "EffortEstimate", label: props.title, props: { effortEstimateId: Number(id), ...props } })),
+    ...focusRisks.map(({ id, slice: _slice, ...props }) => ({ id, model: "Risk", label: props.title, props: { riskId: Number(id), ...props } })),
+    ...focusQuestions.map(({ id, slice: _slice, ...props }) => ({ id, model: "OpenQuestion", label: props.title, props: { openQuestionId: Number(id), ...props } })),
+    ...focusDecisions.map(({ id, roadmaps: _roadmaps, slices: _slices, ...props }) => ({ id, model: "Decision", label: props.title, props: { decisionId: Number(id), ...props } }))
+  ],
+  edges: [
+    ...fixtureSnapshot.edges,
+    ...focusCriteria.map((item) => ({ id: `criterion:${item.id}`, model: "HAS_ACCEPTANCE_CRITERION", from: item.slice, to: item.id, props: {} })),
+    ...focusEstimates.map((item) => ({ id: `estimate:${item.id}`, model: "HAS_EFFORT_ESTIMATE", from: item.slice, to: item.id, props: {} })),
+    ...focusRisks.map((item) => ({ id: `risk:${item.id}`, model: "HAS_RISK", from: item.slice, to: item.id, props: {} })),
+    ...focusQuestions.map((item) => ({ id: `question:${item.id}`, model: "HAS_OPEN_QUESTION", from: item.slice, to: item.id, props: {} })),
+    ...focusDecisions.flatMap((decision) => [
+      ...decision.roadmaps.map((id) => ({ id: `informs-roadmap:${decision.id}:${id}`, model: "INFORMS_ROADMAP_ITEM", from: decision.id, to: id, props: { reason: "This decision set the direction of the roadmap item." } })),
+      ...decision.slices.map((id) => ({ id: `informs-slice:${decision.id}:${id}`, model: "INFORMS_WORK_SLICE", from: decision.id, to: id, props: { reason: "This decision shapes how the slice is carried out." } }))
+    ])
+  ],
+  partialReason: "Fictional software-delivery fixture; statuses and security controls are illustrative, not live project or service evidence."
+};
 
 export const fixtureVisualProjection: FlightDeckVisualProjection = {
   workspace: "flight-deck-demo",

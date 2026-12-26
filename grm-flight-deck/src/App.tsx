@@ -1,12 +1,14 @@
 import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Crosshair, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
 
-import { executeQueryCommand, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection } from "./api";
+import { executeQueryCommand, fetchFocus, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection } from "./api";
 import {
   createFlightDeckGraphStore,
   DEFAULT_GRAPH_FILTER,
+  focusIsShown,
   useFlightDeckGraphStore
 } from "./graphStore";
+import { FOCUS_DEFAULT_DEPTH } from "./focusTree";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
 import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
@@ -29,6 +31,7 @@ import type {
   FlightDeckSecurityStatus,
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
+  FocusRequest,
   GraphFilter,
   GraphView,
   QueryEvidence,
@@ -60,6 +63,8 @@ function writeHidden(key: string, hidden: boolean) {
 }
 // three.js is only fetched when someone switches the graph to 3D.
 const Graph3DCanvas = lazy(() => import("./Graph3DCanvas"));
+// The focus view is 3D only, and shares that chunk's three.js.
+const FocusView3D = lazy(() => import("./FocusView3D"));
 
 const PROJECTION_COLOR_OPTIONS = [
   "flight-deck-blue",
@@ -551,12 +556,18 @@ function SelectionPanel({
   selected,
   projection,
   open,
-  onOpenChange
+  onOpenChange,
+  onFocus,
+  focusedRecord
 }: {
   selected: SelectedGraphItem | null;
   projection: FlightDeckVisualProjection | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** When set, a record can be made the root of the focus view from here. */
+  onFocus?: (model: string, id: string) => void;
+  /** The record the focus view is on now, as "model:id". */
+  focusedRecord?: string;
 }) {
   if (!selected || !open) {
     return null;
@@ -587,6 +598,15 @@ function SelectionPanel({
           <PanelRightClose size={18} aria-hidden="true" />
         </button>
       </div>
+      {onFocus && selected.kind === "node" && !selected.id.startsWith("schema-node:") && (
+        focusedRecord === `${selected.model}:${selected.id}` ? (
+          <p className="muted focus-here">The focus view is on this record.</p>
+        ) : (
+          <button type="button" className="focus-button" onClick={() => onFocus(selected.model, selected.id)} title="Show this record and what hangs off it as a tree">
+            <Crosshair size={16} aria-hidden="true" />Focus on this record
+          </button>
+        )
+      )}
       {entries.length > 0 ? (
         <dl className="selection-fields">
           {entries.map(([field, value]) => (
@@ -1094,6 +1114,8 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const loadControllerRef = useRef<AbortController | null>(null);
   const queryControllerRef = useRef<AbortController | null>(null);
+  const focusControllerRef = useRef<AbortController | null>(null);
+  const [focusEntry, setFocusEntry] = useState({ model: "", id: "" });
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
   const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
   const [connectionBarHidden, setConnectionBarHidden] = useState(() => readHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY));
@@ -1148,8 +1170,10 @@ export function App() {
     queryMessage,
     queryEvidence,
     schemaFilter,
-    visualProjection
+    visualProjection,
+    focus
   } = storeState;
+  const focusShown = focusIsShown(storeState);
 
   const modelOptions = useMemo(() => {
     if (!snapshot) {
@@ -1189,6 +1213,7 @@ export function App() {
   useEffect(() => () => {
     loadControllerRef.current?.abort();
     queryControllerRef.current?.abort();
+    focusControllerRef.current?.abort();
     fixtureAutoLoaded.current = false;
   }, []);
 
@@ -1199,6 +1224,8 @@ export function App() {
     queryControllerRef.current?.abort();
     queryControllerRef.current = null;
     setQueryLoading(false);
+    focusControllerRef.current?.abort();
+    focusControllerRef.current = null;
     setSecurityStatus(null);
     setSecurityAuditStatus(null);
     setHovered(null);
@@ -1267,6 +1294,50 @@ export function App() {
   };
   const refreshProps = connectionStatus === "connected"
     ? { onRefresh: () => void refresh(), refreshing }
+    : {};
+
+  // Fetches a focus: one record and what is linked to it, by traversal from that record. The
+  // same call opens a focus, drills down, changes its bounds and refreshes it; the store keeps
+  // what is on screen until the answer when the record is the same.
+  const openFocus = async (request: FocusRequest, announce = false) => {
+    if (connectionStatus !== "connected") return;
+    focusControllerRef.current?.abort();
+    const controller = new AbortController();
+    focusControllerRef.current = controller;
+    graphStore.openFocus(request);
+    try {
+      const response = await fetchFocus(settings, request, controller.signal);
+      if (controller.signal.aborted || focusControllerRef.current !== controller) return;
+      graphStore.loadFocusResult(response);
+      if (announce) setToast({ message: "Focus refreshed" });
+    } catch (error) {
+      if (controller.signal.aborted || focusControllerRef.current !== controller) return;
+      graphStore.failFocus(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (focusControllerRef.current === controller) focusControllerRef.current = null;
+    }
+  };
+  // A new focus takes the bounds of the one on screen, so drilling down keeps the chosen depth.
+  const focusOn = (model: string, id: string) => void openFocus({
+    model,
+    // As the gateway writes ids back ("+013" is record 13), so the answer matches the request.
+    id: id.trim().replace(/^\+/, "").replace(/^(-?)0+(?=\d)/, "$1"),
+    depth: focus?.request.depth ?? FOCUS_DEFAULT_DEPTH,
+    incoming: focus?.request.incoming ?? true
+  });
+  const clearFocus = () => {
+    focusControllerRef.current?.abort();
+    focusControllerRef.current = null;
+    graphStore.clearFocus();
+  };
+  const handleFocusFailure = useCallback((error: unknown) => {
+    console.error("Focus view failed; returning to the graph", error);
+    focusControllerRef.current?.abort();
+    graphStore.clearFocus();
+    setToast({ message: "The focus view needs 3D, which could not start in this browser.", error: true });
+  }, []);
+  const selectionFocusProps = connectionStatus === "connected" && activeWorkspacePanel === "query" && graphView === "data"
+    ? { onFocus: focusOn, focusedRecord: focusShown && focus ? `${focus.request.model}:${focus.request.id}` : undefined }
     : {};
 
   const selectWorkspaceMode = (mode: "data" | "schema" | "audit" | "design") => {
@@ -1787,6 +1858,27 @@ export function App() {
                           disabled={!snapshot}
                         />
                       </label>
+                      <form className="focus-entry" aria-label="Focus on a record" onSubmit={(event) => {
+                        event.preventDefault();
+                        if (focusEntry.model && focusEntry.id.trim()) focusOn(focusEntry.model, focusEntry.id.trim());
+                      }}>
+                        <label>
+                          Focus model
+                          <select value={focusEntry.model} onChange={(event) => setFocusEntry({ ...focusEntry, model: event.target.value })} disabled={!snapshot}>
+                            <option value="">Choose</option>
+                            {[...(snapshot?.nodeModels ?? [])].sort().map((model) => (
+                              <option value={model} key={model}>{model}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Record id
+                          <input value={focusEntry.id} onChange={(event) => setFocusEntry({ ...focusEntry, id: event.target.value })} placeholder="520" inputMode="numeric" disabled={!snapshot} />
+                        </label>
+                        <button type="submit" disabled={connectionStatus !== "connected" || !focusEntry.model || focusEntry.id.trim() === ""} title="Show this record and what hangs off it as a tree">
+                          Focus
+                        </button>
+                      </form>
                       <div className="query-command-buttons">
                         <button
                           type="button"
@@ -1845,8 +1937,26 @@ export function App() {
                 </section>
               )}
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
-                {renderDimension === "3d" ? (
-                  <GraphErrorBoundary onError={handle3dFailure}>
+                {focusShown && focus ? (
+                  <GraphErrorBoundary key="focus" onError={handleFocusFailure}>
+                  <Suspense fallback={<section className="graph-shell" aria-label="Focus view"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading focus view</span></div></section>}>
+                    <FocusView3D
+                      focus={focus}
+                      visualProjection={effectiveVisualProjection}
+                      visualBands={projectionOverlay.bands}
+                      selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+                      onSelect={handleSelect}
+                      onHover={setHovered}
+                      onFocus={(request) => void openFocus(request)}
+                      onClear={clearFocus}
+                      onRefresh={() => void openFocus(focus.request, true)}
+                      refreshing={focus.status === "loading" && focus.result !== null}
+                      onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+                    />
+                  </Suspense>
+                  </GraphErrorBoundary>
+                ) : renderDimension === "3d" ? (
+                  <GraphErrorBoundary key="graph-3d" onError={handle3dFailure}>
                   <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
                     <Graph3DCanvas
                       snapshot={graphSnapshot}
@@ -1861,6 +1971,7 @@ export function App() {
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
                       selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+                      onFocusRecord={selectionFocusProps.onFocus}
                     />
                   </Suspense>
                   </GraphErrorBoundary>
@@ -1879,6 +1990,7 @@ export function App() {
               visualBands={projectionOverlay.bands}
               {...refreshProps}
                   onDimensionChange={changeRenderDimension}
+                  onFocusRecord={selectionFocusProps.onFocus}
                 />
                 )}
                 <QueryInsightPanels
@@ -1897,7 +2009,7 @@ export function App() {
             <EventStreamPanel auditStatus={securityAuditStatus} events={events} />
           )}
         </div>
-        <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} />
+        <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} {...selectionFocusProps} />
       </div>
       )}
       {toast && (
