@@ -93,20 +93,44 @@ const CONTAINER_RENDER_OPTIONS = ["generated", "region", "card", "lane", "sectio
 const CONTAINER_COLLAPSE_OPTIONS = ["generated", "expanded", "collapsed"];
 const LAYOUT_STYLE_OPTIONS = ["generated", "force", "groups", "hierarchy", "circle", "grid"];
 
-function SchemaList({ title, models, projection }: { title: string; models: string[]; projection: FlightDeckVisualProjection | null }) {
+function SchemaList({
+  title,
+  models,
+  projection,
+  onSelect,
+  selected
+}: {
+  title: string;
+  models: string[];
+  projection: FlightDeckVisualProjection | null;
+  /** When set, each entry is a button that selects that model, as clicking its card does. */
+  onSelect?: (model: string) => void;
+  /** The model selected now, if it is one of these. */
+  selected?: string | null;
+}) {
   return (
     <section className="schema-list-section">
       <h3>{title}</h3>
       <ul className="model-list">
-        {models.map((model) => (
-          <li key={model}>
-            <span
-              className="model-swatch"
-              style={{ backgroundColor: colorForToken(nodeProjection(projection, model)?.colorToken, model) }}
-            />
-            <span>{nodeProjection(projection, model)?.label ?? edgeProjection(projection, model)?.label ?? model}</span>
-          </li>
-        ))}
+        {models.map((model) => {
+          const label = nodeProjection(projection, model)?.label ?? edgeProjection(projection, model)?.label ?? model;
+          const entry = (
+            <>
+              <span
+                className="model-swatch"
+                style={{ backgroundColor: colorForToken(nodeProjection(projection, model)?.colorToken, model) }}
+              />
+              <span>{label}</span>
+            </>
+          );
+          return (
+            <li key={model}>
+              {onSelect
+                ? <button type="button" className="model-list-button" aria-pressed={selected === model} title={`Select the model ${model}`} onClick={() => onSelect(model)}>{entry}</button>
+                : entry}
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
@@ -1962,7 +1986,14 @@ export function App() {
                 <PanelLeftClose size={18} aria-hidden="true" />
               </button>
             </div>
-            <SchemaList title="Node models" models={schemaSidebarSnapshot?.nodeModels ?? []} projection={effectiveVisualProjection} />
+            {/* The keyboard's way to a model: selecting it here opens its definition, and the schema focus from there. */}
+            <SchemaList
+              title="Node models"
+              models={schemaSidebarSnapshot?.nodeModels ?? []}
+              projection={effectiveVisualProjection}
+              onSelect={schemaFocusOffered ? (model) => graphStore.selectGraphItem({ kind: "node", id: schemaNodeId(model) }) : undefined}
+              selected={selectedItem?.kind === "node" && selectedItem.id === schemaNodeId(selectedItem.model) ? selectedItem.model : null}
+            />
             <SchemaList title="Edge models" models={schemaSidebarSnapshot?.edgeModels ?? []} projection={effectiveVisualProjection} />
             <ProjectionPanel projection={effectiveVisualProjection} snapshot={snapshot} graphView={graphView} />
             {schemaSidebarSnapshot?.partialReason && (

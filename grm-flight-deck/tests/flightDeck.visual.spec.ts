@@ -3309,6 +3309,34 @@ test.describe("flight-deck focus from every view", () => {
       await expect(graphCanvas(page)).toBeVisible();
     });
 
+    test("a model is reached and focused on from the keyboard, through the schema catalogue", async ({ page }) => {
+      await openSchemaMode(page);
+      await renderedGraph(page);
+      const catalogue = schemaPanel(page);
+      const entries = catalogue.getByRole("button", { name: /.+/ }).filter({ has: page.locator(".model-swatch") });
+      await expect(entries).toHaveCount(fixtureSnapshot.nodeModels.length);
+      // Tab from the catalogue's own first control reaches its entries in order.
+      await catalogue.getByRole("button", { name: "Collapse schema panel" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(entries.nth(0)).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(entries.nth(1)).toBeFocused();
+      await expect(entries.nth(1)).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Enter");
+      await expect(entries.nth(1)).toHaveAttribute("aria-pressed", "true");
+      const model = fixtureSnapshot.nodeModels[1];
+      const panel = selectionPanel(page);
+      await expect(panel.locator(".selection-fields")).toContainText("node_model");
+      const action = panel.getByRole("group", { name: "Schema focus" }).getByRole("button", { name: /^Focus on this model: / });
+      await action.focus();
+      await expect(action).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `schema:${model}`);
+      await page.keyboard.press("Escape");
+      await expect(focusCanvas(page)).toHaveCount(0);
+      await expect(entries.nth(1)).toHaveAttribute("aria-pressed", "true");
+    });
+
     test("the 3D Schema view focuses on a model by double-click and returns as it was", async ({ page }) => {
       await openSchemaMode(page);
       await to3d(page);
