@@ -52,6 +52,8 @@ use crate::{
     RuntimeRelModel, RuntimeValueType, SessionModelCatalog, StoredNode, StoredRel,
 };
 
+mod select;
+
 const MAX_BINARY_SESSION_FILE_BYTES: u64 = storage_layout::MAX_BINARY_CHECKPOINT_BYTES;
 
 pub struct SessionState {
@@ -2032,6 +2034,7 @@ impl SessionState {
                         )?;
                     }
                 }
+                ReturnKind::Row => return Err(find_never_returns_rows()),
             }
             rows = page_graph_rows_by_returned_entity(
                 rows,
@@ -2103,6 +2106,7 @@ impl SessionState {
                     rows,
                 })
             }
+            ReturnKind::Row => Err(find_never_returns_rows()),
         }
     }
 
@@ -2358,6 +2362,7 @@ impl SessionState {
             ReturnKind::Rel => {
                 validate_rel_order_fields(&runtime_plan.return_rel_model, &query.order)?;
             }
+            ReturnKind::Row => return Err(find_never_returns_rows()),
         }
 
         let mut plan = ExecutionPlan::for_graph_query(&runtime_plan.graph_query);
@@ -2769,6 +2774,43 @@ impl SessionState {
         Ok(())
     }
 
+    /// The end model and the link of one traversal step that starts at
+    /// `start_model`. With no link name the step follows the one link that
+    /// joins the two models in that direction.
+    fn resolve_traversal_step_models(
+        &self,
+        start_model: &RuntimeNodeModel,
+        direction: Direction,
+        rel_model_name: Option<&str>,
+        end_model_name: &str,
+    ) -> Result<(RuntimeNodeModel, Option<RuntimeRelModel>)> {
+        let end_model = self
+            .catalog
+            .get_node_model(end_model_name)
+            .ok_or(crate::GrmError::Constraint(format!(
+                "unknown traversal end model '{end_model_name}'"
+            )))?
+            .clone();
+
+        let rel_model = match rel_model_name {
+            Some(name) => Some(
+                self.catalog
+                    .get_rel_model(name)
+                    .ok_or(crate::GrmError::Constraint(format!(
+                        "unknown traversal link '{name}'"
+                    )))?
+                    .clone(),
+            ),
+            None => resolve_any_traversal_model(&self.catalog, start_model, &end_model, direction)?,
+        };
+
+        if let Some(rel_model) = &rel_model {
+            validate_traversal_step_models(start_model, &end_model, rel_model, direction)?;
+        }
+
+        Ok((end_model, rel_model))
+    }
+
     fn build_runtime_graph_query(
         &self,
         root_model: &RuntimeNodeModel,
@@ -2803,41 +2845,12 @@ impl SessionState {
         let mut last_rel_model = None;
 
         for step in &query.traversals {
-            let start_model = current_model.clone();
-            let end_model = self
-                .catalog
-                .get_node_model(&step.end_model_name)
-                .ok_or(crate::GrmError::Constraint(format!(
-                    "unknown traversal end model '{}'",
-                    step.end_model_name
-                )))?
-                .clone();
-
-            let rel_model = match &step.rel_model_name {
-                Some(name) => Some(
-                    self.catalog
-                        .get_rel_model(name)
-                        .ok_or(crate::GrmError::Constraint(format!(
-                            "unknown traversal link '{name}'"
-                        )))?
-                        .clone(),
-                ),
-                None => resolve_any_traversal_model(
-                    &self.catalog,
-                    &start_model,
-                    &end_model,
-                    step.direction,
-                )?,
-            };
-
-            if let Some(rel_model) = &rel_model {
-                validate_traversal_step_models(
-                    &start_model,
-                    &end_model,
-                    rel_model,
-                    step.direction,
-                )?;
-            }
+            let (end_model, rel_model) = self.resolve_traversal_step_models(
+                &current_model,
+                step.direction,
+                step.rel_model_name.as_deref(),
+                &step.end_model_name,
+            )?;
 
             let rel_var = vg.fresh();
             let end_var = vg.fresh();
@@ -6033,6 +6046,11 @@ fn shared_graph_step_count(left: &[GraphRenderStep], right: &[GraphRenderStep]) 
         .count()
 }
 
+/// A find builds a node or an edge return. Row returns belong to `select`.
+fn find_never_returns_rows() -> crate::GrmError {
+    crate::GrmError::Mapping("a find query cannot return rows; use select".into())
+}
+
 /// Keep the first row of each returned node or edge, in row order.
 ///
 /// Path rows that passed the traversal filters can reach the same returned
@@ -6416,6 +6434,17 @@ fn session_traversal_return(return_mode: TraversalReturn) -> SessionTraversalRet
         TraversalReturn::Root => SessionTraversalReturn::Root,
         TraversalReturn::Edge => SessionTraversalReturn::Edge,
     }
+}
+
+/// An id filter is an equality. `what` names the filter in the error.
+fn require_eq_predicate(predicate: &PropertyPredicate, what: &str) -> Result<()> {
+    if predicate.op == PredicateOp::Eq {
+        return Ok(());
+    }
+    Err(crate::GrmError::Constraint(format!(
+        "{what} '{}' only supports '='",
+        predicate.field
+    )))
 }
 
 fn require_eq_special_filter(predicate: &PropertyPredicate) -> Result<()> {

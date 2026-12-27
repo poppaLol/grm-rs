@@ -67,6 +67,7 @@ async fn execute_graph_rows_contain_bound_vars_and_correct_return_kind() -> Resu
         match ret_kind {
             ReturnKind::Node => assert!(matches!(row.get(&ret_var), Some(KernelValue::Node(_)))),
             ReturnKind::Rel => assert!(matches!(row.get(&ret_var), Some(KernelValue::Rel(_)))),
+            ReturnKind::Row => panic!("this query returns a node or a relationship"),
         }
     }
 

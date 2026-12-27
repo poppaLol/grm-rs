@@ -7,7 +7,10 @@ use super::returnplan::{ReturnPlan, stored_node_to_kernel, stored_rel_to_kernel}
 use crate::backend::GraphPersistence;
 use crate::backend::{BackendIdType, BackendIdentity, GraphStore, GraphTx, StoredNode, StoredRel};
 use crate::dsl::numeric_cmp;
-use crate::dsl::{Direction, GraphQuery, HopMatch, MatchClause, NodeMatch, QueryResult, VarId};
+use crate::dsl::{
+    Direction, GraphQuery, HopMatch, MatchClause, NodeMatch, QueryResult, RowSet, VarId,
+    apply_paging,
+};
 use crate::error::{GrmError, Result};
 use crate::{CompareOp, PropertyFilter, QueryRow, ReturnKind};
 
@@ -117,6 +120,8 @@ fn select_bindings_for_return(q: &GraphQuery, bindings: Vec<Binding>) -> Vec<Bin
                 let id_opt = match ret_kind {
                     ReturnKind::Node => b.nodes.get(&ret_var).copied(),
                     ReturnKind::Rel => b.rels.get(&ret_var).copied(),
+                    // Row returns are answered per path before this point.
+                    ReturnKind::Row => None,
                 };
 
                 if let Some(id) = id_opt
@@ -854,6 +859,14 @@ impl InMemoryTx {
             return Ok(QueryResult { rows: vec![] });
         }
 
+        // A row return has one row per matched path, and paging counts rows.
+        if q.row_columns().is_some() {
+            let rows = emit_rows_from_bindings(self, bindings);
+            return Ok(QueryResult {
+                rows: apply_paging(rows, q.offset, q.limit),
+            });
+        }
+
         // ---- 4) Collect returned ids, stable-dedupe, apply paging ----
         let plan = ReturnPlan::new(q, &ctx.root_nm.var);
 
@@ -881,6 +894,31 @@ impl InMemoryTx {
         let bindings = Self::traverse_hops(self, bindings, &ctx).await?;
         let rows = emit_rows_from_bindings(self, bindings);
         Ok(QueryResult { rows })
+    }
+
+    /// Execute a [`Return::Row`](crate::dsl::Return::Row) query and return
+    /// its named columns and rows.
+    ///
+    /// There is one row per matched path, in the order the paths were found,
+    /// and rows are not made distinct. A cell is a node, a relationship, a
+    /// stored value, or null when the property is absent. The query's
+    /// `offset` and `limit` count rows.
+    pub async fn execute_graph_rows(&mut self, q: &GraphQuery) -> Result<RowSet> {
+        if q.row_columns().is_none() {
+            return Err(GrmError::Mapping(
+                "execute_graph_rows needs a GraphQuery that returns a row".into(),
+            ));
+        }
+        q.validate()?;
+        let paths = self.execute_graph_paths(q).await?;
+        let rows = apply_paging(paths.rows, q.offset, q.limit)
+            .iter()
+            .map(|row| q.project_row(row))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RowSet {
+            columns: q.column_names(),
+            rows,
+        })
     }
 }
 

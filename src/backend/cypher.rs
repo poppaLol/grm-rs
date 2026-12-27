@@ -28,6 +28,14 @@ impl Translator {
 
 pub fn graph_query_to_cypher(q: &GraphQuery) -> Result<CypherQuery> {
     q.validate()?;
+    // Row results are not translated yet (ADR 0017, step 1). Refusing here
+    // keeps a row query from being sent as a query that returns something
+    // else.
+    if q.row_columns().is_some() {
+        return Err(GrmError::NotSupported(
+            crate::backend::ROW_RESULTS_NOT_SUPPORTED,
+        ));
+    }
 
     let mut translator = Translator::default();
     let node_matches = collect_node_matches(q);

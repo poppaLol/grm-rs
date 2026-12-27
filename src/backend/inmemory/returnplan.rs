@@ -32,12 +32,18 @@ pub enum ReturnPlan {
 
 impl ReturnPlan {
     pub fn new(q: &GraphQuery, root_var: &VarId) -> Self {
-        match q.ret {
+        match &q.ret {
             Return::Node(v) => ReturnPlan::Node {
-                var: v,
-                return_is_root: v == *root_var,
+                var: *v,
+                return_is_root: v == root_var,
             },
-            Return::Rel(v) => ReturnPlan::Rel { var: v },
+            Return::Rel(v) => ReturnPlan::Rel { var: *v },
+            // The executor answers a row return before it builds a plan.
+            // A plan for one stands on the root, like a root node return.
+            Return::Row(_) => ReturnPlan::Node {
+                var: *root_var,
+                return_is_root: true,
+            },
         }
     }
 
