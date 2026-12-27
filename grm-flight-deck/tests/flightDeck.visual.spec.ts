@@ -2421,6 +2421,30 @@ test.describe("flight-deck focus from every view", () => {
     await page.mouse.dblclick(point.x, point.y);
   }
 
+  // The selection panel's left edge. Dragging it left widens the panel and narrows the graph.
+  const panelEdge = (page: Page) => page.getByRole("separator", { name: "Resize selection details" });
+  async function dragPanelEdgeBy(page: Page, dx: number) {
+    const box = (await panelEdge(page).boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + 40, { steps: 12 });
+    await page.mouse.up();
+  }
+  async function setPanelWidth(page: Page, width: number) {
+    const now = Math.round((await selectionPanel(page).boundingBox())!.width);
+    if (now !== width) await dragPanelEdgeBy(page, now - width);
+    await expect.poll(async () => Math.round((await selectionPanel(page).boundingBox())!.width)).toBe(width);
+  }
+
+  // Whether everything drawn on the 2D canvas is inside it.
+  const framed2d = (page: Page) => canvas2d(page).evaluate((element) => {
+    const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+    const box = cy.elements().renderedBoundingBox();
+    return box.x1 >= 0 && box.y1 >= 0 && box.x2 <= cy.width() && box.y2 <= cy.height() && Math.round(cy.width()) === Math.round(element.clientWidth);
+  });
+
   const LEAVE = ["button", "escape", "crumb"] as const;
   async function leaveFocus(page: Page, how: (typeof LEAVE)[number]) {
     if (how === "button") await page.getByRole("button", { name: "Clear focus" }).click();
@@ -2462,6 +2486,131 @@ test.describe("flight-deck focus from every view", () => {
     await expect(selectionPanel(page).getByRole("heading", { name: labelOf(point.id) })).toBeVisible();
     expect((await arrangement2d(page)).selected).toEqual([point.id]);
     await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "1");
+  });
+
+  test("2D: a new canvas size reframes a force layout without moving its records, and lays a grid out again", async ({ page }) => {
+    await renderedGraph(page);
+    const canvas = canvas2d(page);
+    const before = await arrangement2d(page);
+    // Selecting a record opens the selection panel, which narrows the canvas.
+    const point = await pointOfNode2d(page, ["14", "13", "15", "16", "17"]);
+    await sizeSettled(canvas, async () => {
+      await page.mouse.click(point.x, point.y);
+      await expect(selectionPanel(page)).toBeVisible();
+    });
+    const selected = await arrangement2d(page);
+    expect(selected.positions).toEqual(before.positions);
+    expect(selected.selected).toEqual([point.id]);
+    // The framing did follow the canvas: everything is still in view, at another zoom or pan.
+    expect({ zoom: selected.zoom, pan: selected.pan }).not.toEqual({ zoom: before.zoom, pan: before.pan });
+    expect(await framed2d(page)).toBe(true);
+    // Dragging the panel's edge is the same: a new frame, the same arrangement.
+    await sizeSettled(canvas, () => dragPanelEdgeBy(page, -220));
+    expect((await arrangement2d(page)).positions).toEqual(before.positions);
+    expect(await framed2d(page)).toBe(true);
+
+    // A grid is arranged to the shape of the canvas, so it is laid out again for a new one.
+    await page.getByRole("combobox", { name: "Layout", exact: true }).selectOption("grid");
+    await renderedGraph(page);
+    const grid = await arrangement2d(page);
+    await sizeSettled(canvas2d(page), () => dragPanelEdgeBy(page, 220));
+    const regrid = await arrangement2d(page);
+    expect(regrid.positions).not.toEqual(grid.positions);
+    expect(await framed2d(page)).toBe(true);
+  });
+
+  test("2D: a view kept behind the focus is not laid out again when the panel is dragged, and is framed for its new size on return", async ({ page }) => {
+    const layout = page.getByRole("combobox", { name: "Layout", exact: true });
+    for (const style of ["force", "grid"]) {
+      await test.step(style, async () => {
+        await layout.selectOption(style);
+        await renderedGraph(page);
+        const record = await selectNode2d(page, ["14", "13", "15", "16", "17"]);
+        const canvas = canvas2d(page);
+        await sizeAtRest(canvas);
+        const before = await arrangement2d(page);
+        const sizeAnswered = await canvas.getAttribute("data-size-generation");
+        await selectionPanel(page).getByRole("button", { name: "Focus on this record" }).click();
+        await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `RoadmapItem:${record}`);
+        await focusAtRest(page);
+        // Wider, then wider again: the focus view answers each new size; the view behind it does nothing.
+        await sizeSettled(focusCanvas(page), () => dragPanelEdgeBy(page, -160));
+        await sizeSettled(focusCanvas(page), () => dragPanelEdgeBy(page, -90));
+        await expect(canvas).toBeHidden();
+        expect(await arrangement2d(page)).toEqual(before);
+        expect(await canvas.getAttribute("data-size-generation")).toBe(sizeAnswered);
+
+        await leaveFocus(page, "button");
+        await sizeAtRest(canvas);
+        const after = await arrangement2d(page);
+        // No record has moved, in a grid either: on return the view is only framed again, for
+        // the size the canvas has now.
+        expect(after.positions).toEqual(before.positions);
+        expect(after.selected).toEqual(before.selected);
+        expect({ zoom: after.zoom, pan: after.pan }).not.toEqual({ zoom: before.zoom, pan: before.pan });
+        expect(await framed2d(page)).toBe(true);
+        expect(Number(await canvas.getAttribute("data-size-generation"))).toBe(Number(sizeAnswered) + 1);
+        await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "1");
+
+        // Back to the default width and nothing selected, for the next layout.
+        await sizeSettled(canvas, () => dragPanelEdgeBy(page, 250));
+        await canvas.evaluate((element) => {
+          const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+          cy.elements().unselect();
+          cy.emit("tap");
+        });
+        await expect(selectionPanel(page)).toHaveCount(0);
+      });
+    }
+  });
+
+  test("the focus tree is framed clear of the toolbar, the summary and the legend at every panel width", async ({ page }) => {
+    await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById("13").emit("tap");
+    });
+    await selectionPanel(page).getByRole("button", { name: "Focus on this record" }).click();
+    const canvas = focusCanvas(page);
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+    for (const width of [SELECTION_PANEL_MIN_WIDTH, SELECTION_PANEL_DEFAULT_WIDTH, SELECTION_PANEL_MAX_WIDTH]) {
+      await test.step(`${width}px panel`, async () => {
+        await setPanelWidth(page, width);
+        await focusAtRest(page);
+        const room = await canvas.evaluate((element) => {
+          const host = element as HTMLElement & {
+            __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+            __flightDeckFocusLayout: { boxes: { x: number; z: number; w: number; d: number; h: number }[] };
+          };
+          const ys: number[] = [];
+          const xs: number[] = [];
+          for (const box of host.__flightDeckFocusLayout.boxes) {
+            for (const dx of [-0.5, 0.5]) for (const dz of [-0.5, 0.5]) for (const y of [0, box.h]) {
+              const at = host.__flightDeckFocus.graph2ScreenCoords(box.x + dx * box.w, y, box.z + dz * box.d);
+              xs.push(at.x);
+              ys.push(at.y);
+            }
+          }
+          const shell = element.closest(".focus-shell")!;
+          const top = element.getBoundingClientRect().top;
+          const bottomOf = (selector: string) => {
+            const part = shell.querySelector<HTMLElement>(selector);
+            return part && part.offsetHeight > 0 ? part.getBoundingClientRect().bottom - top : 0;
+          };
+          return {
+            treeTop: Math.min(...ys), treeBottom: Math.max(...ys), treeLeft: Math.min(...xs), treeRight: Math.max(...xs),
+            toolbar: bottomOf(".graph-toolbar"), summary: bottomOf(".focus-notes"), crumbs: bottomOf(".focus-crumbs"),
+            legendTop: shell.querySelector(".focus-legend")!.getBoundingClientRect().top - top,
+            width: element.clientWidth
+          };
+        });
+        expect(room.treeTop, "below the toolbar").toBeGreaterThanOrEqual(room.toolbar);
+        expect(room.treeTop, "below the summary").toBeGreaterThanOrEqual(room.summary);
+        expect(room.treeTop, "below the breadcrumb").toBeGreaterThanOrEqual(room.crumbs);
+        expect(room.treeBottom, "above the legend").toBeLessThanOrEqual(room.legendTop);
+        expect(room.treeLeft).toBeGreaterThanOrEqual(0);
+        expect(room.treeRight).toBeLessThanOrEqual(room.width);
+      });
+    }
   });
 
   test("2D edge network: every layout style returns as it was, with moved records and framing", async ({ page }) => {
@@ -2547,11 +2696,42 @@ test.describe("flight-deck focus from every view", () => {
     await expect(page.locator(".container-map-summary")).toContainText("by readiness");
     await renderedGraph(page);
 
-    // Lanes and their headers are drawn as nodes, but they are not records.
-    await canvas2d(page).evaluate((element) => {
-      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
-      cy.nodes().filter((node) => !node.data("model")).forEach((node) => { node.emit("dbltap"); });
+    // With status lanes as well: band lanes, status lanes and their headers are all drawn as
+    // nodes, and none of them is a record.
+    await page.getByLabel("Status lanes").selectOption("status");
+    await expect(page.locator(".container-map-summary")).toContainText("status lane");
+    await renderedGraph(page);
+    const records = new Set(fixtureSnapshot.nodes.map((node) => node.id));
+    const lanes = await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core & { renderer(): { findNearestElement(x: number, y: number, interactive: boolean, touch: boolean): unknown } } } })._cyreg.cy;
+      const drawn = cy.nodes().filter((node) => node.classes().some((name) => name.startsWith("band-lane") || name.startsWith("band-header") || name.startsWith("band-status")));
+      // However a lane were to hear of a double-click, it must not open a focus.
+      drawn.forEach((node) => { node.emit("tap"); node.emit("dbltap"); });
+      // A place inside a band's lane with no record on it, for a real double-click.
+      const rect = element.getBoundingClientRect();
+      const zoom = cy.zoom();
+      const pan = cy.pan();
+      let empty: { x: number; y: number } | null = null;
+      for (const lane of cy.nodes(".band-lane").toArray()) {
+        const box = lane.boundingBox();
+        for (let fx = 0.1; fx < 1 && !empty; fx += 0.1) for (let fy = 0.1; fy < 1 && !empty; fy += 0.1) {
+          const x = box.x1 + box.w * fx;
+          const y = box.y1 + box.h * fy;
+          const at = { x: rect.left + x * zoom + pan.x, y: rect.top + y * zoom + pan.y };
+          const top = document.elementFromPoint(at.x, at.y);
+          if (top && element.contains(top) && !cy.renderer().findNearestElement(x, y, true, false)) empty = at;
+        }
+      }
+      return { ids: drawn.map((node) => node.id()), bands: cy.nodes(".band-lane").length, statuses: cy.nodes(".band-status-lane").length, empty };
     });
+    expect(lanes.bands).toBeGreaterThan(0);
+    expect(lanes.statuses).toBeGreaterThan(0);
+    // Whatever else is drawn is a record of the snapshot or the frame round one.
+    expect(lanes.ids.some((id) => records.has(id))).toBe(false);
+    expect(lanes.empty, "an empty place in a lane").not.toBeNull();
+    await page.mouse.dblclick(lanes.empty!.x, lanes.empty!.y);
+    await expect(selectionPanel(page)).toHaveCount(0);
+    await expect(focusCanvas(page)).toHaveCount(0);
     const record = await selectNode2d(page, ["568", "571", "575", "579", "583"]);
     const heading = labelOf(record);
     await expect(focusCanvas(page)).toHaveCount(0);
@@ -2597,16 +2777,9 @@ test.describe("flight-deck focus from every view", () => {
         };
       });
     };
-    // A click on a record that can be dragged lets the force layout run on for a while, so
-    // records drift: wait until two readings in a row are as good as the same.
-    let last = await read();
-    await expect.poll(async () => {
-      const now = await read();
-      const still = gap3d(now, last) < 0.5;
-      last = now;
-      return still;
-    }, { timeout: LAYOUT_TIMEOUT_MS, intervals: [400] }).toBe(true);
-    return last;
+    // Read once the camera is at rest. Records that can be dragged drift for a while after a
+    // click (the force layout runs on); the comparisons allow for that instead of waiting it out.
+    return read();
   }
 
   // The furthest any record, the camera or its pivot is from where it was.
@@ -2636,7 +2809,7 @@ test.describe("flight-deck focus from every view", () => {
   // double-click and comes back: it is the same scene, with everything where it was. Records
   // that can be dragged drift a little whenever one is clicked, so "where it was" allows for
   // that; pinned records (ordered bands) must not move at all.
-  async function roundTrip3d(page: Page, leave: (typeof LEAVE)[number], tolerance: number) {
+  async function roundTrip3d(page: Page, leave: (typeof LEAVE)[number], tolerance: number, whileFocused?: () => Promise<void>) {
     const canvas = page.getByTestId("graph-3d");
     await layoutSettled3d(page);
     await cameraAtRest(canvas);
@@ -2657,6 +2830,7 @@ test.describe("flight-deck focus from every view", () => {
     await page.mouse.dblclick(selected.x, selected.y);
     await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `${selected.model}:${selected.record}`);
     await expect(canvas).toBeHidden();
+    await whileFocused?.();
     await leaveFocus(page, leave);
     await expect(canvas).toBeVisible();
     const after = await state3d(page);
@@ -2678,8 +2852,11 @@ test.describe("flight-deck focus from every view", () => {
   };
 
   test("3D force view: a double-click focuses even as the first click flies the camera away", async ({ page }) => {
+    // The remembered 3D choices are set first, so the scene is laid out once, not twice.
+    await page.evaluate(() => window.localStorage.setItem("grm-flight-deck.layout-3d.v1", "free"));
     await to3d(page);
-    await layoutRebuilt3d(page, () => page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click());
+    await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
     const canvas = page.getByTestId("graph-3d");
     await cameraAtRest(canvas);
     await mark3d(page);
@@ -2706,8 +2883,14 @@ test.describe("flight-deck focus from every view", () => {
     // (Stopped part of the way, the pivot would be hundreds of units off, far beyond the record.)
     expect(Math.hypot(after.target.x - flown[1], after.target.y - flown[2], after.target.z - flown[3])).toBeLessThan(FREE_DRIFT_3D);
     expect(after.nodes.map(([id]) => id)).toEqual(settled.nodes.map(([id]) => id));
+  });
 
-    // And from rest, a focus and back leaves everything where it was.
+  test("3D force view returns as it was", async ({ page }) => {
+    // The remembered 3D choices are set first, so the scene is laid out once, not twice.
+    await page.evaluate(() => window.localStorage.setItem("grm-flight-deck.layout-3d.v1", "free"));
+    await to3d(page);
+    await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
     await roundTrip3d(page, "escape", FREE_DRIFT_3D);
   });
 
@@ -2719,11 +2902,11 @@ test.describe("flight-deck focus from every view", () => {
   });
 
   test("3D workstream boxes with status floors return as they were", async ({ page }) => {
+    // The remembered 3D choices are set first, so the scene is laid out once, not twice.
+    await page.evaluate(() => window.localStorage.setItem("grm-flight-deck.layout-3d-boxes.v1", JSON.stringify({ grouping: "workstream", floors: "status" })));
     await to3d(page);
-    await layoutRebuilt3d(page, async () => {
-      await page.getByLabel("Group boxes by").selectOption("workstream");
-      await page.getByLabel("Floors").selectOption("status");
-    });
+    await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
+    await expect(page.getByLabel("Floors")).toHaveValue("status");
     await roundTrip3d(page, "crumb", DRIFT_3D);
     await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
     await expect(page.getByLabel("Floors")).toHaveValue("status");
@@ -2738,8 +2921,16 @@ test.describe("flight-deck focus from every view", () => {
     await page.getByRole("tab", { name: "Data", exact: true }).click();
     await to3d(page);
     await expect(page.locator(".graph-toolbar .container-map-summary")).toContainText("by readiness");
-    // Banded records are pinned: nothing may move at all.
-    const focused = await roundTrip3d(page, "button", 0.01);
+    // Banded records are pinned: nothing may move at all, the camera included, even when the
+    // panel is dragged wider while the scene is kept behind the focus view.
+    const focused = await roundTrip3d(page, "button", 0.01, async () => {
+      await focusAtRest(page);
+      await sizeSettled(focusCanvas(page), () => dragPanelEdgeBy(page, -180));
+    });
+    await expect.poll(() => page.getByTestId("graph-3d").evaluate((element) => {
+      const drawn = element.querySelector("canvas")!.getBoundingClientRect();
+      return Math.round(drawn.width) === element.clientWidth && Math.round(drawn.height) === element.clientHeight;
+    })).toBe(true);
     expect(focused.model).toBe("WorkSlice");
     await expect(page.locator(".graph-toolbar .container-map-summary")).toContainText("by readiness");
   });
@@ -2879,9 +3070,6 @@ test.describe("flight-deck focus from every view", () => {
       await expect(panel).toBeVisible();
       const fit = await panel.evaluate((element) => {
         const aside = element as HTMLElement;
-        aside.style.width = "240px";
-        aside.style.boxSizing = "border-box";
-        aside.style.justifySelf = "end";
         // CI's system font is wider than the one here.
         aside.style.letterSpacing = "0.08em";
         const edge = aside.getBoundingClientRect();
@@ -2890,9 +3078,19 @@ test.describe("flight-deck focus from every view", () => {
           const box = button.getBoundingClientRect();
           return { text: button.textContent ?? "", left: box.left - edge.left, right: edge.right - box.right, clipped: button.scrollWidth > button.clientWidth + 1 };
         });
-        return { width: edge.width, overflow: aside.scrollWidth - aside.clientWidth, padding, buttons };
+        // Each row: the main action, and the other direction beside or under it.
+        const rows = [...aside.querySelectorAll<HTMLElement>(".focus-action")].map((row) => {
+          const [main, other] = [...row.querySelectorAll<HTMLElement>("button")].map((button) => button.getBoundingClientRect());
+          return { mainTop: main.top, mainHeight: main.height, otherTop: other.top, otherHeight: other.height, beside: other.top < main.bottom };
+        });
+        return { width: edge.width, overflow: aside.scrollWidth - aside.clientWidth, padding, buttons, rows };
       });
-      expect(fit.width, label).toBe(240);
+      expect(fit.width, label).toBe(SELECTION_PANEL_MIN_WIDTH);
+      for (const row of fit.rows) {
+        // The other direction keeps its own height: it does not stretch beside a wrapped label.
+        expect(row.otherHeight, `${label}: the other direction's height`).toBeLessThanOrEqual(40);
+        if (row.beside) expect(row.otherTop, `${label}: aligned to the top of its row`).toBeCloseTo(row.mainTop, 0);
+      }
       expect(fit.overflow, `${label}: no sideways scroll`).toBeLessThanOrEqual(0);
       expect(fit.buttons.length, label).toBeGreaterThan(0);
       for (const button of fit.buttons) {
@@ -2905,6 +3103,8 @@ test.describe("flight-deck focus from every view", () => {
       const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
       cy.getElementById("14").emit("tap");
     });
+    // The panel at its narrowest.
+    await setPanelWidth(page, SELECTION_PANEL_MIN_WIDTH);
     await narrow("a record");
     await canvas2d(page).evaluate((element) => {
       const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
@@ -2912,6 +3112,19 @@ test.describe("flight-deck focus from every view", () => {
     });
     await expect(selectionPanel(page).getByRole("group", { name: "Focus view" }).getByRole("button")).toHaveCount(4);
     await narrow("a link");
+    // At the default width a link's rows hold a wrapped label and the other direction beside it.
+    await selectionPanel(page).evaluate((element) => { (element as HTMLElement).style.letterSpacing = ""; });
+    await setPanelWidth(page, SELECTION_PANEL_DEFAULT_WIDTH);
+    const rows = await selectionPanel(page).evaluate((element) => [...element.querySelectorAll<HTMLElement>(".focus-action")].map((row) => {
+      const [main, other] = [...row.querySelectorAll<HTMLElement>("button")].map((button) => button.getBoundingClientRect());
+      return { mainTop: Math.round(main.top), mainHeight: main.height, otherTop: Math.round(other.top), otherHeight: other.height };
+    }));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.otherTop).toBe(row.mainTop);
+      expect(row.otherHeight).toBeLessThanOrEqual(40);
+      expect(row.mainHeight).toBeGreaterThan(row.otherHeight);
+    }
   });
 
   // The Schema view offers the same focus on a model: the model and the models it links to and
