@@ -47,6 +47,7 @@ __pycache__/
 grm-flight-deck/.vite/
 grm-flight-deck/playwright-report/
 grm-flight-deck/test-results/
+grm-flight-deck/.test-build/
 
 # local persistence and scratch databases
 test-dbs/
