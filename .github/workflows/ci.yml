@@ -186,7 +186,10 @@ jobs:
   # need no GRM service and no gateway, and draw WebGL in software.
   flight-deck-ui:
     name: flight-deck-ui (build, unit and browser tests)
-    runs-on: ubuntu-latest
+    # Pinned: the Playwright version in package-lock.json installs Chromium only
+    # on the Ubuntu releases it knows, and ubuntu-latest moved past them. Raise
+    # this together with @playwright/test.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     defaults:
