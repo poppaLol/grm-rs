@@ -28,3 +28,4 @@ Current records:
 - [ADR 0013: Establish SOML Primitive Value Types](0013-establish-soml-primitive-value-types.md)
 - [ADR 0014: Attribute Project Memory To End-User Principals And Their Agents](0014-attribute-project-memory-to-end-user-principals.md) (proposed)
 - [ADR 0015: Version Workspaces And Apply Breaking Changes Through Recorded Migrations](0015-version-workspaces-and-record-migrations.md) (proposed)
+- [ADR 0016: Let Clients Subscribe To Workspace Changes, Then Record Them In A Service-Owned Change Log](0016-record-committed-writes-and-let-clients-subscribe.md) (proposed)
