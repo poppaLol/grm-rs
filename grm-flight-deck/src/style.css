@@ -757,6 +757,35 @@ body.selection-panel-resizing {
   font: 0.75rem ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+/* A catalogue entry that selects its model: it reads as the entry it replaces. */
+.model-list-button {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 0.1rem 0.25rem;
+  margin: -0.1rem -0.25rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-align: left;
+}
+
+.model-list-button:hover,
+.model-list-button[aria-pressed="true"] {
+  background: #1b2a30;
+  color: #e8edf0;
+}
+
+.model-list-button[aria-pressed="true"] {
+  color: #ffd166;
+}
+
 .model-list li span:last-child {
   min-width: 0;
   overflow: hidden;

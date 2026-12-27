@@ -392,6 +392,9 @@ name, legend and hints say "model" wherever the record focus says "record".
   card in the 2D or 3D Schema view, or select a relationship and choose
   `Focus on source` or `Focus on target` for the model at either end. The
   direction and depth last used are shared with the record focus.
+- **Keyboard.** The node models in the Schema catalogue are buttons: `Enter`
+  on one selects that model, as clicking its card does, which puts its
+  definition and `Focus on this model` in the selection panel.
 - **What it shows.** The model at the left, a branch for each relationship
   model with its direction, and under each branch the models at the other end.
   `1`, `2`, `3` walk further through the schema, and `Out` / `Out + in` mean
