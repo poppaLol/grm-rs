@@ -1815,6 +1815,13 @@ test.describe("flight-deck selection panel width", () => {
     expect(await width(shell)).toBeGreaterThanOrEqual(SELECTION_PANEL_GRAPH_RESERVE);
     await page.waitForTimeout(400);
     await page.screenshot({ path: "test-results/selection-panel-2d-widest.png" });
+    // The narrowed graph is framed below its toolbar, not under it.
+    const clear = await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      const toolbar = element.closest(".graph-shell")!.querySelector(".graph-toolbar")!.getBoundingClientRect();
+      return { top: cy.elements().renderedBoundingBox().y1, toolbarBottom: toolbar.bottom - element.getBoundingClientRect().top };
+    });
+    expect(clear.top).toBeGreaterThanOrEqual(clear.toolbarBottom);
     await dragHandleBy(page, 1200);
     expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
     await page.waitForTimeout(400);
@@ -1876,6 +1883,72 @@ test.describe("flight-deck selection panel width", () => {
     await expect(panel(page)).toBeVisible();
     await expect(handle(page)).toBeHidden();
     expect(await width(panel(page))).toBe(390);
+  });
+
+  test("the focus view is framed again below its toolbar when the panel edge moves, unless the camera was moved by hand", async ({ page }) => {
+    type Box = { x: number; y: number; z: number; w: number; h: number; d: number };
+    type Host = HTMLElement & {
+      __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number }; cameraPosition(): { x: number; y: number; z: number } };
+      __flightDeckFocusLayout: { boxes: Box[] };
+    };
+    const canvas = page.getByTestId("focus-3d");
+    /** Where the highest corner of any box is on screen, against the bottom of the toolbar. */
+    const framing = () => canvas.evaluate((element) => {
+      const host = element as Host;
+      const rect = element.getBoundingClientRect();
+      let top = Infinity;
+      for (const box of host.__flightDeckFocusLayout.boxes) {
+        for (const dx of [-0.5, 0.5]) for (const dz of [-0.5, 0.5]) for (const dy of [-0.5, 0.5]) {
+          top = Math.min(top, host.__flightDeckFocus.graph2ScreenCoords(box.x + dx * box.w, box.y + dy * box.h, box.z + dz * box.d).y);
+        }
+      }
+      const toolbar = element.closest(".focus-shell")!.querySelector(".graph-toolbar")!.getBoundingClientRect();
+      const camera = host.__flightDeckFocus.cameraPosition();
+      return { top, toolbarBottom: toolbar.bottom - rect.top, toolbarTop: toolbar.top - rect.top, height: rect.height, camera: [camera.x, camera.y, camera.z].map((value) => Math.round(value * 100) / 100) };
+    });
+
+    await selectRecord(page, "14");
+    await panel(page).getByRole("button", { name: "Focus on this record" }).click();
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+    await page.waitForTimeout(900);
+    const wide = await framing();
+    expect(wide.top).toBeGreaterThanOrEqual(wide.toolbarBottom);
+
+    // Widest panel: the view is narrow enough for the toolbar to drop under the breadcrumb, and
+    // the tree is framed again under where the toolbar is now.
+    await dragHandleBy(page, -1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await page.waitForTimeout(900);
+    const narrow = await framing();
+    expect(narrow.toolbarTop).toBeGreaterThan(wide.toolbarTop);
+    expect(narrow.camera).not.toEqual(wide.camera);
+    expect(narrow.top).toBeGreaterThanOrEqual(narrow.toolbarBottom);
+    expect(narrow.top).toBeLessThan(narrow.toolbarBottom + narrow.height / 3);
+    await page.screenshot({ path: "test-results/selection-panel-focus-widest-fixed.png" });
+
+    // A camera the reader has moved is left where they put it.
+    const box = (await canvas.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.7);
+    await page.mouse.wheel(0, -400);
+    await page.waitForTimeout(400);
+    const zoomed = await framing();
+    expect(zoomed.camera).not.toEqual(narrow.camera);
+    await dragHandleBy(page, 1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await page.waitForTimeout(900);
+    expect((await framing()).camera).toEqual(zoomed.camera);
+
+    // Fit takes the view back, and from then on it follows the size again.
+    await page.getByRole("button", { name: "Fit", exact: true }).click();
+    await page.waitForTimeout(900);
+    const fitted = await framing();
+    expect(fitted.camera).not.toEqual(zoomed.camera);
+    expect(fitted.top).toBeGreaterThanOrEqual(fitted.toolbarBottom);
+    await dragHandleBy(page, -300);
+    await page.waitForTimeout(900);
+    const again = await framing();
+    expect(again.camera).not.toEqual(fitted.camera);
+    expect(again.top).toBeGreaterThanOrEqual(again.toolbarBottom);
   });
 
   test("the panel edge works in 3D, the focus view, Schema and the Design preview, and Audit has none", async ({ page }) => {

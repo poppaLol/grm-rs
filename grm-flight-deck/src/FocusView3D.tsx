@@ -63,6 +63,9 @@ const VIEW_DIRECTIONS: Record<ViewAngle, Point3> = {
 const LABEL_SCALE = 10;
 // Two clicks on a record within this long re-focus on it.
 const DOUBLE_CLICK_MS = 450;
+// How long the canvas size must hold still before the tree is framed again, and how long that takes.
+const RESIZE_REFIT_DELAY_MS = 120;
+const RESIZE_REFIT_MS = 200;
 
 export default function FocusView3D({
   focus,
@@ -96,6 +99,9 @@ export default function FocusView3D({
   angleRef.current = angle;
   // The camera is framed afresh for a new focus or new bounds, and left alone on a refresh.
   const framedRef = useRef("");
+  // Set when the reader orbits, zooms or pans; cleared by every fit.
+  const movedByHandRef = useRef(false);
+  const fitRef = useRef<(ms: number) => void>(() => {});
 
   const result = focus.result;
   const tree = useMemo(() => result ? buildFocusTree(result, visualBands) : null, [result, visualBands]);
@@ -163,13 +169,36 @@ export default function FocusView3D({
     graph.scene().add(outline);
     outlineRef.current = outline;
 
+    // A camera moved by hand is the reader's own view: only a view still as it was framed is
+    // framed again when the canvas changes size. The controls report a change while they are in
+    // use (between "start" and "end") only when the pointer or wheel has moved the camera.
+    const controls = graph.controls() as { addEventListener?: (type: string, listener: () => void) => void };
+    let handling = false;
+    controls.addEventListener?.("start", () => { handling = true; });
+    controls.addEventListener?.("end", () => { handling = false; });
+    controls.addEventListener?.("change", () => {
+      if (handling) movedByHandRef.current = true;
+    });
+
+    let canvasWidth = element.clientWidth;
+    let canvasHeight = element.clientHeight;
+    let refitTimer: number | undefined;
     const resizeObserver = new ResizeObserver(() => {
-      graph.width(element.clientWidth).height(element.clientHeight);
+      if (element.clientWidth === canvasWidth && element.clientHeight === canvasHeight) return;
+      canvasWidth = element.clientWidth;
+      canvasHeight = element.clientHeight;
+      graph.width(canvasWidth).height(canvasHeight);
+      // Framed again once the size has settled, clear of the toolbar as it is at the new width.
+      window.clearTimeout(refitTimer);
+      refitTimer = window.setTimeout(() => {
+        if (!movedByHandRef.current) fitRef.current(RESIZE_REFIT_MS);
+      }, RESIZE_REFIT_DELAY_MS);
     });
     resizeObserver.observe(element);
     (element as HTMLElement & { __flightDeckFocus?: Graph }).__flightDeckFocus = graph;
 
     return () => {
+      window.clearTimeout(refitTimer);
       resizeObserver.disconnect();
       delete (element as HTMLElement & { __flightDeckFocus?: Graph }).__flightDeckFocus;
       sceneRef.current?.dispose();
@@ -216,8 +245,12 @@ export default function FocusView3D({
       bottom: Math.min(0.25, 44 / height),
       left: Math.min(0.2, 20 / width)
     });
-    if (placed) graph.cameraPosition(placed.position, placed.target, ms);
+    if (placed) {
+      movedByHandRef.current = false;
+      graph.cameraPosition(placed.position, placed.target, ms);
+    }
   };
+  fitRef.current = fit;
 
   // Load (or reload) the tree.
   useEffect(() => {
