@@ -8,13 +8,13 @@ backend capability details between versions.
 
 - Distribution name: `grm-rs`
 - Import name: `grm_rs`
-- Python release candidate: `0.4.0` (not published by merging the release PR)
-- Previously published Python version: `0.3.0`
+- Published Python version: `0.4.0` (on PyPI since 2026-12-27)
+- Previous Python version: `0.3.0`
 
 Pip uses `==` for versions:
 
 ```bash
-python -m pip install grm-rs==0.3.0
+python -m pip install grm-rs==0.4.0
 ```
 
 To install the latest available release without naming its version:
@@ -94,7 +94,7 @@ Configure the PyPI trusted publisher with:
 The workflow requests GitHub's OIDC identity only in the publish job and uses
 the `pypa/gh-action-pypi-publish` action to upload the distributions.
 
-## Release 0.4.0 Candidate
+## Release 0.4.0
 
 From 0.4.0 the Python package shares its version number with the Rust crates,
 the Docker images and the Flight Deck. `CHANGELOG.md` at the repository root
@@ -112,9 +112,12 @@ values with an RFC3339 timestamp containing an explicit timezone:
 
 Native Python `datetime.datetime` objects are not converted automatically.
 
-Merge the candidate PR first, then run `Python Wheels` from `main` with publishing
-disabled to inspect the artifacts. Each platform installs its candidate wheel
-and runs `tests/python_bindings_smoke.py` before artifacts can be published.
-When ready, run from `main` with `publish_pypi=true` and, optionally,
-`publish_release=true` using `release_tag=grm-python-v0.4.0`.
-The GitHub release is a draft; PyPI publishing is a separate explicit action.
+## Releasing A New Version
+
+Merging a release PR publishes nothing. After it merges, run `Python Wheels`
+from `main` with publishing disabled to inspect the artifacts. Each platform
+installs its wheel and runs `tests/python_bindings_smoke.py` before artifacts
+can be published. When ready, run from `main` with `publish_pypi=true` and,
+optionally, `publish_release=true` with `release_tag` set to the release's
+tag, such as `grm-python-v0.4.0`. The GitHub release is created as a draft;
+publishing it, and publishing to PyPI, are separate explicit actions.
