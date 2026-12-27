@@ -1799,6 +1799,11 @@ button.focus-crumb:hover {
   background: linear-gradient(90deg, #2f9fd0 0 34%, #8f7be8 34% 67%, #d46d7d 67%);
 }
 
+.focus-arrow-key {
+  width: 1.4rem;
+  height: 0.65rem;
+}
+
 .focus-shell .graph-3d-hint {
   bottom: 2.9rem;
 }

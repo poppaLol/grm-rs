@@ -282,12 +282,34 @@ export interface FocusBox {
   orderedBy?: string;
 }
 
-/** A straight connector on the ground, from (x1, z1) to (x2, z2). */
+/**
+ * A straight connector on the ground, from (x1, z1) to (x2, z2). A record's connectors meet on
+ * a spine half way across the clear ground to the next column.
+ */
 export type FocusLine = [number, number, number, number];
+
+/**
+ * An arrowhead lying on a connector, showing which way the links it carries point. Connectors
+ * that carry one run along x, so the head points either away from the focused record or back
+ * towards it.
+ */
+export interface FocusArrow {
+  /** The middle of the head, on the ground. */
+  x: number;
+  z: number;
+  /** 1: the head points along +x, away from the focused record; -1: back towards it. */
+  toward: 1 | -1;
+  /** out: the links leave the record nearer the root; in: they arrive at it. */
+  direction: FocusDirection;
+  /** The box the head sits in front of: a branch, or the first record its connector reaches. */
+  key: string;
+}
 
 export interface FocusLayout {
   boxes: FocusBox[];
   lines: FocusLine[];
+  /** One head in front of each branch, and one in front of each record or row of records. */
+  arrows: FocusArrow[];
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number; maxY: number };
 }
 
@@ -347,6 +369,11 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
   // Placed along "s", which grows away from the camera; turned into z at the end.
   const boxes: FocusBox[] = [];
   const lines: FocusLine[] = [];
+  const arrows: FocusArrow[] = [];
+  // A head sits in the clear ground between a spine and the box its connector runs to.
+  const arrow = (spine: number, s: number, branch: FocusBranch, key: string) => {
+    arrows.push({ x: spine + COLUMN_GAP / 4, z: s, toward: branch.direction === "out" ? 1 : -1, direction: branch.direction, key });
+  };
   const recordBox = (node: FocusTreeNode, left: number, s: number): FocusBox => {
     const size = node.depth === 0 ? FOCUS_SIZES.root : FOCUS_SIZES.record;
     const status = focusStatus(node.node.props.status);
@@ -392,7 +419,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
         x: headerX, y: FOCUS_SIZES.branch.h / 2, z: headerS,
         ...FOCUS_SIZES.branch,
         model: branch.childModel,
-        tag: `${branch.direction === "in" ? "← " : ""}${branch.edgeModel}`,
+        tag: branch.edgeModel,
         title: `${branch.children.length} ${branch.childModel}`,
         status: null,
         statusText: "",
@@ -405,6 +432,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
         orderedBy: branch.orderedBy
       });
       lines.push([spineX, headerS, headerX, headerS], [headerX, headerS, childSpineX, headerS]);
+      arrow(spineX, headerS, branch, branch.key);
 
       const childStops: number[] = [headerS];
       if (branch.children.every(isLeaf)) {
@@ -412,6 +440,8 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
           const rowS = cursor + (r + 0.5) * pitch;
           childStops.push(rowS);
           row.forEach((child, c) => recordBox(child, childLeft + c * (FOCUS_SIZES.record.w + ITEM_GAP), rowS));
+          // One head for the row: one between each pair would read as a chain from record to record.
+          arrow(childSpineX, rowS, branch, row[0].key);
           lines.push([childSpineX, rowS, childLeft + (row.length - 1) * (FOCUS_SIZES.record.w + ITEM_GAP) + FOCUS_SIZES.record.w / 2, rowS]);
         });
       } else {
@@ -420,6 +450,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
           const placed = place(child, childLeft, childStart);
           childStops.push(placed.z);
           lines.push([childSpineX, placed.z, placed.x, placed.z]);
+          arrow(childSpineX, placed.z, branch, child.key);
           childStart += extentOf(child);
         }
       }
@@ -447,6 +478,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
     lines: lines
       .filter(([x1, s1, x2, s2]) => x1 !== x2 || s1 !== s2)
       .map(([x1, s1, x2, s2]) => [round(x1 - midX), round(midS - s1), round(x2 - midX), round(midS - s2)]),
+    arrows: arrows.map((entry) => ({ ...entry, x: round(entry.x - midX), z: round(midS - entry.z) })),
     bounds: {
       minX: round(xs.min - midX), maxX: round(xs.max - midX),
       minZ: round(midS - ss.max), maxZ: round(midS - ss.min),
