@@ -1,0 +1,286 @@
+# ADR 0017: Add Row Results And Aggregation To The Typed Query, Then Accept A Cypher/GQL Read Subset As Text
+
+Status: Proposed (draft for the owner's review)
+
+Date: 2026-12-27
+
+## Context
+
+A GRM query returns one thing per row: a node or an edge. A read is written as
+`node.find` or `edge.find` with filters, traversal steps, an order and a
+limit, and every surface (the CLI, Python, MCP, the Flight Deck gateway) maps
+onto the same typed request.
+
+That is enough to fetch records and too little to ask questions of them:
+
+- **No row can hold two things.** "This session, the project it worked on, and
+  the minutes on the link between them" needs three calls and a join in the
+  client (GitHub #153).
+- **Nothing can be added up.** There is no count over a filtered query, no
+  sum, minimum or maximum, and no grouping. "Minutes per project for a week"
+  means fetching every row and doing the arithmetic in the client, which for
+  an agent means a language model adding numbers (#154).
+- **A traversal does not say how it got there.** The service returns the
+  record at the end of a path, not the path, so graph-shaped output works only
+  against a local copy of a workspace (#155).
+- **Filters are a flat list joined by "and".** There is no "or" and no "not",
+  so "status does not contain completed" cannot be written.
+- **The dialect is GRM's own.** People and language models already write
+  Cypher; `via=out:DAY_HAS_SESSION:WorkSession` has to be taught each time
+  (#158).
+
+The missing capabilities are what `MATCH … RETURN` provides in Cypher. Cypher
+is Neo4j's language, openCypher is its open specification, and GQL
+(ISO/IEC 39075:2024) is the ISO standard that grew out of it. GRM already
+writes Cypher outwards, to translate its typed query for the Neo4j backend. It
+does not read it.
+
+Three things already in place shape the decision:
+
+- **The service takes typed requests, not text** (ADR 0002, ADR 0004), and
+  stays strict about typed values, with typing done by the client through one
+  shared core module (decided 2026-12-25 and 2026-12-26).
+- **The query conformance corpus** runs the same queries through the engine,
+  the service, the CLI, the gateway, MCP and Python and compares each against
+  an independent evaluator. New query features can be held to it from their
+  first day.
+- **`docs/query-language-design.md`** has so far aimed to grow `node.find`
+  "without jumping straight to a whole new DSL". This ADR changes that aim.
+
+The owner's position, which this ADR adopts, is that GRM was not meant to have
+a query language and should not come to depend on one. Query text is
+interpreted: it is assembled at run time, evaluated by whatever receives it,
+and so open to injection and to abuse in a way a typed request is not. A typed
+query built in code is checked by the compiler and the schema, carries values
+as values and never as text, and is far harder to bend to another purpose. The
+order of preference is: build the query in code against the typed API; if text
+must be used, pass every value as a parameter; never build query text by
+joining strings.
+
+## Decision
+
+GRM gains the missing query capabilities **in the typed query first**, in a
+fixed order. The typed query, reached from code or over gRPC, is the interface
+that applications and system functions use. GRM then accepts a **read-only
+subset of Cypher/GQL as text**, for people and agents exploring a workspace,
+which maps onto the same typed query. The language is a way of writing a typed
+query. It is never a second engine, and the service contract stays typed.
+
+### 1. The typed query is the interface; text is for exploration
+
+- **Everything the language can say, the typed API can say.** Each capability
+  exists in the typed query before any text form of it exists, so no client
+  ever needs query text to reach a feature.
+- **Code uses the typed API.** Rust, Python and any other language build the
+  query as data: in process against an embedded workspace, or as a gRPC
+  request to the service. This is the documented and recommended way to use
+  GRM from a program, and it is what GRM's own components use: the service,
+  the gateway's snapshot and focus reads, MCP's structured tools and the
+  Flight Deck's views all work through typed requests. The one place GRM
+  writes query text itself is the translation of a typed query into Cypher
+  for the Neo4j backend, which already follows the rule below: values travel
+  as parameters and names are escaped.
+- **Text is for exploration.** A person at the CLI or the Flight Deck, or an
+  agent asking a one-off question, may write a query as text. It is a
+  convenience at the edge, in the same position as CLI command text today.
+- **Text is never the contract.** The service does not accept it
+  (section 4), and it is parsed into the typed query before anything is
+  checked, authorized or run.
+- **Values are never spliced into text.** Where text is used, values are
+  passed as parameters (`$name`), which are typed against the schema and
+  carried as values. The documentation shows only that form, and a text query
+  can do nothing a typed query cannot: it is read-only, it cannot call
+  procedures or reach outside the workspace, and it is bounded like any other
+  read.
+
+### 2. Capability goes into the typed query, in this order
+
+Each step is usable through the typed API on its own, before any text language
+exists, and each is added to the conformance corpus and its evaluator as it
+lands.
+
+| Step | Adds | Unlocks |
+|---|---|---|
+| 1. Rows | A result row holds several columns. A column is a matched node, a matched edge, or one property of either, with an optional name. | Joins done by the service; the base for every later step. |
+| 2. Aggregation | `count`, `count distinct`, `sum`, `min`, `max`, `avg` over the matched rows, grouped by the columns that are not aggregates. | Totals and counts without fetching every row. |
+| 3. Conditions | "Or" and "not" in filters, with brackets, in place of a flat list joined by "and". | Exclusions and alternatives in one query. |
+| 4. Paths | A column can be the matched path: its nodes and edges in order. | Graph-shaped output from the live service. |
+
+A result is a list of named columns and a list of rows. A cell is a node, an
+edge, a typed scalar value, a path, or null. A query that returns one node or
+one edge per row, as every query does today, keeps today's result shape, so
+existing clients are unaffected.
+
+Rules that hold across the steps:
+
+- **Missing values.** A field that is absent is null. A comparison with null
+  does not match. Aggregates skip nulls, and `count` of a column counts the
+  rows where it is not null.
+- **Typed values** (ADR 0013). An `int` sum that overflows is an error, never
+  a wrapped number. A `decimal` sum is exact. Durations sum. `min` and `max`
+  on dates, datetimes and bytes use the existing ordering. A sum over a field
+  whose type cannot be added is an error that names the field and its type.
+- **Permissions are unchanged.** A read is classified from the typed query,
+  per traversal step and per model, as it is today. A projection or an
+  aggregate over a model needs the same permission as reading that model.
+- **Bounds.** A query still returns a bounded number of rows. An aggregate
+  reads every matched row to produce a few, so the limit on returned rows does
+  not bound its work; see the open questions.
+
+### 3. A read-only text language that is a subset of Cypher and GQL
+
+Once steps 1 to 3 exist, GRM can accept query text, for the exploratory use
+section 1 describes.
+
+- **Which language.** The common core of openCypher and GQL. Where the two
+  spell something differently, GRM accepts the spelling valid in both, and
+  where there is none it accepts the openCypher spelling and says so in the
+  documented subset. The aim is that a query GRM accepts means the same in
+  Neo4j.
+- **Read only.** `MATCH`, `WHERE`, `RETURN` (with `AS` and `DISTINCT`),
+  aggregation with Cypher's implicit grouping, `ORDER BY`, `SKIP`, `LIMIT`,
+  and parameters (`$name`). Writes stay on the typed operations.
+- **First version of the pattern.** One path: nodes with one model each,
+  joined by links with one link model and a direction each, which is what a
+  traversal can express today.
+- **Values.** `date()`, `datetime()` and `duration()` produce GRM's typed
+  values. A plain string compared with a field that is not a string is read
+  as that field's type, by the rule the CLI, MCP and Python already share.
+- **Anything else is refused by name.** A query that uses a construct outside
+  the subset (`OPTIONAL MATCH`, `WITH`, several patterns, variable-length
+  paths, `collect()`, any write clause) fails with an error that names the
+  construct and says it is not supported. GRM never accepts a query and runs
+  something slightly different. A language that looks like Cypher and
+  silently differs is worse than none.
+- **A documented subset.** One page lists what is accepted, with examples, and
+  is checked against the parser's tests.
+
+Example, the daily total by project that needs three calls and a client-side
+join today:
+
+```cypher
+MATCH (d:Day {date: date('2026-12-26')})-[:DAY_HAS_SESSION]->(s:WorkSession)
+      -[w:SESSION_WORKED_ON_PROJECT]->(p:Project)
+RETURN p.name, sum(w.minutes) AS minutes
+ORDER BY minutes DESC
+```
+
+### 4. Where the text is read
+
+One parser, in the shared core, turns query text into the typed query, next to
+the module that already types values for every client. The CLI, the Python
+bindings, MCP and the Flight Deck gateway are all built on that core: they
+parse the text, type its values against the schema, and send the typed
+request. The service receives no query text, and its contract, permission
+checks and audit records are untouched.
+
+A client that is not built on the core, such as one written in another
+language, uses the typed API. Whether the service should also offer a call
+that accepts text is left open below.
+
+### 5. `node.find` stays
+
+`node.find` and `edge.find` remain, as shorthand, and map onto the same typed
+query as before. They gain nothing new from this ADR: rows, aggregation and
+conditions are written in the query language or through the typed API. Nothing
+is retired.
+
+The text that MCP's `grm_query` accepts today is CLI command text, and the
+Python `Neo4jSession.execute_query` passes Cypher straight to Neo4j. Neither
+is the portable language of this ADR, and both keep working as they do.
+
+### 6. Both backends
+
+Each step is implemented for the in-memory engine and in the translation to
+Cypher for the Neo4j backend, and tested in the existing Neo4j CI job. The
+conformance corpus is the reference for what a query means; where Neo4j
+disagrees with it, that is recorded as a difference, not hidden.
+
+## Consequences
+
+Positive:
+
+- Questions that need several calls and client-side arithmetic become one
+  query, with the arithmetic done on typed values by the engine.
+- Programs keep a typed, compiled path to every capability and never need
+  query text. The interpreted form is confined to exploration, is read-only,
+  and reaches the service only as a typed request, so there is no query
+  string for an attacker to inject into.
+- Agents and people exploring a workspace write a language they already know.
+  Less of each agent session is spent learning GRM's dialect and working
+  around it.
+- Every surface gains the capability at once, because it lands in the typed
+  query that all of them share.
+- The service contract stays typed. Permissions and audit keep working from
+  the parsed query, never from text.
+- The Flight Deck gets what a query-first view needs: a result with named
+  columns, and paths to draw.
+- Each step is useful alone. Stopping after step 2 still delivers totals
+  through the typed API.
+
+Negative:
+
+- It is a large piece of work: a change to the engine's result type, the
+  service protocol, four clients, the Neo4j translation, the corpus and its
+  evaluator, before any query text is parsed.
+- GRM takes on a parser and a documented subset to maintain, and a promise
+  that what it accepts means what Cypher means. Each construct added later
+  carries that promise.
+- A text language, once offered, invites use in programs, where a typed query
+  belongs. A program that builds query text from untrusted input can be made
+  to read more than it meant to, within what its principal may read. GRM can
+  make the typed path the easy one and document the rule; it cannot stop a
+  client from joining strings.
+- A subset disappoints: people will paste Cypher that GRM refuses. The named
+  error is the mitigation, not a cure.
+- Two ways to write a read now exist, `node.find` and the query language, and
+  documentation and help text must say which to reach for.
+- Aggregation makes it possible to ask a small question that reads a whole
+  workspace. The service needs a way to bound that work.
+
+## Non-goals
+
+- A query language as GRM's primary interface, or as the way programs and
+  GRM's own components use it.
+- Writes through query text (`CREATE`, `MERGE`, `SET`, `DELETE`).
+- Full openCypher or GQL conformance.
+- `OPTIONAL MATCH`, `WITH`, subqueries, several patterns in one `MATCH`,
+  variable-length paths, and list values such as `collect()`. Each is a
+  possible later step with its own decision; lists were deferred by ADR 0013.
+- Query planning or new indexes for speed. Correct first; the existing
+  explain and profile calls show the cost.
+- Merging overlapping time intervals, which is application logic, not an
+  aggregate.
+
+## Open questions
+
+1. **How is an aggregate's work bounded?** A cap on rows scanned, a time
+   limit, or both, and what the caller is told when it is reached. A wrong
+   total must never be returned as if it were complete.
+2. **Should the service ever accept query text?** Parsing in the core serves
+   every first-party client. A client in another language builds the typed
+   request, which section 1 says is the right way for a program in any case.
+   A service call that parsed text would put an interpreter on the service
+   boundary. Proposed: no, and not only for the first version.
+3. **Is the text language needed at all, and when?** Steps 1 to 4 of section 2
+   deliver every capability through the typed API. The text language is the
+   last piece and the only one that adds an interpreter. It can be decided
+   again once the typed steps are in use: if agents and people manage well
+   with typed calls and `node.find`, it need not be built.
+4. **What do the surfaces call it?** A CLI command, an MCP tool and a Python
+   method are needed, and `grm_query` and `execute_query` are already taken by
+   older meanings. Proposed: decide the names before step 1 ships, so the
+   typed form and the text form share them.
+5. **How is "means the same as Cypher" checked?** The conformance corpus
+   checks GRM against its own evaluator. Whether the openCypher test suite can
+   be used for the accepted subset has not been looked at.
+6. **May Neo4j lag?** Section 6 says each step lands on both backends. The
+   owner said on 2026-12-25 to act as if no one uses the Neo4j connection. If
+   keeping it level slows the in-memory work, should a step be allowed to
+   ship with Neo4j reporting "not supported"?
+7. **How are nulls ordered,** and does that match what `node.find` does today
+   for records that lack the order field? Cypher puts nulls last in ascending
+   order. Not yet checked against the current behaviour.
+8. **Does `count(*)` over a model with no filter use the existing summary
+   counts,** or scan? A detail, but it is the first query most people will
+   try.
