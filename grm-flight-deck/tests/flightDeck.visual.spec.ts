@@ -3,6 +3,7 @@ import type { Core } from "cytoscape";
 import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
 import { fixtureFocusSnapshot, fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
 import { focusFromSnapshot } from "../src/focusTree";
+import { groupByStatus, statusGroup } from "../src/statusGroups";
 import {
   SELECTION_PANEL_DEFAULT_WIDTH,
   SELECTION_PANEL_GRAPH_RESERVE,
@@ -2049,6 +2050,266 @@ test.describe("flight-deck selection panel width", () => {
     expect(Math.abs(handleBox.y - panelBox.y)).toBeLessThanOrEqual(1);
     expect(Math.abs(handleBox.height - panelBox.height)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: "test-results/selection-panel-design.png" });
+  });
+});
+
+test.describe("flight-deck status lanes", () => {
+  // Two of these switch to 3D, whose layout alone takes four seconds a rebuild.
+  test.describe.configure({ timeout: TEST_3D_TIMEOUT_MS });
+
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  type Box = { x1: number; y1: number; x2: number; y2: number };
+  const inside = (inner: Box, outer: Box, slack = 1) =>
+    inner.x1 >= outer.x1 - slack && inner.y1 >= outer.y1 - slack && inner.x2 <= outer.x2 + slack && inner.y2 <= outer.y2 + slack;
+  const apart = (a: Box, b: Box) => a.x2 <= b.x1 || b.x2 <= a.x1 || a.y2 <= b.y1 || b.y2 <= a.y1;
+
+  /** Puts the Data graph into ordered bands for a model and field, through the Design tab. */
+  async function showBands(page: Page, model: string, field: string, more: { label: string; value: string }[] = []) {
+    await openDesignMode(page);
+    await page.getByRole("group", { name: "Visual layout strategy" }).getByRole("button", { name: "Ordered bands" }).click();
+    await page.getByLabel("Band model").selectOption(model);
+    await page.getByLabel("Order bands by").selectOption(field);
+    for (const { label, value } of more) await page.getByLabel(label).selectOption(value);
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect(page.getByLabel("Status lanes")).toBeVisible();
+  }
+
+  /** What the 2D ordered bands have drawn, or null while the graph is being rebuilt. */
+  async function bandGraph(page: Page) {
+    return page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg?: { cy?: Core } })._cyreg?.cy;
+      if (!cy || cy.destroyed() || document.querySelector(".rendering-overlay") || cy.nodes(".band-lane").length === 0) return null;
+      const box = (node: ReturnType<Core["nodes"]>[number], includeLabels: boolean) => {
+        const b = node.renderedBoundingBox({ includeLabels, includeOverlays: false });
+        return { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 };
+      };
+      const toolbar = document.querySelector(".graph-toolbar") as HTMLElement;
+      const all = cy.elements().renderedBoundingBox();
+      return {
+        zoom: cy.zoom(), pan: cy.pan(), width: cy.width(), height: cy.height(),
+        extent: { x1: all.x1, y1: all.y1, x2: all.x2, y2: all.y2 },
+        toolbarBottom: toolbar.getBoundingClientRect().bottom - element.getBoundingClientRect().top,
+        bands: cy.nodes(".band-lane").map((node) => ({ key: node.id().replace("band-lane:", ""), label: String(node.data("label")), outlined: node.hasClass("band-lane-outline"), box: box(node, false) })),
+        bandHeaders: cy.nodes(".band-header").not(".band-status-header").map((node) => ({ key: node.id(), box: box(node, true) })),
+        statusLanes: cy.nodes(".band-status-lane").map((node) => ({ key: String(node.data("statusGroup")), label: String(node.data("label")), color: String(node.data("color")), count: Number(node.data("count")), box: box(node, false) })),
+        statusHeaders: cy.nodes(".band-status-header").map((node) => ({ key: String(node.data("statusGroup")), label: node.style("label") as string, box: box(node, true) })),
+        cards: cy.nodes(".band-card").map((node) => ({ id: node.id(), statusGroup: String(node.data("statusGroup")), status: String((node.data("props") as { status?: string }).status), position: node.renderedPosition(), box: box(node, false) }))
+      };
+    });
+  }
+
+  /** The drawn bands once they show the given status lanes, by label and in drawing order. */
+  async function bandsWithLanes(page: Page, labels: string[]) {
+    await expect.poll(async () => (await bandGraph(page))?.statusLanes.map((lane) => lane.label) ?? null).toEqual(labels);
+    return (await bandGraph(page))!;
+  }
+
+  test("2D status lanes cross the bands in the order, labels and colours of the status groups", async ({ page }) => {
+    await showBands(page, "WorkSlice", "readiness");
+    // Off until asked for, as the 3D floors are.
+    await expect(page.getByLabel("Status lanes")).toHaveValue("none");
+    const plain = await bandsWithLanes(page, []);
+    expect(plain.bands.map((band) => band.label)).toEqual(["Completed", "readiness 2", "readiness 3", "readiness 4"]);
+    expect(plain.bands.every((band) => !band.outlined)).toBe(true);
+
+    await page.getByLabel("Status lanes").selectOption("status");
+    const drawn = await bandsWithLanes(page, ["done", "in progress", "planned"]);
+    await expect(page.locator(".graph-toolbar").getByRole("status")).toHaveText("4 bands by readiness, 3 status lanes");
+    await page.screenshot({ path: "test-results/status-lanes-2d.png" });
+
+    // The same groups, colours and counts as the shared rule gives the fixture's work slices.
+    const groups = groupByStatus(fixtureSnapshot.nodes.filter((node) => node.model === "WorkSlice")).groups;
+    expect(drawn.statusLanes.map((lane) => [lane.key, lane.label, lane.color, lane.count])).toEqual(groups.map((group) => [group.key, group.label, group.color, group.memberIds.length]));
+    // The bands are still there, in the same order, each now an outline around the tinted lanes.
+    expect(drawn.bands.map((band) => band.label)).toEqual(plain.bands.map((band) => band.label));
+    expect(drawn.bands.every((band) => band.outlined)).toBe(true);
+    for (let i = 1; i < drawn.bands.length; i += 1) expect(drawn.bands[i].box.x1).toBeGreaterThan(drawn.bands[i - 1].box.x2);
+
+    // Lanes run top to bottom in group order without overlapping, and span every band.
+    for (let i = 1; i < drawn.statusLanes.length; i += 1) expect(drawn.statusLanes[i].box.y1).toBeGreaterThan(drawn.statusLanes[i - 1].box.y2);
+    for (const lane of drawn.statusLanes) {
+      expect(lane.box.x1).toBeLessThan(drawn.bands[0].box.x1);
+      expect(lane.box.x2).toBeGreaterThanOrEqual(drawn.bands.at(-1)!.box.x2 - 1);
+    }
+
+    // Every card is inside the lane of its own status group, and inside its band.
+    expect(drawn.cards).toHaveLength(fixtureSnapshot.nodes.filter((node) => node.model === "WorkSlice").length);
+    for (const card of drawn.cards) {
+      expect(card.statusGroup, card.id).toBe(statusGroup(card.status));
+      const lane = drawn.statusLanes.find((entry) => entry.key === card.statusGroup)!;
+      expect(inside(card.box, lane.box), `${card.id} in the ${lane.label} lane`).toBe(true);
+      expect(drawn.bands.filter((band) => inside(card.box, band.box)), `${card.id} in one band`).toHaveLength(1);
+    }
+    // A blocked slice is in hand: it sits in the "in progress" lane, in the band of its readiness.
+    const blocked = drawn.cards.find((card) => card.id === "572")!;
+    expect(blocked.status).toBe("blocked");
+    expect(inside(blocked.box, drawn.statusLanes[1].box)).toBe(true);
+    expect(inside(blocked.box, drawn.bands.find((band) => band.label === "readiness 2")!.box)).toBe(true);
+    // Within a lane the records keep the band order: readiness never falls from left to right.
+    for (const lane of drawn.statusLanes) {
+      const leftToRight = drawn.cards.filter((card) => card.statusGroup === lane.key).sort((a, b) => a.position.x - b.position.x);
+      const readiness = leftToRight.map((card) => Number(fixtureSnapshot.nodes.find((node) => node.id === card.id)!.props.readiness));
+      expect(readiness, lane.label).toEqual([...readiness].sort((a, b) => a - b));
+    }
+
+    // Labels: each lane's is in the gutter of its own lane, left of the first band; each band's
+    // is over its own band and above the first lane; none overlaps another, and none is cut off.
+    expect(drawn.statusHeaders.map((header) => header.label)).toEqual(["done", "in progress", "planned"]);
+    for (const header of drawn.statusHeaders) {
+      const lane = drawn.statusLanes.find((entry) => entry.key === header.key)!;
+      expect(inside(header.box, lane.box), `${header.label} label inside its lane`).toBe(true);
+      expect(header.box.x2).toBeLessThan(drawn.bands[0].box.x1);
+    }
+    drawn.bandHeaders.forEach((header, i) => {
+      expect(header.box.x1).toBeGreaterThanOrEqual(drawn.bands[i].box.x1);
+      expect(header.box.x2).toBeLessThanOrEqual(drawn.bands[i].box.x2);
+      expect(header.box.y2).toBeLessThanOrEqual(drawn.statusLanes[0].box.y1);
+    });
+    const labels = [...drawn.statusHeaders, ...drawn.bandHeaders].map((header) => header.box);
+    for (let i = 0; i < labels.length; i += 1) for (let j = i + 1; j < labels.length; j += 1) expect(apart(labels[i], labels[j]), `labels ${i} and ${j}`).toBe(true);
+    // The whole drawing is in view, clear of the toolbar.
+    expect(drawn.extent.y1).toBeGreaterThanOrEqual(drawn.toolbarBottom);
+    expect(inside(drawn.extent, { x1: 0, y1: 0, x2: drawn.width, y2: drawn.height })).toBe(true);
+  });
+
+  test("3D floors hold each record on the floor of its 2D lane, and the choice is one setting", async ({ page }) => {
+    await showBands(page, "WorkSlice", "readiness");
+    await page.getByLabel("Status lanes").selectOption("status");
+    const drawn = await bandsWithLanes(page, ["done", "in progress", "planned"]);
+    const laneOf = new Map(drawn.cards.map((card) => [card.id, card.statusGroup]));
+
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d");
+    await layoutSettled3d(page);
+    // "Lanes: status" in 2D is "Floors: status" in 3D.
+    await expect(page.getByLabel("Floors")).toHaveValue("status");
+    const plan = await canvas3d.evaluate((element) => {
+      const boxes = (element as HTMLElement & { __flightDeck3dBoxes: { floors: { keys: string[]; labels: string[]; colors: string[] }; floorOf: Map<string, string>; boxes: { label: string }[] } }).__flightDeck3dBoxes;
+      return { floors: boxes.floors, floorOf: [...boxes.floorOf], boxes: boxes.boxes.map((box) => box.label) };
+    });
+    // Floors bottom to top are the lanes bottom to top, with the same labels and colours.
+    expect([...plan.floors.keys].reverse()).toEqual(drawn.statusLanes.map((lane) => lane.key));
+    expect([...plan.floors.labels].reverse()).toEqual(drawn.statusLanes.map((lane) => lane.label));
+    expect([...plan.floors.colors].reverse()).toEqual(drawn.statusLanes.map((lane) => lane.color));
+    expect(plan.boxes).toEqual(drawn.bands.map((band) => band.label));
+    const floorOf = new Map(plan.floorOf);
+    for (const [id, lane] of laneOf) expect(floorOf.get(id), id).toBe(lane);
+    await cameraAtRest(canvas3d);
+    await page.screenshot({ path: "test-results/status-lanes-3d.png" });
+
+    // Switched off in 3D, the lanes are off in 2D too.
+    await layoutRebuilt3d(page, () => page.getByLabel("Floors").selectOption("none"));
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
+    await expect(page.getByLabel("Status lanes")).toHaveValue("none");
+    await bandsWithLanes(page, []);
+  });
+
+  test("a model that is no roadmap gets lanes by its own status, in rows as well as columns", async ({ page }) => {
+    await showBands(page, "SecurityRequirement", "priority");
+    await page.getByLabel("Status lanes").selectOption("status");
+    const drawn = await bandsWithLanes(page, ["in progress", "planned"]);
+    expect(drawn.bands.map((band) => band.label)).toEqual(["recommended", "required"]);
+    const requirements = fixtureSnapshot.nodes.filter((node) => node.model === "SecurityRequirement");
+    expect(drawn.cards.map((card) => card.id).sort()).toEqual(requirements.map((node) => node.id).sort());
+    for (const card of drawn.cards) {
+      // "partial" and "active" are both in progress.
+      expect(card.statusGroup).toBe(statusGroup(card.status));
+      expect(inside(card.box, drawn.statusLanes.find((lane) => lane.key === card.statusGroup)!.box), card.id).toBe(true);
+    }
+    expect(drawn.cards.filter((card) => card.status === "partial").every((card) => card.statusGroup === "active")).toBe(true);
+    await page.screenshot({ path: "test-results/status-lanes-2d-requirements.png" });
+
+    // Top to bottom bands: the lanes become columns, left to right in the same order.
+    await openDesignMode(page);
+    await page.getByLabel("Band orientation").selectOption("rows");
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect.poll(async () => {
+      const graph = await bandGraph(page);
+      return graph && graph.statusLanes.length === 2 && graph.bands.length === 2 && graph.bands[1].box.y1 > graph.bands[0].box.y2;
+    }).toBe(true);
+    const rows = (await bandGraph(page))!;
+    expect(rows.statusLanes.map((lane) => lane.label)).toEqual(["in progress", "planned"]);
+    expect(rows.statusLanes[1].box.x1).toBeGreaterThan(rows.statusLanes[0].box.x2);
+    for (const header of rows.statusHeaders) {
+      const lane = rows.statusLanes.find((entry) => entry.key === header.key)!;
+      expect(inside(header.box, lane.box), `${header.label} label inside its lane`).toBe(true);
+      expect(header.box.y2).toBeLessThan(rows.bands[0].box.y1);
+    }
+    for (const card of rows.cards) {
+      expect(inside(card.box, rows.statusLanes.find((lane) => lane.key === card.statusGroup)!.box), card.id).toBe(true);
+    }
+  });
+
+  test("records with no status leave the bands as they were, and the lanes cannot be switched on", async ({ page }) => {
+    await showBands(page, "SecurityControl", "layer");
+    const before = await bandsWithLanes(page, []);
+    await page.getByLabel("Status lanes").selectOption("status");
+    await bandsWithLanes(page, ["in progress", "planned"]);
+
+    // Read the status from a field that holds none: every record is then without a status.
+    await openDesignMode(page);
+    await page.getByLabel("Band status field").selectOption("securityControlId");
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect(page.getByLabel("Status lanes")).toBeDisabled();
+    await expect(page.getByLabel("Status lanes")).toHaveValue("none");
+    const after = await bandsWithLanes(page, []);
+    expect(after.bands).toEqual(before.bands);
+    expect(after.cards.map((card) => [card.id, card.position])).toEqual(before.cards.map((card) => [card.id, card.position]));
+    expect(after.cards.every((card) => card.statusGroup === "none")).toBe(true);
+  });
+
+  test("a card cannot be dragged out of its status lane or its band, and Fit and a resize frame the bands alike", async ({ page }) => {
+    await showBands(page, "WorkSlice", "readiness");
+    await page.getByLabel("Status lanes").selectOption("status");
+    const drawn = await bandsWithLanes(page, ["done", "in progress", "planned"]);
+    const framed = { zoom: drawn.zoom, pan: drawn.pan };
+    const near = (a: typeof framed, b: typeof framed) =>
+      Math.abs(a.zoom - b.zoom) < 0.002 && Math.abs(a.pan.x - b.pan.x) < 1 && Math.abs(a.pan.y - b.pan.y) < 1;
+
+    // Drag a planned card up and to the left, far past the done lane and the first band.
+    const card = drawn.cards.find((entry) => entry.statusGroup === "planned")!;
+    const canvas = (await page.locator(".graph-canvas").boundingBox())!;
+    await page.mouse.move(canvas.x + card.position.x, canvas.y + card.position.y);
+    await page.mouse.down();
+    await page.mouse.move(canvas.x + drawn.statusLanes[0].box.x1 + 40, canvas.y + drawn.statusLanes[0].box.y1 + 30, { steps: 16 });
+    await page.mouse.up();
+    await expect(page.getByLabel("Arrangement moved", { exact: true })).toHaveText("*");
+    const moved = (await bandGraph(page))!;
+    const held = moved.cards.find((entry) => entry.id === card.id)!;
+    expect(held.position).not.toEqual(card.position);
+    expect(inside(held.box, moved.statusLanes.find((lane) => lane.key === "planned")!.box)).toBe(true);
+    const band = drawn.bands.find((entry) => inside(card.box, entry.box))!;
+    expect(inside(held.box, moved.bands.find((entry) => entry.key === band.key)!.box)).toBe(true);
+
+    // Back to the automatic layout: framed exactly as it first was.
+    await page.getByRole("button", { name: "Restore automatic layout" }).click();
+    await expect.poll(async () => { const graph = await bandGraph(page); return graph ? near(graph, framed) : false; }).toBe(true);
+
+    // A resize and back again ends at the first frame, and so does Fit after a zoom.
+    const canvas2d = page.locator(".graph-canvas");
+    await sizeSettled(canvas2d, () => page.setViewportSize({ width: 1180, height: 860 }));
+    const narrow = (await bandGraph(page))!;
+    expect(narrow.extent.y1).toBeGreaterThanOrEqual(narrow.toolbarBottom);
+    expect(inside(narrow.extent, { x1: 0, y1: 0, x2: narrow.width, y2: narrow.height })).toBe(true);
+    await sizeSettled(canvas2d, () => page.setViewportSize({ width: 1440, height: 1000 }));
+    await expect.poll(async () => { const graph = await bandGraph(page); return graph ? near(graph, framed) : false; }).toBe(true);
+
+    await canvas2d.evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.zoom(cy.zoom() * 1.7);
+    });
+    await page.getByRole("button", { name: "Fit", exact: true }).click();
+    await expect.poll(async () => { const graph = await bandGraph(page); return graph ? near(graph, framed) : false; }).toBe(true);
   });
 });
 
