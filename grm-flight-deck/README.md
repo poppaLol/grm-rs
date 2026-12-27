@@ -308,12 +308,21 @@ not drawing, so records moved by hand, the framing, the 3D camera and the
 selection are as they were left. A focus opened in the Design preview is shown
 in the preview, beside the design controls.
 
+The selection panel's edge can be dragged while a focus is open. The view
+behind does nothing about that while it is hidden: no layout, no fit. On
+return it is laid out exactly as it was left, in every layout, a grid
+included; only if its canvas is another size now is it framed again for that
+size (a 2D viewport fit; a 3D scene keeps its camera and simply draws at the
+new size). Records moved by hand keep their own framing, as they do on any
+resize.
+
 Double-click shares the pointer with other gestures, and takes nothing from
 them: the first click still selects the record, as a single click does, a drag
 is not a click, and collapsing a container region is a Design setting, not a
 gesture. What the first click sets off can move the record before the second
 click lands, though. In 2D, selecting a record can open the selection panel,
-which narrows the canvas and runs a force layout again. In 3D the first click
+which narrows the canvas: the graph is framed again, and a grid or hierarchy
+is laid out again. In 3D the first click
 starts the camera flying to the record, and pressing the pointer again stops a
 flight part of the way. So a double-click always means the record the first
 click landed on, whatever is under the pointer by the second: the second click
@@ -462,9 +471,6 @@ Limits, plainly:
 - Records in the graph and in the tree are picked with a pointer. Keyboard
   users can reach a record by entering its model and id, and then use the
   selection panel's buttons.
-- Selecting a record re-runs a 2D force layout when the selection panel opens
-  beside it (the canvas changes size); that is the graph's behaviour, not the
-  focus view's. What is restored is the view as it stood when focus was opened.
 - Records in the 3D force layouts drift a little for a few seconds after any
   click on one, focused or not.
 - In fixture mode the focus walks the fixture snapshot plus a small set of
@@ -526,8 +532,14 @@ Design preview, and is remembered in this browser under
 `grm-flight-deck.selection-panel-width.v1`; it is a layout preference like the
 hidden bars, not part of a profile or workspace. Below 980px the panel stacks
 under the graph at full width and has no edge to drag. The 2D graph follows the
-edge as it moves and is laid out again once it stops, framed below its toolbar
-whatever height the toolbar has at that width. The focus view is framed again
+edge as it moves, framed below its toolbar whatever height the toolbar has at
+that width. A new canvas size moves no record in a layout that places records
+by their links and groups (force, groups, circle, container map, ordered
+bands): only the framing changes, so opening the selection panel beside a
+force layout leaves the records being looked at where they are. A layout
+arranged to the shape of the canvas (grid, hierarchy) is laid out again once
+the edge stops. A force layout, spread to the proportions of the canvas it was
+made for, is made again only when the window itself is resized. The focus view is framed again
 the same way once its size settles, unless the camera has been orbited, zoomed
 or panned by hand since the last fit; `Fit` takes it back. The Design preview uses the same layout
 intent as Data, and changes from either layout selector update that intent.
@@ -628,8 +640,9 @@ have a 120s limit instead of the 30s default: the force layout alone runs for
 four seconds of wall time on every rebuild.
 
 A graph canvas answers a change of its size (a dragged panel edge, a resized
-window) once the size has held still: the 2D graph is laid out again, the focus
-view is framed again. Both report it with `data-size` (`settling`, then
+window) once the size has held still: the 2D graph is framed again (and laid
+out again when its layout is a grid or a hierarchy, or a force layout whose
+window was resized), the focus view is framed again. Both report it with `data-size` (`settling`, then
 `settled`) and count each answer in `data-size-generation`; the focus view also
 counts its camera fits in `data-fit-generation`. `sizeSettled`, `sizeAtRest`
 and `focusAtRest` in the spec wait on those.
