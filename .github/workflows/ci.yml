@@ -181,6 +181,57 @@ jobs:
       - name: Run Python Neo4j native query smoke test
         run: python tests/python_neo4j_native_query_smoke.py
 
+  # The Flight Deck UI: type-check and build, unit tests, then the Playwright
+  # browser tests. The browser tests run the app on its local fixtures, so they
+  # need no GRM service and no gateway, and draw WebGL in software.
+  flight-deck-ui:
+    name: flight-deck-ui (build, unit and browser tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: grm-flight-deck
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: grm-flight-deck/package-lock.json
+
+      - name: Install UI dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check and build the UI
+        run: npm run build
+
+      - name: Run UI unit tests
+        run: npm run test:unit
+
+      # The version comes from package-lock.json, so the browser always matches
+      # the installed @playwright/test.
+      - name: Install Playwright Chromium and its system libraries
+        run: npx playwright install --with-deps chromium
+
+      - name: Run UI browser tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright report and traces
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-deck-playwright-report
+          path: |
+            grm-flight-deck/playwright-report/
+            grm-flight-deck/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
   package-check:
     runs-on: ubuntu-latest
 
