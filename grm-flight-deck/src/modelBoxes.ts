@@ -44,6 +44,8 @@ export interface ModelBoxPlan {
   boxOf: Map<string, string>;
   /** Node id -> the region it must stay in: its storey, or the whole box. */
   cellOf: Map<string, BoxCell>;
+  /** Node id -> the key of the floor it is on; empty without floors. */
+  floorOf: Map<string, string>;
   /** Deterministic starting position for each node, inside its cell. */
   seeds: Map<string, Vec3>;
   /** Fixed positions for records that hold their place (ordered bands), when set. */
@@ -143,6 +145,7 @@ export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec:
   const boxOf = new Map<string, string>();
   const cellOf = new Map<string, BoxCell>();
   const seeds = new Map<string, Vec3>();
+  const floorOf = new Map<string, string>();
   const boxes: ModelBox[] = keys.map((key, i) => {
     const members = byBox.get(key)!;
     const size = sizes[i];
@@ -163,11 +166,12 @@ export function planBoxes(nodes: BoxPlanNode[], links: BoxPlanLink[], floorSpec:
         boxOf.set(node.id, key);
         cellOf.set(node.id, region);
         seeds.set(node.id, seedInCell(region, n, cellNodes.length));
+        if (floors) floorOf.set(node.id, (cell as BoxFloor).key);
       });
     }
     return box;
   });
-  return { boxes, boxOf, cellOf, seeds, floors, floorHeight: FLOOR_HEIGHT };
+  return { boxes, boxOf, cellOf, seeds, floorOf, floors, floorHeight: FLOOR_HEIGHT };
 }
 
 export function boxSize(count: number): Vec3 {

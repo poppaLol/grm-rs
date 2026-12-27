@@ -3,18 +3,25 @@
 // nothing here names a model. Pure and deterministic (no three.js, no randomness), so the tree,
 // its ordering and its layout can be unit-tested in Node.
 
-import { STATUS_FLOORS, statusStage } from "./areaLens";
 import { colorForModel } from "./modelColors";
 import {
-  BAND_COLORS,
   bandFieldOptions,
-  orderScale,
   planBands,
   resolveBandSettings,
-  statusBand,
   type BandSettings,
   type BandSettingsOverlay
 } from "./orderedBands";
+import {
+  DEFAULT_STATUS_FIELD,
+  NO_STATUS_FACE_COLOR,
+  orderScale,
+  STATUS_GROUPS,
+  statusGroup,
+  statusGroupColor,
+  statusGroupRank,
+  type StatusGroup,
+  type StatusGroupKey
+} from "./statusGroups";
 import type { FlightDeckEdge, FlightDeckFocusResponse, FlightDeckNode, FlightDeckSnapshot, FocusRequest } from "./types";
 
 export const FOCUS_DEFAULT_DEPTH = 2;
@@ -26,40 +33,32 @@ export const FOCUS_MAX_BOXES = 4000;
 
 // Status at a glance.
 
-export type FocusStatusKey = "done" | "active" | "planned" | "parked" | "unknown";
+// The groups, their labels, colours and order are the status groups of statusGroups.ts, the
+// same ones the 2D status lanes and the 3D status floors use.
 
-const stageColor = (key: string) => STATUS_FLOORS.colors[STATUS_FLOORS.keys.indexOf(key)];
+/** A record's status group; a record with no status has none. */
+export type FocusStatusKey = Exclude<StatusGroupKey, "none">;
 
-/** Nearest the camera first: finished work, then work in hand, then what is to come. */
-export const FOCUS_STATUSES: { key: FocusStatusKey; label: string; color: string }[] = [
-  { key: "done", label: "done", color: stageColor("done") },
-  { key: "active", label: "in progress", color: stageColor("active") },
-  { key: "planned", label: "planned", color: stageColor("planned") },
-  { key: "unknown", label: "other status", color: stageColor("unknown") },
-  { key: "parked", label: "parked", color: BAND_COLORS.last }
-];
+/** The groups a status can be in, in order. */
+export const FOCUS_STATUSES: (StatusGroup & { key: FocusStatusKey })[] =
+  STATUS_GROUPS.filter((group): group is StatusGroup & { key: FocusStatusKey } => group.key !== "none");
 
-/**
- * Groups a free-text status by its leading words, with the same word lists the 3D status
- * floors and the ordered bands use. Null when the record carries no status at all.
- */
+/** The status group of a status value. Null when the record carries no status at all. */
 export function focusStatus(status: unknown): FocusStatusKey | null {
-  if (typeof status !== "string" || status.trim() === "") return null;
-  if (statusBand(status) === "last") return "parked";
-  return statusStage(status) as FocusStatusKey;
+  const group = statusGroup(status);
+  return group === "none" ? null : group;
 }
 
 /**
  * The face of a record that carries no status. Not the model's colour: the model palette
  * shares hues with the status colours, so a green model would read as finished work.
  */
-export const FOCUS_NO_STATUS_COLOR = "#2c3940";
+export const FOCUS_NO_STATUS_COLOR = NO_STATUS_FACE_COLOR;
 
 export function focusStatusColor(key: FocusStatusKey): string {
-  return FOCUS_STATUSES.find((entry) => entry.key === key)!.color;
+  return statusGroupColor(key);
 }
 
-const STATUS_RANK = new Map(FOCUS_STATUSES.map((entry, i) => [entry.key, i]));
 const TEXT_ORDER = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const TITLE_FIELDS = ["title", "name", "path", "question", "text"];
 
@@ -105,14 +104,14 @@ export function orderBranch(
   };
   if (chosen) return byField(chosen);
 
-  const hasStatus = children.some((node) => focusStatus(node.props.status) !== null);
+  const hasStatus = children.some((node) => focusStatus(node.props[DEFAULT_STATUS_FIELD]) !== null);
   const ranks = children.map((node) => node.props.rank);
   const rankType = fields.find((field) => field.name === "rank")?.valueType ?? "";
   if (ranks.some((rank) => rank !== undefined && rank !== null) && orderScale(ranks, rankType) === "number") {
     return byField({
       model,
       field: "rank",
-      statusField: hasStatus ? "status" : "",
+      statusField: hasStatus ? DEFAULT_STATUS_FIELD : "",
       grouping: hasStatus ? "show" : "off",
       others: "hide",
       orientation: "columns"
@@ -120,7 +119,7 @@ export function orderBranch(
   }
   const byName = (a: FlightDeckNode, b: FlightDeckNode) => TEXT_ORDER.compare(recordTitle(a), recordTitle(b)) || a.id.localeCompare(b.id);
   if (hasStatus) {
-    const rank = (node: FlightDeckNode) => STATUS_RANK.get(focusStatus(node.props.status) ?? "unknown")!;
+    const rank = (node: FlightDeckNode) => statusGroupRank(statusGroup(node.props[DEFAULT_STATUS_FIELD]));
     return { ids: [...children].sort((a, b) => rank(a) - rank(b) || byName(a, b)).map((node) => node.id), by: "status" };
   }
   return { ids: [...children].sort(byName).map((node) => node.id), by: "name" };
@@ -131,6 +130,8 @@ export function orderBranch(
 export type FocusDirection = "out" | "in";
 
 export interface FocusTreeNode {
+  /** The field holding this record's status, when it is not the default status field. */
+  statusField?: string;
   /** Unique per drawn box: a record drawn under two parents has two keys. */
   key: string;
   node: FlightDeckNode;
@@ -189,7 +190,11 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
     if (response.incoming) link(edge.to, { edge, other: edge.from, direction: "in" });
   }
 
-  const root: FocusTreeNode = { key: `record:${rootNode.id}`, node: rootNode, depth: 0, repeat: false, walked: true, branches: [] };
+  // The status field chosen for a model under Design, Ordered Bands is read here too, so a
+  // record is in the same status group as in the bands.
+  const chosen = resolveBandSettings(bands, snapshot);
+  const statusFieldOf = (model: string) => chosen && chosen.model === model && chosen.statusField ? chosen.statusField : undefined;
+  const root: FocusTreeNode = { key: `record:${rootNode.id}`, node: rootNode, statusField: statusFieldOf(rootNode.model), depth: 0, repeat: false, walked: true, branches: [] };
   const drawn = new Set([rootNode.id]);
   const walked = new Set([rootNode.id]);
   const ancestors = new Map<string, Set<string>>([[root.key, new Set([rootNode.id])]]);
@@ -234,7 +239,7 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
         const repeat = drawn.has(id) && !walk;
         if (repeat) repeatCount += 1;
         drawn.add(id);
-        const child: FocusTreeNode = { key: `${branch.key}/${id}`, node: nodes.get(id)!, depth: parent.depth + 1, repeat, walked: walk, branches: [] };
+        const child: FocusTreeNode = { key: `${branch.key}/${id}`, node: nodes.get(id)!, statusField: statusFieldOf(childModel), depth: parent.depth + 1, repeat, walked: walk, branches: [] };
         ancestors.set(child.key, new Set([...path, id]));
         branch.children.push(child);
         queue.push(child);
@@ -339,7 +344,7 @@ function leafRows(branch: FocusBranch): FocusTreeNode[][] {
   const rows: FocusTreeNode[][] = [];
   let previous: FocusStatusKey | null | undefined;
   for (const child of branch.children) {
-    const status = focusStatus(child.node.props.status);
+    const status = focusStatus(child.node.props[child.statusField ?? DEFAULT_STATUS_FIELD]);
     const row = rows[rows.length - 1];
     if (!row || row.length >= FOCUS_PER_ROW || (branch.orderedBy === "status" && status !== previous)) rows.push([child]);
     else row.push(child);
@@ -376,8 +381,9 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
   };
   const recordBox = (node: FocusTreeNode, left: number, s: number): FocusBox => {
     const size = node.depth === 0 ? FOCUS_SIZES.root : FOCUS_SIZES.record;
-    const status = focusStatus(node.node.props.status);
-    const statusText = typeof node.node.props.status === "string" ? node.node.props.status : "";
+    const statusValue = node.node.props[node.statusField ?? DEFAULT_STATUS_FIELD];
+    const status = focusStatus(statusValue);
+    const statusText = typeof statusValue === "string" ? statusValue : "";
     const box: FocusBox = {
       key: node.key,
       kind: node.depth === 0 ? "root" : "record",

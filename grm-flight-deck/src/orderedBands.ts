@@ -2,12 +2,26 @@
 // with the bands in order (numbers ascending, dates by time, text alphabetically, missing
 // values last). An optional status field pulls finished records into a first band and parked
 // ones into a last band, so a roadmap reads "done so far -> next -> later -> parked".
-// The same plan drives the 2D lanes and the 3D boxes. Pure and deterministic, so it can be
-// unit-tested in Node.
+// The same plan drives the 2D lanes and the 3D boxes. Status lanes (2D) and status floors (3D)
+// cut across the bands: one lane per status group, with the records of each lane still in band
+// order. Which group a record is in, and the order of values, come from statusGroups.ts.
+// Pure and deterministic, so it can be unit-tested in Node.
 
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
-import type { FlightDeckNode, FlightDeckSnapshot, JsonValue } from "./types";
+import {
+  DEFAULT_STATUS_FIELD,
+  groupByStatus,
+  orderByField,
+  recordStatusGroup,
+  type OrderScale,
+  type SortKey,
+  type StatusGroupKey,
+  type StatusGroupMembers
+} from "./statusGroups";
+import type { FlightDeckNode, FlightDeckSnapshot } from "./types";
+
+export { orderScale, type OrderScale } from "./statusGroups";
 
 export type BandOrientation = "columns" | "rows";
 /** show: first and last bands drawn; hide: their records left out; off: no status grouping. */
@@ -27,8 +41,9 @@ export interface BandSettingsOverlay {
 export interface BandSettings {
   model: string;
   field: string;
-  /** Empty when no status grouping applies. */
+  /** The field holding the band model's status; empty when the model has none. */
   statusField: string;
+  /** How finished and parked records are banded; "off" also when there is no status field. */
   grouping: BandGrouping;
   others: BandOthers;
   orientation: BandOrientation;
@@ -52,8 +67,6 @@ export interface BandPlan {
   scale: OrderScale;
 }
 
-export type OrderScale = "number" | "time" | "text";
-
 export const FIRST_BAND_KEY = "band:first";
 export const LAST_BAND_KEY = "band:last";
 export const MISSING_BAND_KEY = "band:missing";
@@ -66,18 +79,6 @@ export const BAND_COLORS: Record<BandKind, string> = {
   last: "#7d8b91",
   other: "#5c6b73"
 };
-
-const FIRST_PREFIXES = ["complete", "merged", "done", "closed", "resolved", "shipped", "answered", "accepted", "proven", "mitigated", "delivered", "finished"];
-const LAST_PREFIXES = ["deferred", "idea", "parked", "on hold", "on-hold", "someday", "superseded", "rejected", "abandoned", "withdrawn", "cancel", "won't", "wont"];
-
-/** Which status band a record belongs to: finished records go first, parked ones last. */
-export function statusBand(status: unknown): "first" | "last" | null {
-  if (typeof status !== "string") return null;
-  const value = status.trim().toLowerCase();
-  if (FIRST_PREFIXES.some((prefix) => value.startsWith(prefix))) return "first";
-  if (LAST_PREFIXES.some((prefix) => value.startsWith(prefix))) return "last";
-  return null;
-}
 
 /** Fields offered for a model: its schema fields, or else the properties its records carry. */
 export function bandFieldOptions(snapshot: FlightDeckSnapshot, model: string): { name: string; valueType: string }[] {
@@ -100,8 +101,9 @@ export function bandModelOptions(snapshot: FlightDeckSnapshot): string[] {
 
 /**
  * Fills in the stored settings against the snapshot. Returns null until a model and an
- * ordering field that the snapshot knows have been chosen. The status field defaults to a
- * field named "status" when the model has one, as the 3D status floors already read it.
+ * ordering field that the snapshot knows have been chosen. The status field is the one chosen,
+ * or else the default status field when the model has it; it is kept when the first and last
+ * bands are switched off, since the status lanes and floors still read it.
  */
 export function resolveBandSettings(stored: BandSettingsOverlay | undefined, snapshot: FlightDeckSnapshot): BandSettings | null {
   const model = stored?.model ?? "";
@@ -110,9 +112,8 @@ export function resolveBandSettings(stored: BandSettingsOverlay | undefined, sna
   const field = stored?.field ?? "";
   if (!field || !fields.includes(field)) return null;
   const grouping: BandGrouping = stored?.grouping === "hide" || stored?.grouping === "off" ? stored.grouping : "show";
-  const statusField = grouping === "off" ? ""
-    : stored?.statusField && fields.includes(stored.statusField) ? stored.statusField
-    : fields.includes("status") ? "status" : "";
+  const statusField = stored?.statusField && fields.includes(stored.statusField) ? stored.statusField
+    : fields.includes(DEFAULT_STATUS_FIELD) ? DEFAULT_STATUS_FIELD : "";
   return {
     model,
     field,
@@ -121,53 +122,6 @@ export function resolveBandSettings(stored: BandSettingsOverlay | undefined, sna
     others: stored?.others === "show" ? "show" : "hide",
     orientation: stored?.orientation === "rows" ? "rows" : "columns"
   };
-}
-
-function isMissing(value: JsonValue | undefined): boolean {
-  return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
-}
-
-const NUMBER_TYPE = /^(int|integer|i\d+|u\d+|f\d+|float|double|number|decimal|long|short)\b/i;
-const TIME_TYPE = /(date|time)/i;
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}/;
-
-/** How a field's values order: from its schema type when it names one, else from the values. */
-export function orderScale(values: (JsonValue | undefined)[], valueType = ""): OrderScale {
-  if (NUMBER_TYPE.test(valueType)) return "number";
-  if (TIME_TYPE.test(valueType)) return "time";
-  const present = values.filter((value) => !isMissing(value));
-  if (present.length === 0) return "text";
-  if (present.every((value) => typeof value === "number" || (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))))) {
-    return "number";
-  }
-  if (present.every((value) => typeof value === "string" && ISO_DATE.test(value.trim()) && Number.isFinite(Date.parse(value.trim())))) {
-    return "time";
-  }
-  return "text";
-}
-
-type SortKey = { kind: "number" | "time"; value: number; text: string } | { kind: "text"; value: string; text: string };
-
-function sortKey(value: JsonValue | undefined, scale: OrderScale): SortKey | null {
-  if (isMissing(value)) return null;
-  const text = typeof value === "string" ? value.trim() : JSON.stringify(value);
-  if (scale === "number") {
-    const number = typeof value === "number" ? value : Number(text);
-    return Number.isFinite(number) ? { kind: "number", value: number, text: String(number) } : null;
-  }
-  if (scale === "time") {
-    const time = Date.parse(text);
-    return Number.isFinite(time) ? { kind: "time", value: time, text } : null;
-  }
-  return { kind: "text", value: text, text };
-}
-
-const TEXT_ORDER = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
-
-function compareKeys(a: SortKey | null, b: SortKey | null): number {
-  if (a === null || b === null) return a === null ? (b === null ? 0 : 1) : -1;
-  if (a.kind === "text" || b.kind === "text") return TEXT_ORDER.compare(String(a.value), String(b.value));
-  return a.value - b.value;
 }
 
 function bandKeyOf(key: SortKey): string {
@@ -183,20 +137,16 @@ export function planBands(
   settings: BandSettings,
   valueType = ""
 ): BandPlan {
-  const records = nodes.filter((node) => node.model === settings.model);
-  const scale = orderScale(records.map((node) => node.props[settings.field]), valueType);
-  const keyOf = new Map(records.map((node) => [node.id, sortKey(node.props[settings.field], scale)]));
-  const ordered = [...records].sort((a, b) => compareKeys(keyOf.get(a.id)!, keyOf.get(b.id)!)
-    || TEXT_ORDER.compare(a.label, b.label) || a.id.localeCompare(b.id));
+  const { ordered, scale, keyOf } = orderByField(nodes.filter((node) => node.model === settings.model), settings.field, valueType);
 
   const first: string[] = [];
   const last: string[] = [];
   const missing: string[] = [];
   const values = new Map<string, { key: SortKey; ids: string[] }>();
   for (const node of ordered) {
-    const group = settings.statusField && settings.grouping !== "off" ? statusBand(node.props[settings.statusField]) : null;
-    if (group === "first") { first.push(node.id); continue; }
-    if (group === "last") { last.push(node.id); continue; }
+    const group = settings.statusField && settings.grouping !== "off" ? recordStatusGroup(node.props, settings.statusField) : null;
+    if (group === "done") { first.push(node.id); continue; }
+    if (group === "parked") { last.push(node.id); continue; }
     const key = keyOf.get(node.id)!;
     if (key === null) { missing.push(node.id); continue; }
     const bandKey = bandKeyOf(key);
@@ -232,6 +182,12 @@ export interface BandView {
   snapshot: FlightDeckSnapshot;
   /** Container regions whose anchor is a banded record. */
   containerMap: VisualContainerMap | null;
+  /** The status group of every drawn record, by id. The 2D lanes and the 3D floors both read it. */
+  statusOf: Map<string, StatusGroupKey>;
+  /** The status groups that hold a banded record, in group order; each group's records in band order. */
+  statusGroups: StatusGroupMembers[];
+  /** Whether any record of the band model carries a status. Without one there are no status lanes. */
+  hasStatus: boolean;
 }
 
 /**
@@ -273,16 +229,40 @@ export function buildBandView(
       others.forEach((id) => { keep.add(id); plan.bandOf.set(id, OTHER_BAND_KEY); });
     }
   }
+  // Status groups. The band model's records are read by its status field; any other record
+  // drawn with them (a card's children, the other-records band) by the default status field.
+  const nodes = snapshot.nodes.filter((node) => keep.has(node.id));
+  const statusFieldOf = (node: { model: string }) => node.model === settings.model ? settings.statusField : DEFAULT_STATUS_FIELD;
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const inBandOrder = plan.bands.flatMap((band) => band.memberIds).map((id) => byId.get(id)!).filter(Boolean);
+  const grouping = groupByStatus(inBandOrder, statusFieldOf);
   return {
     settings,
     plan,
     snapshot: {
       ...snapshot,
-      nodes: snapshot.nodes.filter((node) => keep.has(node.id)),
+      nodes,
       edges: snapshot.edges.filter((edge) => keep.has(edge.from) && keep.has(edge.to))
     },
-    containerMap
+    containerMap,
+    statusOf: groupByStatus(nodes, statusFieldOf).groupOf,
+    statusGroups: grouping.groups,
+    hasStatus: inBandOrder.some((node) => node.model === settings.model && grouping.groupOf.get(node.id) !== "none")
   };
+}
+
+/** The record a drawn node stands for: itself, or the record whose card or region holds it. */
+function recordOfRenderNode(view: BandView, id: string, anchorId?: string): string {
+  if (view.plan.bandOf.has(id)) return id;
+  if (anchorId) return anchorId;
+  const owner = view.containerMap?.ownerByNode.get(id);
+  const region = owner ? view.containerMap?.regions.find((entry) => entry.id === owner) : undefined;
+  return region ? region.anchorId : id;
+}
+
+/** The status lane a drawn record or region sits in: its own, or its region anchor's. */
+export function statusLaneOfRenderNode(view: BandView, id: string, anchorId?: string): StatusGroupKey {
+  return view.statusOf.get(recordOfRenderNode(view, id, anchorId)) ?? "none";
 }
 
 /**
@@ -368,8 +348,37 @@ export interface LaneRect {
   headerY: number;
 }
 
+/** A status lane: a strip across every band, holding the records of one status group. */
+export interface StatusLaneRect {
+  key: StatusGroupKey;
+  label: string;
+  color: string;
+  count: number;
+  /** Centre and full size, the label's gutter included. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Centre of the gutter, where the lane's label goes. */
+  headerX: number;
+  headerY: number;
+  /** The widest the label may be drawn before it wraps. */
+  labelWidth: number;
+}
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface BandLayout {
   lanes: LaneRect[];
+  /** One per status group in use, in group order; empty when status lanes are not drawn. */
+  statusLanes: StatusLaneRect[];
+  /** Where a band crosses a status lane, by `cellKey`; empty when status lanes are not drawn. */
+  cells: Map<string, Rect>;
   /** Positions for every drawn record and collapsed region; open regions size to their children. */
   positions: Record<string, { x: number; y: number }>;
 }
@@ -385,8 +394,28 @@ const LANE_PADDING = 26;
 /** Room for the band label: above the records in columns, to their left in rows. */
 const LANE_HEADER = { columns: 52, rows: 170 };
 const LANE_GAP = 18;
+/** Extra room for the band labels in columns when status lanes are drawn under them. */
+const STATUS_HEADER_EXTRA = 22;
+/** Clear space between neighbouring status lanes. */
+const STATUS_LANE_GAP = 10;
+/**
+ * Room for the status lane's label, outside the first band: to the left of the bands in columns,
+ * above them in rows. Wide enough for the longest label on two lines in a font a fifth wider
+ * than the one it was measured in.
+ */
+export const STATUS_GUTTER = { columns: 168, rows: 64 };
 /** A lane holding more blocks than this wraps onto another line within the lane. */
 export const BLOCK_WRAP = 10;
+/**
+ * With status lanes, the place where a band crosses a status lane wraps sooner: every status
+ * lane is as long as its fullest crossing, so short lines keep the whole drawing from
+ * stretching along the bands.
+ */
+export const STATUS_CELL_WRAP = 4;
+
+export function cellKey(bandKey: string, statusKey: StatusGroupKey): string {
+  return `${bandKey}|${statusKey}`;
+}
 
 interface Block {
   ids: string[];
@@ -394,9 +423,9 @@ interface Block {
   height: number;
 }
 
-function blocksFor(view: BandView, band: Band): Block[] {
+function blocksFor(view: BandView, memberIds: string[]): Block[] {
   const regionByAnchor = new Map(view.containerMap?.regions.map((region) => [region.anchorId, region]));
-  return band.memberIds.map((id) => {
+  return memberIds.map((id) => {
     const region = regionByAnchor.get(id);
     if (region?.collapsed) return { ids: [region.id], width: CARD_WIDTH, height: CARD_HEIGHT };
     if (!region || region.memberIds.length === 0) return { ids: [id], width: CARD_WIDTH, height: CARD_HEIGHT };
@@ -427,40 +456,87 @@ function placeBlock(block: Block, left: number, top: number, positions: BandLayo
   });
 }
 
+/** Whether status lanes are drawn for a view when they are asked for: only if its records carry a status. */
+export function statusLanesDrawn(view: BandView, wanted: boolean): boolean {
+  return wanted && view.hasStatus && view.statusGroups.length > 0;
+}
+
 /**
  * Lays bands out as lanes: side by side left to right ("columns", the Gantt-like default) or
  * stacked top to bottom ("rows"). Every lane has the same length, so the band headers line up.
+ *
+ * With status lanes, each status group in use takes a strip across all the bands, in group
+ * order: top to bottom under the band headers in columns (the 3D floors seen from the front,
+ * first group on top), left to right in rows. A record sits where its band crosses its status
+ * lane, so within a status lane the records still run in band order. Without them the layout is
+ * what it always was.
  */
-export function layoutBands(view: BandView): BandLayout {
-  const columns = view.settings.orientation === "columns";
+export function layoutBands(view: BandView, statusLanes = false): BandLayout {
+  const orientation = view.settings.orientation;
+  const columns = orientation === "columns";
   const positions: BandLayout["positions"] = {};
-  // Each band is split into lines of at most BLOCK_WRAP blocks; a line runs along the lane.
+  const groups = statusLanesDrawn(view, statusLanes) ? view.statusGroups : null;
+  // A segment is a stretch along the bands: one per status lane, or the whole band.
+  const segments: (StatusGroupKey | null)[] = groups ? groups.map((group) => group.key) : [null];
+
+  // Each band's records per segment are split into lines of a few blocks; a line runs along
+  // the lane.
   const bands = view.plan.bands.map((band) => {
-    const blocks = blocksFor(view, band);
-    const lines: Block[][] = [];
-    for (let i = 0; i < blocks.length; i += BLOCK_WRAP) lines.push(blocks.slice(i, i + BLOCK_WRAP));
-    // Across: width of a line for columns (height for rows); along: its stacked length.
-    const across = lines.map((line) => Math.max(...line.map((block) => columns ? block.width : block.height)));
-    const along = lines.map((line) => line.reduce((sum, block) => sum + (columns ? block.height : block.width), 0) + BLOCK_GAP * (line.length - 1));
-    return { band, lines, across, along };
+    const cells = segments.map((segment) => {
+      const memberIds = segment === null ? band.memberIds : band.memberIds.filter((id) => view.statusOf.get(id) === segment);
+      const blocks = blocksFor(view, memberIds);
+      const lines: Block[][] = [];
+      const wrap = segment === null ? BLOCK_WRAP : STATUS_CELL_WRAP;
+      for (let i = 0; i < blocks.length; i += wrap) lines.push(blocks.slice(i, i + wrap));
+      // Across: width of a line for columns (height for rows); along: its stacked length.
+      const across = lines.map((line) => Math.max(...line.map((block) => columns ? block.width : block.height)));
+      const along = lines.map((line) => line.reduce((sum, block) => sum + (columns ? block.height : block.width), 0) + BLOCK_GAP * (line.length - 1));
+      const thickness = across.reduce((sum, size) => sum + size, 0) + BLOCK_GAP * Math.max(0, lines.length - 1);
+      return { lines, across, along, thickness };
+    });
+    return { band, cells, inner: Math.max(0, ...cells.map((cell) => cell.thickness)) };
   });
-  const header = LANE_HEADER[view.settings.orientation];
-  const laneLength = Math.max(CARD_HEIGHT, ...bands.flatMap(({ along }) => along)) + LANE_PADDING * 2 + header;
+
+  // Above status lanes a band's label gets room for a third line, so a long caption wraps
+  // clear of the first lane instead of running into it.
+  const header = LANE_HEADER[orientation] + (groups && columns ? STATUS_HEADER_EXTRA : 0);
+  // Each segment is as long as its longest line in any band, and starts after the one before.
+  const segmentLength = segments.map((_, s) => Math.max(CARD_HEIGHT, ...bands.flatMap(({ cells }) => cells[s].along)) + LANE_PADDING * 2);
+  const segmentStart: number[] = [];
+  let along = header;
+  segmentLength.forEach((length, s) => {
+    segmentStart.push(along);
+    along += length + (s < segments.length - 1 ? STATUS_LANE_GAP : 0);
+  });
+  const laneLength = along;
 
   const lanes: LaneRect[] = [];
+  const cells = new Map<string, Rect>();
   let offset = 0;
-  for (const { band, lines, across, along } of bands) {
-    const thickness = across.reduce((sum, size) => sum + size, 0) + BLOCK_GAP * (lines.length - 1) + LANE_PADDING * 2;
-    let lineOffset = offset + LANE_PADDING;
-    lines.forEach((line, l) => {
-      let cursor = header + LANE_PADDING;
-      for (const block of line) {
-        const left = columns ? lineOffset + (across[l] - block.width) / 2 : cursor;
-        const top = columns ? cursor : lineOffset + (across[l] - block.height) / 2;
-        placeBlock(block, left, top, positions);
-        cursor += (columns ? block.height : block.width) + BLOCK_GAP;
+  for (const { band, cells: bandCells, inner } of bands) {
+    const thickness = inner + LANE_PADDING * 2;
+    bandCells.forEach((cell, s) => {
+      let lineOffset = offset + LANE_PADDING + (inner - cell.thickness) / 2;
+      cell.lines.forEach((line, l) => {
+        let cursor = segmentStart[s] + LANE_PADDING;
+        for (const block of line) {
+          const left = columns ? lineOffset + (cell.across[l] - block.width) / 2 : cursor;
+          const top = columns ? cursor : lineOffset + (cell.across[l] - block.height) / 2;
+          placeBlock(block, left, top, positions);
+          cursor += (columns ? block.height : block.width) + BLOCK_GAP;
+        }
+        lineOffset += cell.across[l] + BLOCK_GAP;
+      });
+      const segment = segments[s];
+      if (segment !== null) {
+        const middleAlong = segmentStart[s] + segmentLength[s] / 2;
+        cells.set(cellKey(band.key, segment), {
+          x: columns ? offset + thickness / 2 : middleAlong,
+          y: columns ? middleAlong : offset + thickness / 2,
+          width: columns ? thickness : segmentLength[s],
+          height: columns ? segmentLength[s] : thickness
+        });
       }
-      lineOffset += across[l] + BLOCK_GAP;
     });
     const middle = offset + thickness / 2;
     lanes.push({
@@ -474,5 +550,37 @@ export function layoutBands(view: BandView): BandLayout {
     });
     offset += thickness + LANE_GAP;
   }
-  return { lanes, positions };
+
+  // Status lanes run across every band, with their label in a gutter before the first band.
+  const gutter = STATUS_GUTTER[orientation];
+  const acrossEnd = Math.max(0, offset - LANE_GAP);
+  const statusRects: StatusLaneRect[] = (groups ?? []).map((group, s) => {
+    const middleAlong = segmentStart[s] + segmentLength[s] / 2;
+    const middleAcross = (acrossEnd - gutter) / 2;
+    return {
+      key: group.key, label: group.label, color: group.color, count: group.memberIds.length,
+      x: columns ? middleAcross : middleAlong,
+      y: columns ? middleAlong : middleAcross,
+      width: columns ? acrossEnd + gutter : segmentLength[s],
+      height: columns ? segmentLength[s] : acrossEnd + gutter,
+      headerX: columns ? -gutter / 2 : middleAlong,
+      headerY: columns ? middleAlong : -gutter / 2,
+      labelWidth: (columns ? gutter : segmentLength[s]) - 28
+    };
+  });
+  return { lanes, statusLanes: statusRects, cells, positions };
+}
+
+/**
+ * The rectangle a drawn record must stay inside when it is dragged: where its band crosses its
+ * status lane when status lanes are drawn, otherwise its band's whole lane.
+ */
+export function dragBoundsOfRenderNode(view: BandView, layout: BandLayout, id: string, anchorId?: string): Rect | undefined {
+  const band = bandOfRenderNode(view, id, anchorId);
+  if (!band) return undefined;
+  if (layout.statusLanes.length > 0) {
+    const cell = layout.cells.get(cellKey(band, statusLaneOfRenderNode(view, id, anchorId)));
+    if (cell) return cell;
+  }
+  return layout.lanes.find((lane) => lane.key === band);
 }

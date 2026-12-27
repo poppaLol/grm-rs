@@ -14,7 +14,6 @@ import {
   OTHER_BAND_KEY,
   planBands,
   resolveBandSettings,
-  statusBand,
   untangleBands,
   type BandSettings
 } from "../src/orderedBands";
@@ -102,15 +101,6 @@ test("completed and parked records can be hidden or left ungrouped", () => {
   assert.deepEqual(off.bands.at(-1)!.memberIds, ["353", "520"], "records with no rank go last");
 });
 
-test("status bands match free-text statuses", () => {
-  assert.equal(statusBand("completed - merged in PR 183"), "first");
-  assert.equal(statusBand("Deferred"), "last");
-  assert.equal(statusBand("idea"), "last");
-  assert.equal(statusBand("planned"), null);
-  assert.equal(statusBand("active"), null);
-  assert.equal(statusBand(undefined), null);
-});
-
 test("settings resolve only to a model and field the snapshot knows", () => {
   const snapshot = snapshotOf(ROADMAP);
   assert.equal(resolveBandSettings({}, snapshot), null);
@@ -118,7 +108,8 @@ test("settings resolve only to a model and field the snapshot knows", () => {
   assert.equal(resolveBandSettings({ model: "Nope", field: "rank" }, snapshot), null);
   assert.deepEqual(resolveBandSettings({ model: "RoadmapItem", field: "rank" }, snapshot), SETTINGS);
   assert.equal(resolveBandSettings({ model: "WorkSlice", field: "status", statusField: "missing" }, snapshot)?.statusField, "status");
-  assert.equal(resolveBandSettings({ model: "RoadmapItem", field: "rank", grouping: "off" }, snapshot)?.statusField, "");
+  // Switching the first and last bands off keeps the status field: status lanes still read it.
+  assert.deepEqual(resolveBandSettings({ model: "RoadmapItem", field: "rank", grouping: "off" }, snapshot), { ...SETTINGS, grouping: "off" });
   assert.equal(resolveBandSettings({ model: "RoadmapItem", field: "rank", orientation: "rows" }, snapshot)?.orientation, "rows");
 });
 
