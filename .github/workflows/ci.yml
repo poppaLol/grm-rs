@@ -1,10 +1,20 @@
 name: CI
 
+# A pull request is checked once, by its pull_request run. Pushes are checked
+# only on main, so a branch with an open pull request no longer runs every job
+# twice. A branch without a pull request can be checked by hand.
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
+  workflow_dispatch:
+
+# A newer push to a pull request replaces the run still going for the older
+# one. Runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,6 +34,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read main's cache and do not write their own: the
+          # repository's cache allowance was full of per-branch copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -40,6 +54,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read main's cache and do not write their own: the
+          # repository's cache allowance was full of per-branch copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace tests
         run: cargo test --workspace
@@ -77,6 +95,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read main's cache and do not write their own: the
+          # repository's cache allowance was full of per-branch copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Python build and type-check tools
         run: python -m pip install maturin "mypy>=1.10,<2"
@@ -154,6 +176,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read main's cache and do not write their own: the
+          # repository's cache allowance was full of per-branch copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Neo4j tests
         run: cargo test --workspace --tests --no-fail-fast -- --ignored neo4j
@@ -247,6 +273,10 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read main's cache and do not write their own: the
+          # repository's cache allowance was full of per-branch copies.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Validate proc-macro package
         run: cargo package -p grm-rs-macros --no-verify
