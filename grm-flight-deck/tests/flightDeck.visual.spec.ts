@@ -7,6 +7,12 @@ import { focusFromSnapshot } from "../src/focusTree";
 const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 const VISUAL_OVERLAY_STORAGE_KEY = "grm-flight-deck.visual-overlays.v1";
 
+// The 3D force layout runs for four seconds of wall time before it settles, and WebGL is drawn
+// in software on CI, so settling gets a generous limit and the 3D tests a longer one than the
+// 30s default: several of them rebuild the scene three times.
+const LAYOUT_TIMEOUT_MS = 30_000;
+const TEST_3D_TIMEOUT_MS = 120_000;
+
 const pageErrors = new WeakMap<Page, string[]>();
 
 const SECRET_NEEDLES = [
@@ -971,17 +977,18 @@ test.describe("flight-deck Visual Design Space", () => {
   });
 
   test("3D view draws the same graph, selects by click, and remembers the choice", async ({ page }) => {
+    test.setTimeout(TEST_3D_TIMEOUT_MS);
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d");
     await expect(canvas3d.locator("canvas").first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 15_000 });
+    await layoutSettled3d(page);
     const nodeIds = new Set(fixtureSnapshot.nodes.map((node) => node.id));
     const loadedEdges = fixtureSnapshot.edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
     await expect(canvas3d).toHaveAttribute("data-node-count", String(fixtureSnapshot.nodes.length));
     await expect(canvas3d).toHaveAttribute("data-link-count", String(loadedEdges.length));
     await expect(page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" })).toHaveAttribute("aria-pressed", "true");
     // Let the camera finish its fit transition before reading pixels or clicking.
-    await page.waitForTimeout(900);
+    await cameraAtRest(canvas3d);
 
     const painted = await canvas3d.evaluate((element) => {
       const webgl = element.querySelector("canvas") as HTMLCanvasElement;
@@ -1010,13 +1017,13 @@ test.describe("flight-deck Visual Design Space", () => {
     });
     // The 3D view resolves the object under the pointer on its next frame, so hover first.
     await page.mouse.move(point.x, point.y);
-    await page.waitForTimeout(250);
+    await pointerResolved(canvas3d);
     await page.mouse.click(point.x, point.y);
     await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
 
     // Edges select too: click the middle of a straight link well away from any node,
     // once the camera has finished flying to the selected node.
-    await page.waitForTimeout(1200);
+    await cameraAtRest(canvas3d);
     const edgePoint = await canvas3d.evaluate((element) => {
       type End = { id: string; x: number; y: number; z: number };
       type Link3D = { id: string; source: End; target: End; membership: boolean; curvature: number; render: { model: string } | null };
@@ -1053,7 +1060,7 @@ test.describe("flight-deck Visual Design Space", () => {
     // Nudge off and back on so the hit radius is refreshed for the current zoom before clicking.
     await page.mouse.move(edgePoint!.x + 2, edgePoint!.y + 2);
     await page.mouse.move(edgePoint!.x, edgePoint!.y);
-    await page.waitForTimeout(250);
+    await pointerResolved(canvas3d);
     await page.mouse.click(edgePoint!.x, edgePoint!.y);
     await expect(canvas3d).toHaveAttribute("data-selected-link", edgePoint!.id);
     const selection = page.getByRole("complementary", { name: "Selection", exact: true });
@@ -1068,6 +1075,8 @@ test.describe("flight-deck Visual Design Space", () => {
 });
 
 test.describe("flight-deck 3D model boxes", () => {
+  test.describe.configure({ timeout: TEST_3D_TIMEOUT_MS });
+
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
@@ -1082,7 +1091,7 @@ test.describe("flight-deck 3D model boxes", () => {
   test("each model gets a box that holds its records, and Free removes the boxes", async ({ page }) => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await layoutSettled3d(page);
     const layout = page.getByRole("group", { name: "3D layout" });
     await expect(layout.getByRole("button", { name: "Boxes" })).toHaveAttribute("aria-pressed", "true");
     const models = new Set(fixtureSnapshot.nodes.map((node) => node.model));
@@ -1104,13 +1113,14 @@ test.describe("flight-deck 3D model boxes", () => {
     expect(escaped).toEqual([]);
 
     // Workstream boxes with status storeys: every record stays on its own storey.
-    await page.getByLabel("Group boxes by").selectOption("workstream");
-    await page.getByLabel("Floors").selectOption("status");
+    await layoutRebuilt3d(page, async () => {
+      await page.getByLabel("Group boxes by").selectOption("workstream");
+      await page.getByLabel("Floors").selectOption("status");
+    });
     await expect.poll(() => canvas3d.evaluate((element) => {
       const plan = (element as HTMLElement & { __flightDeck3dBoxes: { floors: { keys: string[] } | null; boxes: { key: string }[] } | null }).__flightDeck3dBoxes;
       return Boolean(plan?.floors && plan.boxes.some((box) => box.key.startsWith("workstream:")));
     })).toBe(true);
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
     const offStorey = await canvas3d.evaluate((element) => {
       type Cell = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
       type Node3D = { id: string; x: number; y: number; z: number };
@@ -1137,12 +1147,13 @@ test.describe("flight-deck 3D model boxes", () => {
   test("fit fills the view with the box plan, below the toolbar, and box labels never overlap", async ({ page }) => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
-    await page.getByLabel("Group boxes by").selectOption("workstream");
-    await page.getByLabel("Floors").selectOption("status");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await layoutSettled3d(page);
+    await layoutRebuilt3d(page, async () => {
+      await page.getByLabel("Group boxes by").selectOption("workstream");
+      await page.getByLabel("Floors").selectOption("status");
+    });
     // The fit is a 600ms camera move after the layout settles.
-    await page.waitForTimeout(1000);
+    await cameraAtRest(canvas3d);
 
     const framing = await canvas3d.evaluate((element) => {
       type Box = { center: { x: number; y: number; z: number }; size: { x: number; y: number; z: number } };
@@ -1186,8 +1197,8 @@ test.describe("flight-deck 3D model boxes", () => {
   test("clicking a record centres it from the same angle, without diving in", async ({ page }) => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
-    await page.waitForTimeout(1000);
+    await layoutSettled3d(page);
+    await cameraAtRest(canvas3d);
     type CameraState = { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number } };
     const camera = () => canvas3d.evaluate((element): CameraState => {
       const graph = (element as HTMLElement & { __flightDeck3d: { camera(): { position: { x: number; y: number; z: number } }; controls(): { target: { x: number; y: number; z: number } } } }).__flightDeck3d;
@@ -1205,10 +1216,10 @@ test.describe("flight-deck 3D model boxes", () => {
       return { x: rect.left + projected[0].x, y: rect.top + projected[0].y };
     });
     await page.mouse.move(point.x, point.y);
-    await page.waitForTimeout(250);
+    await pointerResolved(canvas3d);
     await page.mouse.click(point.x, point.y);
     await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
-    await page.waitForTimeout(1300);
+    await cameraAtRest(canvas3d);
     const after = await camera();
 
     // The camera now pivots on a record...
@@ -1276,8 +1287,8 @@ test.describe("flight-deck 3D model boxes", () => {
     await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
     const canvas3d = page.getByTestId("graph-3d");
     await expect(canvas3d).toHaveAttribute("data-box-count", "0");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
-    await page.waitForTimeout(1000);
+    await layoutSettled3d(page);
+    await cameraAtRest(canvas3d);
     const framing = await canvas3d.evaluate((element) => {
       type Node3D = { x: number; y: number; z: number };
       const host = element as HTMLElement & {
@@ -1298,7 +1309,7 @@ test.describe("flight-deck 3D model boxes", () => {
   test("Schema 3D has no layout switch and no boxes", async ({ page }) => {
     await openSchemaMode(page);
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await layoutSettled3d(page);
     await expect(page.getByRole("group", { name: "3D layout" })).toHaveCount(0);
     await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-box-count", "0");
   });
@@ -1307,8 +1318,8 @@ test.describe("flight-deck 3D model boxes", () => {
     const dimension = page.getByRole("group", { name: "View dimension" });
     await dimension.getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
-    await page.waitForTimeout(1000);
+    await layoutSettled3d(page);
+    await cameraAtRest(canvas3d);
     const point = await canvas3d.evaluate((element) => {
       type Node3D = { x: number; y: number; z: number };
       const graph = (element as HTMLElement & { __flightDeck3d: { graphData(): { nodes: Node3D[] }; graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } } }).__flightDeck3d;
@@ -1318,7 +1329,7 @@ test.describe("flight-deck 3D model boxes", () => {
       return { x: rect.left + projected[0].x, y: rect.top + projected[0].y };
     });
     await page.mouse.move(point.x, point.y);
-    await page.waitForTimeout(250);
+    await pointerResolved(canvas3d);
     await page.mouse.click(point.x, point.y);
     await expect(canvas3d).toHaveAttribute("data-selected-node", /.+/);
     const selected = (await canvas3d.getAttribute("data-selected-node"))!;
@@ -1328,8 +1339,7 @@ test.describe("flight-deck 3D model boxes", () => {
     });
 
     // Rebuilding the scene (new floors) keeps the record selected and ringed.
-    await page.getByLabel("Floors").selectOption("status");
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await layoutRebuilt3d(page, () => page.getByLabel("Floors").selectOption("status"));
     await expect(canvas3d).toHaveAttribute("data-selected-node", selected);
     await expect.poll(ringOn).toBe(true);
     await expect(page.getByRole("complementary", { name: "Selection", exact: true })).toBeVisible();
@@ -1338,7 +1348,7 @@ test.describe("flight-deck 3D model boxes", () => {
     await dimension.getByRole("button", { name: "2D" }).click();
     await expect(page.getByTestId("graph-3d")).toHaveCount(0);
     await dimension.getByRole("button", { name: "3D" }).click();
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 20_000 });
+    await layoutSettled3d(page);
     await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-selected-node", selected);
     await expect.poll(ringOn).toBe(true);
   });
@@ -1373,6 +1383,8 @@ test.describe("flight-deck focus view", () => {
     __flightDeckFocusLayout: { boxes: FocusBox[] };
   };
 
+  test.describe.configure({ timeout: TEST_3D_TIMEOUT_MS });
+
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
@@ -1394,7 +1406,7 @@ test.describe("flight-deck focus view", () => {
   async function clickRecord(page: Page, recordId: string, clicks = 1) {
     const canvas = page.getByTestId("focus-3d");
     // Let the camera finish moving before asking where the box is on screen.
-    await page.waitForTimeout(900);
+    await cameraAtRest(canvas, "__flightDeckFocus");
     const point = await canvas.evaluate((element, id) => {
       const host = element as FocusHost;
       const box = host.__flightDeckFocusLayout.boxes.find((entry) => entry.recordId === id && !entry.repeat)!;
@@ -1404,7 +1416,7 @@ test.describe("flight-deck focus view", () => {
     }, recordId);
     // The 3D view resolves the object under the pointer on its next frame, so hover first.
     await page.mouse.move(point.x, point.y);
-    await page.waitForTimeout(250);
+    await pointerResolved(canvas);
     for (let i = 0; i < clicks; i += 1) await page.mouse.click(point.x, point.y);
   }
 
@@ -1432,7 +1444,7 @@ test.describe("flight-deck focus view", () => {
     await expect(page.locator(".focus-truncated")).toHaveCount(0);
 
     // Boxes are painted: status colours on a dark ground.
-    await page.waitForTimeout(900);
+    await cameraAtRest(canvas, "__flightDeckFocus");
     const painted = await canvas.evaluate((element) => {
       const webgl = element.querySelector("canvas") as HTMLCanvasElement;
       const copy = document.createElement("canvas");
@@ -1704,6 +1716,60 @@ async function openDesignMode(page: Page) {
   await expect(designSpace(page)).toBeVisible();
   await expect(schemaPanel(page)).toHaveCount(0);
   await expect(graphCanvas(page)).toBeVisible();
+}
+
+// The 3D graph says when its force layout has stopped and the camera fit has started. Waiting
+// for that, not for the "Rendering" overlay to be absent, cannot pass before the layout began.
+async function layoutSettled3d(page: Page) {
+  await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-layout", "settled", { timeout: LAYOUT_TIMEOUT_MS });
+  await expect(page.locator(".rendering-overlay")).toHaveCount(0);
+}
+
+// Does something that rebuilds the 3D scene, then waits for the rebuilt layout to settle.
+async function layoutRebuilt3d(page: Page, change: () => Promise<unknown>) {
+  const canvas = page.getByTestId("graph-3d");
+  const before = Number(await canvas.getAttribute("data-layout-generation") ?? 0);
+  await change();
+  await expect.poll(async () => Number(await canvas.getAttribute("data-layout-generation") ?? 0), { timeout: LAYOUT_TIMEOUT_MS }).toBeGreaterThan(before);
+  await layoutSettled3d(page);
+}
+
+// Resolves once the camera of a 3D view has not moved for several animation frames in a row.
+// Camera moves are timed tweens started synchronously by the action that causes them, so this
+// waits for exactly as long as the move takes, however slowly frames are being drawn.
+async function cameraAtRest(canvas: Locator, hook: "__flightDeck3d" | "__flightDeckFocus" = "__flightDeck3d") {
+  await canvas.evaluate((element, name) => new Promise<void>((resolve) => {
+    type Vec = { x: number; y: number; z: number };
+    const graph = (element as unknown as Record<string, { camera(): { position: Vec }; controls(): { target?: Vec } }>)[name];
+    let last = "";
+    let still = 0;
+    const tick = () => {
+      const position = graph.camera().position;
+      const target = graph.controls().target ?? { x: 0, y: 0, z: 0 };
+      const now = [position.x, position.y, position.z, target.x, target.y, target.z].map((value) => value.toFixed(3)).join(",");
+      still = now === last ? still + 1 : 0;
+      last = now;
+      if (still >= 5) resolve();
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }), hook);
+}
+
+// The 3D views work out what is under the pointer on an animation frame, at most once every
+// 50ms, and a click acts on whatever was found last. After moving the mouse, this waits until
+// a frame later than that interval has been drawn, so the click lands on what is there now.
+async function pointerResolved(canvas: Locator) {
+  await canvas.evaluate(() => new Promise<void>((resolve) => {
+    const moved = performance.now();
+    let framesAfter = 0;
+    const tick = (now: number) => {
+      if (now - moved > 60) framesAfter += 1;
+      if (framesAfter >= 2) resolve();
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }));
 }
 
 function graphCanvas(page: Page): Locator {

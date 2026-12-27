@@ -461,6 +461,7 @@ export default function Graph3DCanvas({
       graph.graphData({ nodes: [], links: [] });
       element.dataset.nodeCount = "0";
       element.dataset.linkCount = "0";
+      markLayoutSettled(element);
       return;
     }
     let stopLabels = () => {};
@@ -471,12 +472,14 @@ export default function Graph3DCanvas({
       stopLabels = declutterLoop(graph, element, boxes.labels);
     }
     setRendering(true);
+    element.dataset.layout = "settling";
     let fitted = false;
     graph.onEngineStop(() => {
       if (fitted) return;
       fitted = true;
       fitView(graph, boxPlan, 600, element, toolbarRef.current);
       setRendering(false);
+      markLayoutSettled(element);
     });
     (graph.d3Force("link") as unknown as { distance?: (distance: number) => unknown } | undefined)?.distance?.(data.linkDistance);
     graph.graphData({ nodes, links });
@@ -1079,6 +1082,13 @@ function flyTo(graph: Graph, node: ForceNode, element: HTMLElement) {
     target,
     900
   );
+}
+
+// Says on the canvas element that the layout has stopped moving and the fit has started, and
+// counts how many times it has: browser tests wait on these instead of guessing a delay.
+function markLayoutSettled(element: HTMLElement) {
+  element.dataset.layout = "settled";
+  element.dataset.layoutGeneration = String(Number(element.dataset.layoutGeneration ?? 0) + 1);
 }
 
 // Tooltip content is built from text nodes: graph values are never parsed as HTML.
