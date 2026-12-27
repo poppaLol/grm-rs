@@ -1786,6 +1786,18 @@ button.focus-crumb:hover {
   margin-top: 0.75rem;
 }
 
+/* In the selection panel the button gives way to the panel's width: at the narrowest setting,
+   or in a wide font, its label wraps instead of running past the panel's edge. */
+.inspector .focus-button {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}
+
+.inspector .focus-button svg {
+  flex: none;
+}
+
 .focus-here {
   margin: 0.75rem 0 0;
 }
