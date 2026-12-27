@@ -375,8 +375,9 @@ taken the run fails instead of using whatever is listening.
 | `GRM_FLIGHT_DECK_E2E_REUSE_SERVER=1` | Use a dev server already on that port instead of failing. Off by default. |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE` | Chromium to run. Without it, `/snap/bin/chromium` if present (never in CI), otherwise the Chromium from `npx playwright install chromium`. |
 
-`npm run test:unit` bundles the unit tests into `.test-build/` (git-ignored)
-and runs them with `node --test`.
+`npm run test:unit` bundles every `tests/*.test.ts` file into `.test-build/`
+(git-ignored, emptied first) and runs them with `node --test`. A new unit test
+file is picked up by its name; there is no list to add it to.
 
 ### Run the tests in a container
 

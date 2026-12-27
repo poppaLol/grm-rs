@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "test": "npm run test:unit",
     "preview": "vite preview --host 127.0.0.1 --port 8081",
-    "test:unit": "esbuild tests/graphStore.test.ts tests/renderModel.test.ts tests/graph3dModel.test.ts tests/modelBoxes.test.ts tests/areaLens.test.ts tests/view3d.test.ts tests/orderedBands.test.ts tests/focusTree.test.ts --bundle --platform=node --format=esm --outdir=.test-build/unit --out-extension:.js=.mjs && node --test .test-build/unit/graphStore.test.mjs .test-build/unit/renderModel.test.mjs .test-build/unit/graph3dModel.test.mjs .test-build/unit/modelBoxes.test.mjs .test-build/unit/areaLens.test.mjs .test-build/unit/view3d.test.mjs .test-build/unit/orderedBands.test.mjs .test-build/unit/focusTree.test.mjs",
+    "test:unit": "node -e \"import('node:fs').then((fs) => fs.rmSync('.test-build/unit', { recursive: true, force: true }))\" && esbuild \"tests/*.test.ts\" --bundle --platform=node --format=esm --outdir=.test-build/unit --out-extension:.js=.mjs && node --test \".test-build/unit/*.test.mjs\"",
     "test:e2e": "playwright test",
     "test:e2e:screenshots": "playwright test --project=chromium-system"
   },
