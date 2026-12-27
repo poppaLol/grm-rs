@@ -34,6 +34,36 @@ interface GraphCanvasProps {
 type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
 const MIN_RENDERING_MS = 380;
 const RENDER_START_DELAY_MS = 35;
+const FIT_PADDING = 72;
+const TOOLBAR_GAP = 8;
+
+/**
+ * Frames the whole graph like `fit` with the usual margin, except that the top margin reaches
+ * below the toolbar, however tall it is at this width. The toolbar never takes more than a third
+ * of the height.
+ */
+function fitBelowToolbar(graph: Core, toolbar: HTMLElement | null) {
+  const width = graph.width();
+  const height = graph.height();
+  const toolbarBottom = toolbar ? toolbar.offsetTop + toolbar.offsetHeight + TOOLBAR_GAP : 0;
+  const top = Math.max(FIT_PADDING, Math.min(toolbarBottom, height / 3));
+  const box = graph.elements().boundingBox();
+  const roomX = width - 2 * FIT_PADDING;
+  const roomY = height - top - FIT_PADDING;
+  if (!(box.w > 0) || !(box.h > 0) || roomX <= 0 || roomY <= 0) {
+    graph.fit(undefined, FIT_PADDING);
+    return;
+  }
+  const zoom = Math.max(graph.minZoom(), Math.min(graph.maxZoom(), roomX / box.w, roomY / box.h));
+  graph.viewport({
+    zoom,
+    pan: {
+      x: FIT_PADDING + (roomX - box.w * zoom) / 2 - box.x1 * zoom,
+      y: top + (roomY - box.h * zoom) / 2 - box.y1 * zoom
+    }
+  });
+}
+
 // How long the canvas size must hold still before the layout is run again for it.
 const RESIZE_RELAYOUT_DELAY_MS = 120;
 
@@ -55,6 +85,7 @@ export function GraphCanvas({
   onFocusRecord
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   // Read when the double-click happens, so a new callback does not rebuild the graph.
   const onFocusRecordRef = useRef(onFocusRecord);
   onFocusRecordRef.current = onFocusRecord;
@@ -452,6 +483,9 @@ export function GraphCanvas({
           }
         }, remaining);
       });
+      // Each layout frames itself with an even margin; the frame is then moved clear of the
+      // toolbar. The ordered bands keep their own tighter frame.
+      if (!bandView) graph.on("layoutstop", () => fitBelowToolbar(graph, toolbarRef.current));
       const runLayout = () => graph.layout(bandView
         ? { name: "preset", positions: bandPositions(bandView), fit: true, padding: 48, animate: false }
         : containerMap?.regions.length
@@ -479,10 +513,10 @@ export function GraphCanvas({
             relayoutTimer = window.setTimeout(() => {
               if (cancelled || manualPositionsRef.current) return;
               runLayout();
-              graph.fit(undefined, 72);
+              fitBelowToolbar(graph, toolbarRef.current);
             }, RESIZE_RELAYOUT_DELAY_MS);
           }
-          if (!manualPositionsRef.current) graph.fit(undefined, 72);
+          if (!manualPositionsRef.current) fitBelowToolbar(graph, toolbarRef.current);
         }
       });
       resizeObserver.observe(containerRef.current);
@@ -501,12 +535,12 @@ export function GraphCanvas({
   }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView]);
 
   const fitToView = () => {
-    graphRef.current?.fit(undefined, 72);
+    if (graphRef.current) fitBelowToolbar(graphRef.current, toolbarRef.current);
   };
 
   return (
     <section className="graph-shell" aria-label="Graph visualisation">
-      <div className="graph-toolbar">
+      <div className="graph-toolbar" ref={toolbarRef}>
         {onDimensionChange && <DimensionToggle value="2d" onChange={onDimensionChange} />}
         <label className="layout-control">
           Layout

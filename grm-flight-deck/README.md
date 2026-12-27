@@ -350,7 +350,10 @@ Design preview, and is remembered in this browser under
 `grm-flight-deck.selection-panel-width.v1`; it is a layout preference like the
 hidden bars, not part of a profile or workspace. Below 980px the panel stacks
 under the graph at full width and has no edge to drag. The 2D graph follows the
-edge as it moves and is laid out again once it stops. The Design preview uses the same layout
+edge as it moves and is laid out again once it stops, framed below its toolbar
+whatever height the toolbar has at that width. The focus view is framed again
+the same way once its size settles, unless the camera has been orbited, zoomed
+or panned by hand since the last fit; `Fit` takes it back. The Design preview uses the same layout
 intent as Data, and changes from either layout selector update that intent.
 Dragging nodes marks the layout dropdown with an asterisk: automatic layout
 stops, and positions survive visual-property edits and resizing. The dropdown
