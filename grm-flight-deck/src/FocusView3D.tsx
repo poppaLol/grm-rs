@@ -46,6 +46,11 @@ const BACKGROUND = "#0a0d0e";
 /** The focused record's face: a grey clear of the background, so the box reads as solid. */
 const ROOT_FACE = "#2b3338";
 const CONNECTOR_COLOR = "#8fa3ad";
+/** Arrowheads are brighter than the lines they lie on, so the direction reads from a distance. */
+const ARROW_COLOR = "#dfe8ec";
+// World units: an arrowhead's length along its connector, and its width across it.
+const ARROW_LENGTH = 5;
+const ARROW_WIDTH = 5.2;
 const SELECTED_COLOR = "#ffb000";
 // The tree is seen from above and in front, like the 3D box plan but steeper and nearly
 // square on: the labels lie on top of the boxes and read left to right.
@@ -124,7 +129,7 @@ export default function FocusView3D({
       .nodeLabel((node) => tooltip(node.box))
       .onNodeHover((node) => {
         element.style.cursor = node?.box.recordId ? "pointer" : "";
-        callbacksRef.current.onHover(node ? `${node.box.tag}: ${node.box.title}` : null);
+        callbacksRef.current.onHover(node ? hoverLabel(node.box) : null);
       })
       .onNodeClick((node) => {
         const box = node.box;
@@ -225,6 +230,7 @@ export default function FocusView3D({
       graph.graphData({ nodes: [], links: [] });
       element.dataset.boxCount = "0";
       element.dataset.recordCount = "0";
+      element.dataset.arrowCount = "0";
       markSelected(null);
       return;
     }
@@ -239,6 +245,7 @@ export default function FocusView3D({
       });
     element.dataset.boxCount = String(layout.boxes.length);
     element.dataset.recordCount = String(tree?.recordCount ?? 0);
+    element.dataset.arrowCount = String(layout.arrows.length);
     element.dataset.focusRoot = `${result.root.model}:${result.root.id}`;
     (element as HTMLElement & { __flightDeckFocusLayout?: FocusLayout }).__flightDeckFocusLayout = layout;
     markSelected(boxKeyForSelection(layout, selectionRef.current, selectedKeyRef.current));
@@ -329,12 +336,19 @@ export default function FocusView3D({
           {focus.status === "failed" && <p className="warning focus-stale" role="alert">Could not fetch this focus again: {focus.error}. Showing the last result.</p>}
         </div>
       )}
-      <ul className="focus-legend" aria-label="Status colours">
+      <ul className="focus-legend" aria-label="Status colours and line arrows">
         {FOCUS_STATUSES.map((status) => (
           <li key={status.key}><span className="focus-swatch" style={{ background: status.color }} />{status.label}</li>
         ))}
         <li><span className="focus-swatch" style={{ background: FOCUS_NO_STATUS_COLOR }} />no status</li>
         <li><span className="focus-swatch focus-swatch-model" />stripe: model</li>
+        <li>
+          <svg className="focus-arrow-key" viewBox="0 0 22 10" aria-hidden="true">
+            <path d="M0 5H22" stroke={CONNECTOR_COLOR} strokeWidth="1.2" />
+            <path d="M15 5L7 0.5V9.5Z" fill={ARROW_COLOR} />
+          </svg>
+          line arrow: the way a link points
+        </li>
       </ul>
       <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan · double-click a record to focus on it</div>
       {loading && !result && (
@@ -351,6 +365,12 @@ export default function FocusView3D({
       )}
     </section>
   );
+}
+
+/** What the status line says for the box under the pointer; a branch says which way its links point. */
+function hoverLabel(box: FocusBox): string {
+  if (box.kind !== "branch") return `${box.tag}: ${box.title}`;
+  return `${box.tag} (${box.direction === "in" ? "links in" : "links out"}): ${box.title}`;
 }
 
 /** The box to outline for an app selection: the one clicked when it is the same record, else its first drawing. */
@@ -388,6 +408,19 @@ function focusScene(layout: FocusLayout, anisotropy: number): { group: THREE.Gro
   const group = new THREE.Group();
   group.name = "focus-connectors";
   group.add(new THREE.LineSegments(lineGeometry, keep(new THREE.LineBasicMaterial({ color: CONNECTOR_COLOR, transparent: true, opacity: 0.85 }))));
+
+  // Arrowheads: flat triangles on the ground just above the lines, all in one mesh.
+  const heads = new Float32Array(layout.arrows.length * 9);
+  layout.arrows.forEach(({ x, z, toward }, i) => {
+    const tip = x + toward * ARROW_LENGTH / 2;
+    const base = x - toward * ARROW_LENGTH / 2;
+    heads.set([tip, 0.36, z, base, 0.36, z - ARROW_WIDTH / 2, base, 0.36, z + ARROW_WIDTH / 2], i * 9);
+  });
+  const headGeometry = keep(new THREE.BufferGeometry());
+  headGeometry.setAttribute("position", new THREE.BufferAttribute(heads, 3));
+  const headMesh = new THREE.Mesh(headGeometry, keep(new THREE.MeshBasicMaterial({ color: ARROW_COLOR, side: THREE.DoubleSide })));
+  headMesh.name = "focus-arrows";
+  group.add(headMesh);
 
   return {
     group,

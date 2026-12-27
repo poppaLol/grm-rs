@@ -1379,9 +1379,13 @@ test.describe("flight-deck 3D fallback", () => {
 test.describe("flight-deck focus view", () => {
   type FocusBox = { key: string; kind: string; recordId?: string; x: number; y: number; z: number; h: number; repeat: boolean };
   type FocusHost = HTMLElement & {
-    __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
-    __flightDeckFocusLayout: { boxes: FocusBox[] };
+    __flightDeckFocus: {
+      graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number };
+      cameraPosition(position: { x: number; y: number; z: number }, lookAt: { x: number; y: number; z: number }, ms: number): void;
+    };
+    __flightDeckFocusLayout: { boxes: FocusBox[]; arrows: FocusArrow[] };
   };
+  type FocusArrow = { x: number; z: number; toward: 1 | -1; direction: "out" | "in"; key: string };
 
   test.describe.configure({ timeout: TEST_3D_TIMEOUT_MS });
 
@@ -1473,6 +1477,59 @@ test.describe("flight-deck focus view", () => {
     const depthThree = focusFromSnapshot(fixtureFocusSnapshot, { model: "RoadmapItem", id: "13", depth: 3, incoming: false })!;
     await expect(canvas).toHaveAttribute("data-record-count", String(depthThree.result.nodes.length));
     await expect(crumbs.locator("[aria-current=location]")).toHaveText("Build the GRM flight-deck");
+  });
+
+  test("draws each link's direction as an arrowhead on its connector, in both viewing angles", async ({ page }) => {
+    await focusById(page, "RoadmapItem", "13");
+    const canvas = page.getByTestId("focus-3d");
+    await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+    await expect(page.getByRole("group", { name: "Link directions" }).getByRole("button", { name: "Out + in" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("list", { name: "Status colours and line arrows" })).toContainText("line arrow: the way a link points");
+
+    const arrows = await canvas.evaluate((element) => (element as FocusHost).__flightDeckFocusLayout.arrows);
+    await expect(canvas).toHaveAttribute("data-arrow-count", String(arrows.length));
+    const out = arrows.find((arrow) => arrow.direction === "out")!;
+    const into = arrows.find((arrow) => arrow.direction === "in")!;
+    expect([out.toward, into.toward]).toEqual([1, -1]);
+
+    // Looks closely at one arrowhead and reads the canvas either side of its middle: a head is
+    // wide at its base and narrow at its tip, so off the line only the base side is painted.
+    const paintedAt = (arrow: FocusArrow, direction: [number, number, number]) => canvas.evaluate(async (element, [arrow, direction]) => {
+      const host = element as FocusHost;
+      const length = Math.hypot(...direction);
+      const [dx, dy, dz] = direction.map((part) => part / length * 150);
+      host.__flightDeckFocus.cameraPosition({ x: arrow.x + dx, y: dy, z: arrow.z + dz }, { x: arrow.x, y: 0, z: arrow.z }, 0);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const webgl = element.querySelector("canvas") as HTMLCanvasElement;
+      const copy = document.createElement("canvas");
+      copy.width = webgl.width;
+      copy.height = webgl.height;
+      const context = copy.getContext("2d")!;
+      context.drawImage(webgl, 0, 0);
+      const scale = webgl.width / webgl.clientWidth;
+      const brightness = (along: number) => {
+        const screen = host.__flightDeckFocus.graph2ScreenCoords(arrow.x + along, 0.36, arrow.z + 1.4);
+        const [r, g, b] = context.getImageData(Math.round(screen.x * scale), Math.round(screen.y * scale), 1, 1).data;
+        return r + g + b;
+      };
+      return { base: brightness(-1.6 * arrow.toward), tip: brightness(1.6 * arrow.toward) };
+    }, [arrow, direction] as const);
+
+    const angles = page.getByRole("group", { name: "Viewing angle" });
+    await expect(angles.getByRole("button", { name: "Top" })).toHaveAttribute("aria-pressed", "true");
+    await page.waitForTimeout(900);
+    for (const arrow of [out, into]) {
+      const painted = await paintedAt(arrow, [0, 1, 0.1]);
+      expect(painted.base, `${arrow.direction} base, from the top`).toBeGreaterThan(500);
+      expect(painted.tip, `${arrow.direction} tip, from the top`).toBeLessThan(200);
+    }
+    await angles.getByRole("button", { name: "3D" }).click();
+    await page.waitForTimeout(900);
+    for (const arrow of [out, into]) {
+      const painted = await paintedAt(arrow, [0.07, 1, 0.9]);
+      expect(painted.base, `${arrow.direction} base, in 3D`).toBeGreaterThan(500);
+      expect(painted.tip, `${arrow.direction} tip, in 3D`).toBeLessThan(200);
+    }
   });
 
   test("drills down from a selected record, steps back along the trail, refreshes and clears", async ({ page }) => {

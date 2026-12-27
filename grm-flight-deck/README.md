@@ -203,7 +203,7 @@ breadcrumb), which returns to the graph and the selection that was there.
   to show; the default is 2 and the most is 3. `Out` follows only links leaving
   each record. `Out + in` (the default in the UI) also shows the records whose
   links arrive at it, so a decision that points at a work slice shows under
-  that slice, in a branch marked with a left arrow. Such a record is a leaf:
+  that slice. Such a record is a leaf:
   it is shown, and the walk never continues from it. Walking up to a parent
   and back down would bring in all of the parent's other children, so a
   roadmap item shows the product context that owns it but not that context's
@@ -214,6 +214,14 @@ breadcrumb), which returns to the graph and the selection that was there.
   Connectors are straight lines on the ground. Records cannot be dragged.
   The view opens in `Top`, looking straight down for reading; `3D` switches to
   the angled view.
+- **Direction.** The connectors carry it, not the branch titles: a branch is
+  titled with its relationship model alone. An arrowhead lies flat on the line
+  in front of each branch, and another in front of each record under it (one
+  per row where records wrap into a row). It points the way the link points:
+  away from the focused record, at the linked records, for a link that leaves
+  the record the branch hangs off; and back towards that record for a link
+  that arrives at it. With `Out` every head points away from the focused
+  record. Hovering a branch says the same in words.
 - **Order.** Within a branch, records are ordered by the field chosen for
   their model under Design, Ordered Bands, with that feature's handling
   (numbers ascending, dates by time, finished records first, parked ones last).

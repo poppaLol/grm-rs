@@ -16,6 +16,7 @@ import {
   orderBranch,
   recordTitle,
   type FocusBox,
+  type FocusBranch,
   type FocusTreeNode
 } from "../src/focusTree";
 import { createFlightDeckGraphStore } from "../src/graphStore";
@@ -343,8 +344,8 @@ test("the layout is a tree running away from the root, with the first record nea
   // In order, the first nearest the camera: larger z, as the 3D ordered bands place rows.
   assert.deepEqual(sliceBoxes.map((box) => box.recordId), ["11", "10", "12"]);
   assert.ok(sliceBoxes[0].z > sliceBoxes[1].z && sliceBoxes[1].z > sliceBoxes[2].z);
-  // Incoming branches are labelled by direction.
-  assert.equal(byKey.get(branch(tree.root, "in:INFORMS_ROADMAP").key)!.tag, "← INFORMS_ROADMAP");
+  // A branch is titled with its relationship model alone; its connectors carry the direction.
+  assert.equal(byKey.get(branch(tree.root, "in:INFORMS_ROADMAP").key)!.tag, "INFORMS_ROADMAP");
   assert.equal(byKey.get(branch(tree.root, "in:INFORMS_ROADMAP").key)!.direction, "in");
 
   // Status colours the face; a record without one is neutral, never its model's colour, which
@@ -381,6 +382,65 @@ test("connectors are straight, axis-aligned lines that join every box to the tre
   const touches = (box: FocusBox) => layout.lines.some(([x1, z1, x2, z2]) =>
     z1 === z2 && Math.abs(z1 - box.z) < 0.01 && Math.min(x1, x2) <= box.x + 0.01 && Math.max(x1, x2) >= box.x - 0.01);
   for (const box of layout.boxes) assert.ok(touches(box), `${box.key} is connected`);
+});
+
+test("arrowheads on the connectors carry each link's direction, and no title does", () => {
+  const tree = buildFocusTree(focus({ incoming: true }))!;
+  const layout = layoutFocusTree(tree);
+  const byKey = new Map(layout.boxes.map((box) => [box.key, box]));
+  const headsAt = (key: string) => layout.arrows.filter((entry) => entry.key === key);
+  const branches: FocusBranch[] = [];
+  const collect = (node: FocusTreeNode) => node.branches.forEach((entry) => {
+    branches.push(entry);
+    entry.children.forEach(collect);
+  });
+  collect(tree.root);
+  assert.ok(branches.some((entry) => entry.direction === "out") && branches.some((entry) => entry.direction === "in"));
+
+  // Outgoing links run away from the focused record, so their heads point along +x at the
+  // linked records; incoming links arrive at the record nearer the root, so theirs point back.
+  const out = branch(tree.root, "out:HAS_SLICE");
+  const into = branch(tree.root, "in:INFORMS_ROADMAP");
+  assert.deepEqual(headsAt(out.key).map((entry) => [entry.direction, entry.toward]), [["out", 1]]);
+  assert.deepEqual(headsAt(into.key).map((entry) => [entry.direction, entry.toward]), [["in", -1]]);
+
+  for (const entry of branches) {
+    const header = byKey.get(entry.key)!;
+    const toward = entry.direction === "out" ? 1 : -1;
+    // One head in front of the branch, in the clear ground between its parent and it.
+    const [head, ...extra] = headsAt(entry.key);
+    assert.equal(extra.length, 0);
+    assert.equal(head.toward, toward);
+    assert.equal(head.z, header.z);
+    assert.ok(head.x < header.x - header.w / 2);
+    // And one in front of each record of the branch, or of each row of them, pointing the same way.
+    const records = entry.children.map((child) => byKey.get(child.key)!);
+    const rows = new Set(records.map((box) => box.z));
+    const heads = entry.children.flatMap((child) => headsAt(child.key));
+    assert.equal(heads.length, rows.size, `${entry.key} has a head per row`);
+    assert.deepEqual([...new Set(heads.map((item) => item.z))].sort(), [...rows].sort());
+    for (const item of heads) {
+      assert.equal(item.toward, toward);
+      assert.equal(item.direction, entry.direction);
+      assert.ok(item.x > header.x + header.w / 2 && item.x < Math.min(...records.map((box) => box.x - box.w / 2)));
+    }
+  }
+  assert.equal(layout.arrows.length, branches.length + branches.reduce((sum, entry) => sum + new Set(entry.children.map((child) => byKey.get(child.key)!.z)).size, 0));
+
+  // Every head lies on a connector that runs along x, clear of every box.
+  for (const head of layout.arrows) {
+    assert.ok(layout.lines.some(([x1, z1, x2, z2]) => z1 === z2 && Math.abs(z1 - head.z) < 0.01 && Math.min(x1, x2) < head.x && Math.max(x1, x2) > head.x), `${head.key} lies on a connector`);
+    for (const box of layout.boxes) assert.ok(Math.abs(head.x - box.x) > box.w / 2 + 1 || Math.abs(head.z - box.z) > box.d / 2, `${head.key} is clear of ${box.key}`);
+  }
+
+  // Direction is not written on any box.
+  for (const box of layout.boxes) assert.doesNotMatch(`${box.tag} ${box.title}`, /[←→⟵⟶⇐⇒]|<-|->/);
+  for (const entry of branches) assert.equal(byKey.get(entry.key)!.tag, entry.edgeModel);
+
+  // Links out only: every head points away from the focused record.
+  const outOnly = layoutFocusTree(buildFocusTree(focus())!);
+  assert.ok(outOnly.arrows.length > 0);
+  assert.ok(outOnly.arrows.every((entry) => entry.toward === 1 && entry.direction === "out"));
 });
 
 test("records with nothing under them wrap into rows, one lane per status", () => {
