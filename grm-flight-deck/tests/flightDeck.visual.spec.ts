@@ -1517,14 +1517,15 @@ test.describe("flight-deck focus view", () => {
 
     const angles = page.getByRole("group", { name: "Viewing angle" });
     await expect(angles.getByRole("button", { name: "Top" })).toHaveAttribute("aria-pressed", "true");
-    await page.waitForTimeout(900);
+    await cameraAtRest(canvas, "__flightDeckFocus");
     for (const arrow of [out, into]) {
       const painted = await paintedAt(arrow, [0, 1, 0.1]);
       expect(painted.base, `${arrow.direction} base, from the top`).toBeGreaterThan(500);
       expect(painted.tip, `${arrow.direction} tip, from the top`).toBeLessThan(200);
     }
     await angles.getByRole("button", { name: "3D" }).click();
-    await page.waitForTimeout(900);
+    await expect(angles.getByRole("button", { name: "3D" })).toHaveAttribute("aria-pressed", "true");
+    await cameraAtRest(canvas, "__flightDeckFocus");
     for (const arrow of [out, into]) {
       const painted = await paintedAt(arrow, [0.07, 1, 0.9]);
       expect(painted.base, `${arrow.direction} base, in 3D`).toBeGreaterThan(500);
