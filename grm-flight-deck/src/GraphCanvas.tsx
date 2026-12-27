@@ -512,11 +512,11 @@ export function GraphCanvas({
           }
         }, remaining);
       });
-      // Each layout frames itself with an even margin; the frame is then moved clear of the
-      // toolbar. The ordered bands keep their own tighter frame.
-      if (!bandView) graph.on("layoutstop", () => fitBelowToolbar(graph, toolbarRef.current));
+      // Every layout, the ordered bands included, is framed the same way after it stops and
+      // after a resize: an even margin, with the top of it clear of the toolbar.
+      graph.on("layoutstop", () => fitBelowToolbar(graph, toolbarRef.current));
       const runLayout = () => graph.layout(bandView
-        ? { name: "preset", positions: bandPositions(bandView, statusLanes), fit: true, padding: 48, animate: false }
+        ? { name: "preset", positions: bandPositions(bandView, statusLanes), fit: false, animate: false }
         : containerMap?.regions.length
           ? containerLayoutOptions(graph, containerMap)
           : layoutOptions(layoutMode, snapshot, visualProjection, graphView, graph)).run();
