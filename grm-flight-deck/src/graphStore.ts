@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 import { filterSnapshot } from "./api";
+import { schemaNodeId } from "./schemaFocus";
 import type {
   ConnectionProfile,
   ConnectionSettings,
@@ -17,6 +18,7 @@ import type {
   NormalizedGraphSnapshot,
   QueryEvidence,
   QueryExecutionContext,
+  SchemaFocusState,
   SelectedGraphItem,
   WorkspacePanel
 } from "./types";
@@ -67,6 +69,8 @@ export interface FlightDeckGraphStoreState {
   selectedItem: SelectedGraphItem | null;
   /** The focus view: one record and what hangs off it. Null when the Data view shows the snapshot. */
   focus: FocusState | null;
+  /** The schema focus: one model and the models it links to and from. Null when the Schema view shows the whole schema. */
+  schemaFocus: SchemaFocusState | null;
   connectionStatus: ConnectionStatusKind;
   status: string;
   statusDetail: string;
@@ -114,6 +118,9 @@ export interface FlightDeckGraphStore {
   loadFocusResult: (response: FlightDeckFocusResponse) => void;
   failFocus: (message: string) => void;
   clearFocus: () => void;
+  /** Focuses the Schema view on a model: a new one (re-rooting keeps a trail back) or the same one with other bounds. */
+  openSchemaFocus: (request: FocusRequest) => void;
+  clearSchemaFocus: () => void;
   selectWorkspacePanel: (panel: WorkspacePanel) => void;
   setGraphView: (view: GraphView) => void;
   setConnectionDetailsOpen: (open: boolean) => void;
@@ -146,6 +153,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     selection: null,
     selectedItem: null,
     focus: null,
+    schemaFocus: null,
     connectionStatus: "idle",
     status: initialProfile ? "Ready for a local service connection." : "Not connected.",
     statusDetail: "",
@@ -272,6 +280,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         connectionStatus: "loading",
         selection: null,
         focus: null,
+        schemaFocus: null,
         lastError: "",
         status: useFixtureData ? "Loading fixture snapshot..." : "Connecting to service...",
         statusDetail: ""
@@ -306,6 +315,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         selection: null,
         selectedItem: null,
         focus: null,
+        schemaFocus: null,
         connectionStatus: "failed",
         lastError: message,
         status: "Connection failed.",
@@ -363,6 +373,29 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     clearFocus: () => {
       if (!state.focus) return;
       setState({ ...state, focus: null, selection: state.focus.returnSelection });
+    },
+    openSchemaFocus: (request) => {
+      if (!state.snapshot || !schemaNodeModels(state.snapshot).some((model) => model.name === request.model)) return;
+      const root = { ...request, id: schemaNodeId(request.model) };
+      const selection: GraphSelection = { kind: "node", id: root.id };
+      const current = state.schemaFocus;
+      if (!current) {
+        setState({ ...state, schemaFocus: { request: root, trail: [], returnSelection: state.selection }, selection });
+        return;
+      }
+      if (current.request.model === root.model) {
+        // The same model with other bounds: the trail and the selection stay.
+        setState({ ...state, schemaFocus: { ...current, request: root } });
+        return;
+      }
+      // Stepping back to a model on the trail shortens it; anything else re-roots.
+      const back = current.trail.findIndex((crumb) => crumb.request.model === root.model);
+      const trail = back >= 0 ? current.trail.slice(0, back) : [...current.trail, { request: current.request, label: current.request.model }];
+      setState({ ...state, schemaFocus: { ...current, request: root, trail }, selection });
+    },
+    clearSchemaFocus: () => {
+      if (!state.schemaFocus) return;
+      setState({ ...state, schemaFocus: null, selection: state.schemaFocus.returnSelection });
     },
     selectWorkspacePanel: (panel) => {
       setState({ ...state, activeWorkspacePanel: panel, selection: null });
@@ -513,6 +546,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         selection: null,
         selectedItem: null,
         focus: null,
+        schemaFocus: null,
         lastExecutedQuery: null,
         queryStatus: "idle",
         queryMessage: "",
@@ -562,6 +596,11 @@ export function sanitizeConnectionProfile(profile: ConnectionProfile): Connectio
 export function focusIsShown(state: Pick<FlightDeckGraphStoreState, "focus" | "activeWorkspacePanel" | "graphView">): boolean {
   if (state.focus === null) return false;
   return state.activeWorkspacePanel === "design" || (state.activeWorkspacePanel === "query" && state.graphView === "data");
+}
+
+/** True when the Schema view is showing a focus on one model instead of the whole schema. */
+export function schemaFocusIsShown(state: Pick<FlightDeckGraphStoreState, "schemaFocus" | "activeWorkspacePanel" | "graphView">): boolean {
+  return state.schemaFocus !== null && state.activeWorkspacePanel === "query" && state.graphView === "schema";
 }
 
 function deriveState(state: FlightDeckGraphStoreState): FlightDeckGraphStoreState {
@@ -893,6 +932,7 @@ function disconnectedWorkspace() {
     selection: null,
     selectedItem: null,
     focus: null,
+    schemaFocus: null,
     connectionStatus: "idle" as const,
     status: "Not connected.",
     statusDetail: "",

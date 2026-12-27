@@ -28,7 +28,7 @@ interface GraphCanvasProps {
   onOpenDetails?: () => void;
   /** When set, the toolbar offers a 2D/3D switch. */
   onDimensionChange?: (dimension: RenderDimension) => void;
-  /** When set, double-clicking a record opens the focus view on it. */
+  /** When set, double-clicking a record (or, in the Schema view, a model) opens the focus view on it. */
   onFocusRecord?: (model: string, id: string) => void;
   /**
    * Kept as it is, out of sight, while the focus view stands in front of it: the arrangement,
@@ -486,7 +486,7 @@ export function GraphCanvas({
         window.requestAnimationFrame(updateReticule);
       });
 
-      // Double-click focuses on a record. Cytoscape reports one when two taps land on the same
+      // Double-click focuses on a record (in the Schema view, on a model). Cytoscape reports one when two taps land on the same
       // record soon enough. That misses when the first click of the pair moved the record: it
       // selects it, which can open the selection panel, resize the canvas and run the layout
       // again. So the browser's own double-click is heard as well, and taken to mean the
@@ -497,9 +497,8 @@ export function GraphCanvas({
       let focusedAt = Number.NEGATIVE_INFINITY;
       const canFocusOn = (node: cytoscape.NodeSingular): boolean => {
         const data = node.data();
-        // Band lanes and their headers are drawn as nodes but stand for no record. Schema cards
-        // are models, not records: there is nothing to focus on.
-        if (!data.model || String(data.anchorId ?? data.id).startsWith("schema-node:") || !onFocusRecordRef.current) return false;
+        // Band lanes and their headers are drawn as nodes but stand for no record or model.
+        if (!data.model || !onFocusRecordRef.current) return false;
         // Both ways of hearing one double-click may fire: act on the first.
         return window.performance.now() - focusedAt >= 700;
       };

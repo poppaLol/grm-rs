@@ -164,7 +164,9 @@ is intentionally deferred in this gateway slice.
 Schema mode is separate from Data mode. It inspects the loaded snapshot schema
 catalogue, including node models, edge models, legal edge directions, and model
 fields when the gateway snapshot includes them. Schema filtering is a local
-catalogue inspection control, not data traversal.
+catalogue inspection control, not data traversal. A model can be focused on
+there, to see just it and the models it links to and from: see
+[Schema focus](#schema-focus).
 
 In the Design tab, select a directed relationship as a container source and
 choose region, card, lane, or section rendering. Switch to Container/map to see
@@ -368,7 +370,50 @@ focused.
 - **Refresh.** The refresh button fetches the same focus again and keeps the
   camera where it is.
 
-The gateway fetches a focus by traversal from the chosen record, not from the
+### Schema focus
+
+The Schema tab offers the same focus on a model. It shows that model with the
+models it may link to and from, and it is a focus on the schema, not on
+records: the breadcrumb reads `Schema focus: <Model>`, the summary line starts
+with the same words and counts "models (not records)", and the view's own
+name, legend and hints say "model" wherever the record focus says "record".
+
+- **Open it** as a record focus is opened: select a model and choose `Focus on
+  this model` (with `Out only` or `Out + in` beside it), double-click a model
+  card in the 2D or 3D Schema view, or select a relationship and choose
+  `Focus on source` or `Focus on target` for the model at either end. The
+  direction and depth last used are shared with the record focus.
+- **What it shows.** The model at the left, a branch for each relationship
+  model with its direction, and under each branch the models at the other end.
+  `1`, `2`, `3` walk further through the schema, and `Out` / `Out + in` mean
+  what they mean for records: a model that points at a walked model is shown
+  and not walked from. A model reached twice is drawn again as a repeat, as a
+  record is, and the walk never goes back along the path that led to a model,
+  so a cycle in the schema ends instead of looping. A model that may link to
+  itself is shown once under itself, as a repeat. One relationship model with
+  several legal directions has one branch, holding each model it reaches.
+- **Boxes.** A model has no status, so every box has the neutral face and a
+  stripe in the model's own colour, and says how many fields the model has
+  when the snapshot carries them. Branches are ordered by name.
+- **Selecting a box** shows that model's definition in the selection panel, as
+  selecting its card does. Double-click, or `Focus on this model`, makes it the
+  root, and the breadcrumb keeps the trail back.
+- **Leaving.** `Clear focus`, `Schema` in the breadcrumb, or `Escape` return to
+  the Schema view as it was left, kept behind the focus as the Data view is.
+
+It is read from the schema already in the loaded snapshot (node models, edge
+models and their legal directions), whole, whatever the schema filter says.
+Nothing is fetched and the gateway has no part in it. It is apart from a record
+focus: each tab keeps its own, and neither shows in the other.
+
+Schemas are cyclic and can be densely linked, and a tree shows a graph only by
+repeating what it meets twice. At one link out the tree is the plain answer to
+"what may this model link to and from". Further out, a well-connected schema
+repeats models often, and the tree grows quickly; the bounded tree with repeats
+is what this view offers, and the Schema view itself remains the place to see
+every link at once.
+
+The gateway fetches a record focus by traversal from the chosen record, not from the
 snapshot, so it is complete for that record whatever the snapshot limit:
 
 ```text
@@ -568,7 +613,8 @@ focus view (entry by id and from a selection, depth and direction, drill-down,
 the breadcrumb trail, refresh, clear, and a missing record; entry from every
 2D and 3D view and the Design preview with the view restored on return, the
 two ends of a link, the remembered direction and depth, the keyboard, and the
-selection panel at its narrowest). Tests
+selection panel at its narrowest; and the schema focus from the 2D and 3D
+Schema views). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.
 Failures retain screenshots and traces; `npx playwright show-report` opens the
 HTML report.

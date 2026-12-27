@@ -11,6 +11,7 @@ import {
   SELECTION_PANEL_MIN_WIDTH,
   SELECTION_PANEL_WIDTH_STORAGE_KEY
 } from "../src/SelectionResizeHandle";
+import { schemaFocusResponse } from "../src/schemaFocus";
 
 const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 const VISUAL_OVERLAY_STORAGE_KEY = "grm-flight-deck.visual-overlays.v1";
@@ -1601,7 +1602,7 @@ test.describe("flight-deck focus view", () => {
     await expect(page.getByTestId("focus-3d")).toHaveCount(0);
     await expect(selection.getByRole("heading", { name: "Deliver a secure typed API" })).toBeVisible();
 
-    // Schema models are not records: no focus control there.
+    // Schema models are not records: no record focus there (they have a schema focus of their own).
     await openSchemaMode(page);
     await page.locator(".graph-canvas").evaluate((element) => {
       const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
@@ -2911,6 +2912,209 @@ test.describe("flight-deck focus from every view", () => {
     });
     await expect(selectionPanel(page).getByRole("group", { name: "Focus view" }).getByRole("button")).toHaveCount(4);
     await narrow("a link");
+  });
+
+  // The Schema view offers the same focus on a model: the model and the models it links to and
+  // from, read from the loaded schema. It is a focus on the schema, and says so.
+  test.describe("schema focus", () => {
+    type FocusHost = HTMLElement & {
+      __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number } };
+      __flightDeckFocusLayout: { boxes: { kind: string; recordId?: string; model: string; tag: string; title: string; x: number; y: number; z: number; h: number; repeat: boolean; color: string; status: string | null }[] };
+    };
+    const schemaId = (model: string) => `schema-node:${model}`;
+    const edgesOf = (model: string) => fixtureSnapshot.schemaEdges!.filter((edge) => edge.fromModel === model || edge.toModel === model);
+    // Any two linked models of the fixture's schema will do: nothing here depends on which.
+    const link = fixtureSnapshot.schemaEdges![1];
+    const [first, second] = [link.fromModel, link.toModel];
+
+    async function selectModel(page: Page, model: string) {
+      await canvas2d(page).evaluate((element, id) => {
+        const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+        cy.elements().unselect();
+        const node = cy.getElementById(id);
+        node.select();
+        node.emit("tap");
+      }, schemaId(model));
+      await expect(selectionPanel(page).locator(".selection-fields")).toContainText("node_model");
+    }
+
+    async function clickModelBox(page: Page, model: string, double = false) {
+      const canvas = focusCanvas(page);
+      await cameraAtRest(canvas, "__flightDeckFocus");
+      const point = await canvas.evaluate((element, id) => {
+        const host = element as FocusHost;
+        const box = host.__flightDeckFocusLayout.boxes.find((entry) => entry.recordId === id && !entry.repeat)!;
+        const screen = host.__flightDeckFocus.graph2ScreenCoords(box.x, box.y + box.h / 2, box.z);
+        const rect = element.getBoundingClientRect();
+        return { x: rect.left + screen.x, y: rect.top + screen.y };
+      }, schemaId(model));
+      await page.mouse.move(point.x, point.y);
+      await pointerResolved(canvas);
+      await page.mouse.click(point.x, point.y);
+      if (double) await page.mouse.click(point.x, point.y);
+    }
+
+    const leaveSchemaFocus = async (page: Page, how: "button" | "escape" | "crumb") => {
+      if (how === "button") await page.getByRole("button", { name: "Clear focus" }).click();
+      else if (how === "escape") await page.keyboard.press("Escape");
+      else await page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "Schema", exact: true }).click();
+      await expect(focusCanvas(page)).toHaveCount(0);
+    };
+
+    test("focuses the Schema view on a model, bounds it, re-roots, and returns to the schema as it was", async ({ page }) => {
+      const requests: string[] = [];
+      page.on("request", (request) => { if (new URL(request.url()).pathname.startsWith("/api/")) requests.push(request.url()); });
+      await openSchemaMode(page);
+      await renderedGraph(page);
+      await selectModel(page, first);
+      const panel = selectionPanel(page);
+      const actions = panel.getByRole("group", { name: "Schema focus" });
+      // Models are not records, and the action says which it is.
+      await expect(panel.getByRole("button", { name: "Focus on this record" })).toHaveCount(0);
+      await expect(actions.getByRole("button", { name: /^Focus on this model: .*, links out and in$/ })).toContainText("links out and in");
+      await expect(actions.getByRole("button", { name: /^Out only: focus on / })).toHaveText("Out only");
+      const before = await arrangement2d(page);
+      expect(before.selected).toEqual([schemaId(first)]);
+
+      await actions.getByRole("button", { name: /^Focus on this model: / }).click();
+      const canvas = focusCanvas(page);
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${first}`);
+      const view = page.getByRole("region", { name: "Schema focus", exact: true });
+      await expect(view).toHaveAttribute("data-focus-subject", "schema");
+      // It says, wherever it names itself, that this is the schema and not records.
+      const crumbs = page.getByRole("navigation", { name: "Focus path" });
+      await expect(crumbs.locator("[aria-current=location]")).toHaveText(`Schema focus: ${first}`);
+      await expect(crumbs.getByRole("button", { name: "All records" })).toHaveCount(0);
+      await expect(page.locator(".focus-summary")).toContainText(`Schema focus: ${first}`);
+      await expect(page.locator(".focus-summary")).toContainText("models (not records) within");
+      await expect(page.getByRole("list", { name: "Model boxes and line arrows" })).toContainText("models have no status");
+      await expect(page.getByRole("list", { name: "Status colours and line arrows" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Refresh focus" })).toHaveCount(0);
+      await expect(panel.getByText("The schema focus is on this model.")).toBeVisible();
+      // The Schema view is kept behind it.
+      await expect(canvas2d(page)).toBeHidden();
+
+      // Two links out and in, as last used: every model within two legal links.
+      const depth = page.getByRole("group", { name: "Links out from the focused model" });
+      const direction = page.getByRole("group", { name: "Link directions" });
+      await expect(depth.getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+      await expect(direction.getByRole("button", { name: "Out + in" })).toHaveAttribute("aria-pressed", "true");
+      // The distinct models within so many legal links, worked out from the fixture's schema.
+      const within = (model: string, links: number, incoming: boolean) =>
+        schemaFocusResponse(fixtureSnapshot, { model, id: "", depth: links, incoming })!.result.nodes.length;
+      await expect(canvas).toHaveAttribute("data-record-count", String(within(first, 2, true)));
+      await expect(page.locator(".focus-summary")).toContainText(`${within(first, 2, true)} models (not records) within 2 links, links out and in`);
+      await depth.getByRole("button", { name: "1" }).click();
+      await expect(canvas).toHaveAttribute("data-record-count", String(within(first, 1, true)));
+      await direction.getByRole("button", { name: "Out", exact: true }).click();
+      await expect(canvas).toHaveAttribute("data-record-count", String(within(first, 1, false)));
+      expect(within(first, 1, false)).toBeLessThan(within(first, 1, true));
+      await direction.getByRole("button", { name: "Out + in" }).click();
+      await depth.getByRole("button", { name: "2" }).click();
+      await expect(canvas).toHaveAttribute("data-record-count", String(within(first, 2, true)));
+
+      // Model boxes have no status: a neutral face, named after the model.
+      const boxes = await canvas.evaluate((element) => (element as FocusHost).__flightDeckFocusLayout.boxes);
+      const models = boxes.filter((box) => box.kind !== "branch");
+      expect(models.every((box) => box.status === null && box.color === models[0].color)).toBe(true);
+      expect(models.find((box) => box.kind === "root")!.tag).toBe(first);
+      expect(boxes.filter((box) => box.kind === "branch").map((box) => box.tag).sort()).toEqual(
+        expect.arrayContaining(edgesOf(first).map((edge) => edge.model)));
+
+      // Selecting a box shows that model's definition in the selection panel.
+      await clickModelBox(page, second);
+      await expect(canvas).toHaveAttribute("data-selected-node", schemaId(second));
+      await expect(panel.locator(".kind")).toContainText("node");
+      await expect(panel.locator(".selection-fields")).toContainText("node_model");
+      await expect(actions.getByRole("button", { name: /^Focus on this model: / })).toBeVisible();
+      // Double-click re-roots, and the breadcrumb keeps the way back.
+      await clickModelBox(page, second, true);
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${second}`);
+      await expect(crumbs.locator("[aria-current=location]")).toHaveText(`Schema focus: ${second}`);
+      await crumbs.getByRole("button", { name: first, exact: true }).click();
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${first}`);
+      await expect(crumbs.getByRole("button")).toHaveCount(1);
+      // The selection panel's action re-roots too.
+      await clickModelBox(page, second);
+      await actions.getByRole("button", { name: /^Focus on this model: / }).click();
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${second}`);
+
+      await leaveSchemaFocus(page, "crumb");
+      // The Schema view as it was: same arrangement, same model selected, its definition shown.
+      await expect(page.getByLabel("Workspace mode").getByRole("tab", { name: "Schema" })).toHaveAttribute("aria-selected", "true");
+      expect(await arrangement2d(page)).toEqual(before);
+      await expect(panel.locator(".selection-fields")).toContainText("node_model");
+      await expect(actions.getByRole("button", { name: /^Focus on this model: / })).toBeVisible();
+      // Nothing was asked of the gateway: the schema was already loaded.
+      expect(requests).toEqual([]);
+    });
+
+    test("a double-click or a relationship's ends open it, and it stays apart from a record focus", async ({ page }) => {
+      await openSchemaMode(page);
+      await renderedGraph(page);
+      const card = await pointOfNode2d(page, fixtureSnapshot.nodeModels.map(schemaId));
+      const model = card.id.replace("schema-node:", "");
+      await page.mouse.dblclick(card.x, card.y);
+      const canvas = focusCanvas(page);
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${model}`);
+      await leaveSchemaFocus(page, "escape");
+      expect((await arrangement2d(page)).selected).toEqual([card.id]);
+
+      // A legal direction of a relationship model offers the model at each end.
+      const index = fixtureSnapshot.schemaEdges!.indexOf(link);
+      await canvas2d(page).evaluate((element, id) => {
+        const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+        cy.elements().unselect();
+        const edge = cy.getElementById(id);
+        edge.select();
+        edge.emit("tap");
+      }, `schema-edge:${link.model}:${index}`);
+      const panel = selectionPanel(page);
+      await expect(panel.locator(".selection-fields")).toContainText("edge_model");
+      const actions = panel.getByRole("group", { name: "Schema focus" });
+      await expect(actions.getByRole("button")).toHaveCount(4);
+      await expect(actions.getByRole("button", { name: `Focus on source: ${first}, links out and in`, exact: true })).toBeVisible();
+      await actions.getByRole("button", { name: `Focus on target: ${second}, links out and in`, exact: true }).click();
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${second}`);
+
+      // The Data view does not show a schema focus, and a record focus there is its own.
+      await page.getByRole("tab", { name: "Data", exact: true }).click();
+      await expect(focusCanvas(page)).toHaveCount(0);
+      await renderedGraph(page);
+      const form = page.getByRole("form", { name: "Focus on a record" });
+      await form.getByLabel("Focus model").selectOption("RoadmapItem");
+      await form.getByLabel("Record id").fill("13");
+      await form.getByRole("button", { name: "Focus" }).click();
+      await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:13");
+      await expect(page.getByRole("region", { name: "Focus view", exact: true })).toHaveAttribute("data-focus-subject", "records");
+      await expect(page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "All records" })).toBeVisible();
+      await expect(page.locator(".focus-summary")).not.toContainText("Schema focus");
+      // Back in Schema, the schema focus is where it was left; clearing it returns to the link.
+      await page.getByLabel("Workspace mode").getByRole("tab", { name: "Schema" }).click();
+      await expect(canvas).toHaveAttribute("data-focus-root", `schema:${second}`);
+      await leaveSchemaFocus(page, "button");
+      await expect(graphCanvas(page)).toBeVisible();
+    });
+
+    test("the 3D Schema view focuses on a model by double-click and returns as it was", async ({ page }) => {
+      await openSchemaMode(page);
+      await to3d(page);
+      const canvas = page.getByTestId("graph-3d");
+      await cameraAtRest(canvas);
+      await mark3d(page);
+      const [nearest] = await recordsOnScreen3d(page);
+      await page.mouse.move(nearest.x, nearest.y);
+      await pointerResolved(canvas);
+      await page.mouse.dblclick(nearest.x, nearest.y);
+      await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `schema:${nearest.model}`);
+      await expect(page.getByRole("navigation", { name: "Focus path" }).locator("[aria-current=location]")).toHaveText(`Schema focus: ${nearest.model}`);
+      await expect(canvas).toBeHidden();
+      await leaveSchemaFocus(page, "button");
+      await expect(canvas).toBeVisible();
+      const after = await state3d(page);
+      expect({ selected: after.selected, marked: after.marked }).toEqual({ selected: nearest.id, marked: true });
+      await expect(selectionPanel(page).locator(".selection-fields")).toContainText("node_model");
+    });
   });
 });
 
