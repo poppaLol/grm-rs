@@ -11,6 +11,7 @@ import {
 import { FOCUS_DEFAULT_DEPTH } from "./focusTree";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
+import { SelectionResizeHandle } from "./SelectionResizeHandle";
 import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
 import { bandFieldOptions, bandModelOptions, resolveBandSettings, type BandSettingsOverlay } from "./orderedBands";
@@ -580,6 +581,8 @@ function SelectionPanel({
   const entries = Object.entries(orderedProps);
 
   return (
+    <>
+    <SelectionResizeHandle controls="selection-details" />
     <aside id="selection-details" className="panel inspector open" aria-label="Selection">
       <div className="panel-heading-row">
         <div>
@@ -620,6 +623,7 @@ function SelectionPanel({
         <p className="muted">No properties are available for this item.</p>
       )}
     </aside>
+    </>
   );
 }
 

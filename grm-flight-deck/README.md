@@ -338,7 +338,19 @@ Data force layouts use the canvas aspect ratio; Schema starts in a label-aware
 grid. Each view retains its own layout choice while switching between tabs.
 
 Selection details collapse completely, leaving a reopen icon in the graph
-toolbar rather than an empty rail. The Design preview uses the same layout
+toolbar rather than an empty rail. The panel's left edge is a separator: drag
+it to trade width between the details and the graph, or focus it and use the
+arrow keys (16px a step, 64px with Shift; `Home` and `End` go to the narrowest
+and widest). Double-click it, or press `Enter` on it, to return to the default
+310px. The panel is never narrower than 240px or wider than 720px, and gives
+way before the graph beside it drops under 480px, so a smaller window or an
+open Schema catalogue narrows the panel and a larger one gives the chosen width
+back. The width is the same in Data (2D, 3D and the focus view), Schema and the
+Design preview, and is remembered in this browser under
+`grm-flight-deck.selection-panel-width.v1`; it is a layout preference like the
+hidden bars, not part of a profile or workspace. Below 980px the panel stacks
+under the graph at full width and has no edge to drag. The 2D graph follows the
+edge as it moves and is laid out again once it stops. The Design preview uses the same layout
 intent as Data, and changes from either layout selector update that intent.
 Dragging nodes marks the layout dropdown with an asterisk: automatic layout
 stops, and positions survive visual-property edits and resizing. The dropdown
@@ -413,7 +425,8 @@ uploads `playwright-report/` and `test-results/` as an artifact.
 Coverage includes node shapes, density, roles and palette; edge styles,
 direction, weights, stroke patterns and label visibility; container presentation
 and collapse; all layout presets on desktop and mobile; layout persistence,
-manual arrangement, Fit, panel toggles, connection/profile actions, and the
+manual arrangement, Fit, panel toggles, the selection panel's width (drag,
+keys, bounds, persistence), connection/profile actions, and the
 focus view (entry by id and from a selection, depth and direction, drill-down,
 the breadcrumb trail, refresh, clear, and a missing record). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.

@@ -34,6 +34,8 @@ interface GraphCanvasProps {
 type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
 const MIN_RENDERING_MS = 380;
 const RENDER_START_DELAY_MS = 35;
+// How long the canvas size must hold still before the layout is run again for it.
+const RESIZE_RELAYOUT_DELAY_MS = 120;
 
 export function GraphCanvas({
   snapshot,
@@ -95,6 +97,7 @@ export function GraphCanvas({
     let startTimer = 0;
     let clearTimer = 0;
     let resizeObserver: ResizeObserver | undefined;
+    let relayoutTimer: number | undefined;
     setRendering(true);
     const renderStartedAt = window.performance.now();
 
@@ -464,13 +467,20 @@ export function GraphCanvas({
       }
       let canvasWidth = graph.width();
       let canvasHeight = graph.height();
+      // The canvas follows its box at once, and keeps the graph framed; the layout is only run
+      // again when the size has settled, so dragging a panel edge does not lay out every frame.
       resizeObserver = new ResizeObserver(() => {
         if (!cancelled) {
           graph.resize();
           if (graph.width() !== canvasWidth || graph.height() !== canvasHeight) {
             canvasWidth = graph.width();
             canvasHeight = graph.height();
-            if (!manualPositionsRef.current) runLayout();
+            window.clearTimeout(relayoutTimer);
+            relayoutTimer = window.setTimeout(() => {
+              if (cancelled || manualPositionsRef.current) return;
+              runLayout();
+              graph.fit(undefined, 72);
+            }, RESIZE_RELAYOUT_DELAY_MS);
           }
           if (!manualPositionsRef.current) graph.fit(undefined, 72);
         }
@@ -482,6 +492,7 @@ export function GraphCanvas({
       cancelled = true;
       window.clearTimeout(startTimer);
       window.clearTimeout(clearTimer);
+      window.clearTimeout(relayoutTimer);
       resizeObserver?.disconnect();
       hideNodeReticule(reticuleRef.current);
       graphRef.current?.destroy();

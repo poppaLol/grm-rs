@@ -3,6 +3,13 @@ import type { Core } from "cytoscape";
 import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
 import { fixtureFocusSnapshot, fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
 import { focusFromSnapshot } from "../src/focusTree";
+import {
+  SELECTION_PANEL_DEFAULT_WIDTH,
+  SELECTION_PANEL_GRAPH_RESERVE,
+  SELECTION_PANEL_MAX_WIDTH,
+  SELECTION_PANEL_MIN_WIDTH,
+  SELECTION_PANEL_WIDTH_STORAGE_KEY
+} from "../src/SelectionResizeHandle";
 
 const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 const VISUAL_OVERLAY_STORAGE_KEY = "grm-flight-deck.visual-overlays.v1";
@@ -1720,6 +1727,244 @@ test.describe("flight-deck connection bar", () => {
     await page.getByRole("button", { name: "Hide query bar" }).click();
     // No filter is set, but the graph now shows only the query result.
     await expect(page.getByRole("button", { name: "Show query bar (filter active)" })).toBeVisible();
+  });
+});
+
+test.describe("flight-deck selection panel width", () => {
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  const panel = (page: Page) => page.getByRole("complementary", { name: "Selection", exact: true });
+  const handle = (page: Page) => page.getByRole("separator", { name: "Resize selection details" });
+  const width = async (locator: Locator) => Math.round((await locator.boundingBox())!.width);
+
+  async function selectRecord(page: Page, id: string) {
+    await renderedGraph(page);
+    await page.locator(".graph-canvas").evaluate((element, itemId) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById(itemId).emit("tap");
+    }, id);
+    await expect(panel(page)).toBeVisible();
+  }
+
+  async function dragHandleBy(page: Page, dx: number) {
+    const box = (await handle(page).boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + 40, { steps: 12 });
+    await page.mouse.up();
+  }
+
+  /** The 2D canvas, as Cytoscape sizes it, against the box it is drawn in. */
+  async function cytoscapeWidths(page: Page) {
+    return page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      return { cy: Math.round(cy.width()), box: Math.round(element.clientWidth), canvas: Math.round(element.querySelector("canvas")!.getBoundingClientRect().width) };
+    });
+  }
+
+  test("dragging the panel edge resizes panel and graph together, within bounds, and is remembered", async ({ page }) => {
+    await selectRecord(page, "13");
+    const shell = page.locator(".graph-shell");
+    await expect(handle(page)).toHaveAttribute("aria-orientation", "vertical");
+    await expect(handle(page)).toHaveAttribute("aria-valuemin", String(SELECTION_PANEL_MIN_WIDTH));
+    await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH));
+    await expect(handle(page)).toHaveCSS("cursor", "col-resize");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    expect((await handle(page).boundingBox())!.width).toBeGreaterThanOrEqual(10);
+    const shellBefore = await width(shell);
+    await page.screenshot({ path: "test-results/selection-panel-2d-default.png" });
+
+    await dragHandleBy(page, -150);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
+    expect(await width(shell)).toBe(shellBefore - 150);
+    await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH + 150));
+    await expect(page.locator("body")).not.toHaveClass(/selection-panel-resizing/);
+    // The canvas has followed its box, and nothing was selected as text on the way.
+    await expect.poll(async () => { const w = await cytoscapeWidths(page); return w.cy === w.box && w.canvas === w.box; }).toBe(true);
+    expect(await page.evaluate(() => String(window.getSelection()))).toBe("");
+    expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_DEFAULT_WIDTH + 150));
+    // The graph is laid out again for its new box once the drag is over, and still fits in it.
+    await page.waitForTimeout(400);
+    const graph = await renderedGraph(page);
+    const boxWidth = (await cytoscapeWidths(page)).box;
+    expect(graph.paintedPixels).toBeGreaterThan(0);
+    for (const node of graph.nodes) {
+      expect(node.position.x).toBeGreaterThanOrEqual(0);
+      expect(node.position.x).toBeLessThanOrEqual(boxWidth);
+    }
+
+    await page.reload();
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+    await selectRecord(page, "13");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
+
+    // Far past either end, the panel stops at its bounds.
+    await dragHandleBy(page, -1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    expect(await width(shell)).toBeGreaterThanOrEqual(SELECTION_PANEL_GRAPH_RESERVE);
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: "test-results/selection-panel-2d-widest.png" });
+    await dragHandleBy(page, 1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: "test-results/selection-panel-2d-narrowest.png" });
+    // Nothing in the panel is wider than the panel at its narrowest.
+    expect(await panel(page).evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+
+    await handle(page).dblclick();
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_DEFAULT_WIDTH));
+  });
+
+  test("the arrow keys, Home and End move the panel edge, and the window clamps it", async ({ page }) => {
+    await selectRecord(page, "13");
+    const shell = page.locator(".graph-shell");
+    await handle(page).focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH + 16));
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 16);
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowRight");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH - 16);
+    await page.keyboard.press("Shift+ArrowLeft");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 48);
+
+    await page.keyboard.press("Home");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await page.keyboard.press("ArrowRight");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await page.keyboard.press("End");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await page.keyboard.press("ArrowLeft");
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await expect(handle(page)).toBeFocused();
+
+    // A smaller window takes width from the panel before the graph loses its reserve...
+    await page.setViewportSize({ width: 1000, height: 900 });
+    await expect(handle(page)).toHaveAttribute("aria-valuemax", String(1000 - SELECTION_PANEL_GRAPH_RESERVE));
+    expect(await width(panel(page))).toBe(1000 - SELECTION_PANEL_GRAPH_RESERVE);
+    expect(await width(shell)).toBe(SELECTION_PANEL_GRAPH_RESERVE);
+    // ...the Schema catalogue beside it takes more...
+    await openSchemaMode(page);
+    await renderedGraph(page);
+    await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.nodes().first().emit("tap");
+    });
+    await expect(handle(page)).toHaveAttribute("aria-valuemax", String(1000 - 245 - SELECTION_PANEL_GRAPH_RESERVE));
+    expect(await width(panel(page))).toBe(1000 - 245 - SELECTION_PANEL_GRAPH_RESERVE);
+    // ...and a window that grows again gives back the width that was asked for.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    const roomAgain = Math.min(SELECTION_PANEL_MAX_WIDTH, 1440 - 245 - SELECTION_PANEL_GRAPH_RESERVE);
+    await expect(handle(page)).toHaveAttribute("aria-valuenow", String(roomAgain));
+    expect(await width(panel(page))).toBe(roomAgain);
+    expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_MAX_WIDTH));
+
+    // Stacked below the graph on a narrow screen, the panel has no edge to drag.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(panel(page)).toBeVisible();
+    await expect(handle(page)).toBeHidden();
+    expect(await width(panel(page))).toBe(390);
+  });
+
+  test("the panel edge works in 3D, the focus view, Schema and the Design preview, and Audit has none", async ({ page }) => {
+    await selectRecord(page, "14");
+    await handle(page).focus();
+    await page.keyboard.press("Home");
+
+    // 3D
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    const canvas3d = page.getByTestId("graph-3d").locator("canvas").first();
+    await expect(canvas3d).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 15_000 });
+    await expect(panel(page)).toBeVisible();
+    const before3d = await width(canvas3d);
+    await dragHandleBy(page, -200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 200);
+    await expect.poll(() => width(canvas3d)).toBe(before3d - 200);
+    expect(await canvas3d.evaluate((element) => Math.round(element.getBoundingClientRect().width) === Math.round((element as HTMLCanvasElement).closest("[data-testid='graph-3d']")!.clientWidth))).toBe(true);
+
+    // Focus view
+    await panel(page).getByRole("button", { name: "Focus on this record" }).click();
+    const focusCanvas = page.getByTestId("focus-3d").locator("canvas").first();
+    await expect(page.getByTestId("focus-3d")).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+    await expect(focusCanvas).toBeVisible();
+    await expect(panel(page)).toBeVisible();
+    await page.waitForTimeout(900);
+    await handle(page).dblclick();
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: "test-results/selection-panel-focus-default.png" });
+    const beforeFocus = await width(focusCanvas);
+    await dragHandleBy(page, -1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await expect.poll(() => width(focusCanvas)).toBe(beforeFocus - (SELECTION_PANEL_MAX_WIDTH - SELECTION_PANEL_DEFAULT_WIDTH));
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: "test-results/selection-panel-focus-widest.png" });
+    await dragHandleBy(page, 1200);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await expect.poll(() => width(focusCanvas)).toBe(beforeFocus + (SELECTION_PANEL_DEFAULT_WIDTH - SELECTION_PANEL_MIN_WIDTH));
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: "test-results/selection-panel-focus-narrowest.png" });
+    await page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "All records" }).click();
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
+
+    // Audit drops the selection, so there is no panel there and no edge left behind.
+    await page.getByLabel("Workspace mode").getByRole("tab", { name: "Audit" }).click();
+    await expect(page.getByRole("region", { name: "Execution events" })).toBeVisible();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(handle(page)).toHaveCount(0);
+    expect(await page.locator(".flight-deck").evaluate((element) => (element as HTMLElement).style.getPropertyValue("--selection-panel-width"))).toBe("");
+
+    // Schema, with the catalogue open on the other side.
+    await openSchemaMode(page);
+    await renderedGraph(page);
+    await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.nodes().first().emit("tap");
+    });
+    await expect(panel(page)).toBeVisible();
+    const catalogueWidth = await width(schemaPanel(page));
+    const schemaShell = await width(page.locator(".graph-shell"));
+    const schemaPanelWidth = await width(panel(page));
+    await dragHandleBy(page, -100);
+    expect(await width(panel(page))).toBe(schemaPanelWidth + 100);
+    expect(await width(page.locator(".graph-shell"))).toBe(schemaShell - 100);
+    expect(await width(schemaPanel(page))).toBe(catalogueWidth);
+    await expect.poll(async () => { const w = await cytoscapeWidths(page); return w.cy === w.box; }).toBe(true);
+    await page.screenshot({ path: "test-results/selection-panel-schema.png" });
+
+    // Design preview: the edge runs beside the preview graph, below the preview heading.
+    await openDesignMode(page);
+    await renderedGraph(page);
+    await page.locator(".graph-canvas").evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById("13").emit("tap");
+    });
+    await expect(panel(page)).toBeVisible();
+    await handle(page).focus();
+    await page.keyboard.press("Home");
+    const designShell = await width(page.locator(".graph-shell"));
+    await dragHandleBy(page, -120);
+    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 120);
+    expect(await width(page.locator(".graph-shell"))).toBe(designShell - 120);
+    const handleBox = (await handle(page).boundingBox())!;
+    const panelBox = (await panel(page).boundingBox())!;
+    expect(Math.abs(handleBox.x + handleBox.width / 2 - panelBox.x)).toBeLessThanOrEqual(1);
+    expect(Math.abs(handleBox.y - panelBox.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(handleBox.height - panelBox.height)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: "test-results/selection-panel-design.png" });
   });
 });
 
