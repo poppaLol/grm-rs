@@ -5,7 +5,8 @@ import { Maximize, PanelRightOpen, RefreshCw, RotateCcw } from "lucide-react";
 import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
-import { BAND_COLORS, bandOfRenderNode, buildBandView, CARD_HEIGHT, CARD_WIDTH, layoutBands, type BandSettingsOverlay, type BandView } from "./orderedBands";
+import { readBoxLens, writeBoxLens } from "./boxLens";
+import { BAND_COLORS, bandOfRenderNode, buildBandView, CARD_HEIGHT, CARD_WIDTH, dragBoundsOfRenderNode, layoutBands, statusLanesDrawn, type BandSettingsOverlay, type BandView } from "./orderedBands";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
 import type { FlightDeckSnapshot, FlightDeckVisualProjection, GraphView, SelectedGraphItem } from "./types";
 
@@ -101,6 +102,9 @@ export function GraphCanvas({
   const bandView = useMemo(() => snapshot && bandsWanted
     ? buildBandView(snapshot, visualBands, visualContainers ?? {})
     : null, [snapshot, bandsWanted, visualBands, visualContainers]);
+  // Status lanes: the 3D view's "Floors: status" choice, read from and written to the same place.
+  const [statusLanesWanted, setStatusLanesWanted] = useState(() => readBoxLens().floors === "status");
+  const statusLanes = bandView ? statusLanesDrawn(bandView, statusLanesWanted) : false;
   const containerMap = useMemo(() => bandView ? bandView.containerMap
     : snapshot && graphView === "data" && visualLayoutMode === "container-map"
       ? buildVisualContainerMap(snapshot, visualContainers ?? {})
@@ -141,7 +145,7 @@ export function GraphCanvas({
       const graph = cytoscape({
         container: containerRef.current,
         elements: bandView
-          ? bandElements(bandView, visualProjection)
+          ? bandElements(bandView, visualProjection, statusLanes)
           : graphElements(snapshot, graphView, visualProjection, containerMap),
         layout: { name: "preset" },
         style: [
@@ -229,6 +233,29 @@ export function GraphCanvas({
               label: "",
               events: "no",
               "z-index-compare": "manual",
+              "z-index": 1
+            }
+          },
+          {
+            // With status lanes the tint belongs to the status; a band keeps its outline, as
+            // a 3D box does around its tinted storeys.
+            selector: "node.band-lane.band-lane-outline",
+            style: { "background-opacity": 0 }
+          },
+          {
+            selector: "node.band-status-lane",
+            style: {
+              shape: "round-rectangle",
+              width: "data(nodeWidth)",
+              height: "data(nodeHeight)",
+              "background-color": "data(color)",
+              "background-opacity": 0.11,
+              "border-width": 1,
+              "border-color": "data(color)",
+              "border-opacity": 0.5,
+              label: "",
+              events: "no",
+              "z-index-compare": "manual",
               "z-index": 0
             }
           },
@@ -246,11 +273,12 @@ export function GraphCanvas({
               "text-valign": "center",
               "text-halign": "center",
               "text-margin-y": 0,
-              "text-max-width": "150px",
+              // As wide as the room the label has, so it wraps instead of spilling out.
+              "text-max-width": "data(textWidth)",
               "text-background-opacity": 0,
               events: "no",
               "z-index-compare": "manual",
-              "z-index": 1
+              "z-index": 2
             }
           },
           {
@@ -407,11 +435,12 @@ export function GraphCanvas({
       // Ordered bands: a dragged record stays inside its band's lane (a card's children stay in
       // their record's lane), so moving things about never changes which band they read as in.
       if (bandView) {
-        const lanes = new Map(layoutBands(bandView).lanes.map((lane) => [lane.key, lane]));
+        const bandLayout = layoutBands(bandView, statusLanes);
         graph.on("drag", "node", (event) => {
           const node = event.target as cytoscape.NodeSingular;
           if (node.isParent()) return;
-          const lane = lanes.get(bandOfRenderNode(bandView, node.id(), node.data("anchorId")) ?? "");
+          // With status lanes, the lane is where the record's band crosses its status lane.
+          const lane = dragBoundsOfRenderNode(bandView, bandLayout, node.id(), node.data("anchorId"));
           if (!lane) return;
           const halfWidth = Math.min(node.outerWidth() / 2, lane.width / 2);
           const halfHeight = Math.min(node.outerHeight() / 2, lane.height / 2);
@@ -487,7 +516,7 @@ export function GraphCanvas({
       // toolbar. The ordered bands keep their own tighter frame.
       if (!bandView) graph.on("layoutstop", () => fitBelowToolbar(graph, toolbarRef.current));
       const runLayout = () => graph.layout(bandView
-        ? { name: "preset", positions: bandPositions(bandView), fit: true, padding: 48, animate: false }
+        ? { name: "preset", positions: bandPositions(bandView, statusLanes), fit: true, padding: 48, animate: false }
         : containerMap?.regions.length
           ? containerLayoutOptions(graph, containerMap)
           : layoutOptions(layoutMode, snapshot, visualProjection, graphView, graph)).run();
@@ -543,7 +572,7 @@ export function GraphCanvas({
       graphRef.current?.destroy();
       graphRef.current = null;
     };
-  }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView]);
+  }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView, statusLanes]);
 
   const fitToView = () => {
     if (graphRef.current) fitBelowToolbar(graphRef.current, toolbarRef.current);
@@ -594,8 +623,26 @@ export function GraphCanvas({
         </button>
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
         {bandView && (
+          <select className="graph-3d-select" aria-label="Status lanes"
+            title={bandView.hasStatus
+              ? "Put the records of each status in a lane of their own across the bands. The same choice as Floors: status in 3D."
+              : `No ${bandView.settings.model} record carries a status, so there are no status lanes.`}
+            value={statusLanes ? "status" : "none"} disabled={!bandView.hasStatus}
+            onChange={(event) => {
+              const wanted = event.target.value === "status";
+              writeBoxLens({ ...readBoxLens(), floors: wanted ? "status" : "none" });
+              manualPositionsRef.current = null;
+              setManuallyArranged(false);
+              setStatusLanesWanted(wanted);
+            }}>
+            <option value="none">No lanes</option>
+            <option value="status">Lanes: status</option>
+          </select>
+        )}
+        {bandView && (
           <span className="container-map-summary" role="status">
             {bandView.plan.bands.length} {bandView.plan.bands.length === 1 ? "band" : "bands"} by {bandView.settings.field}
+            {statusLanes && `, ${bandView.statusGroups.length} status ${bandView.statusGroups.length === 1 ? "lane" : "lanes"}`}
           </span>
         )}
         {!bandView && containerMap && (
@@ -748,9 +795,10 @@ function cytoscapeElements(model: RenderModel): ElementDefinition[] {
 }
 
 // Ordered bands: lane backgrounds and their headers sit behind the records; banded records
-// are drawn as cards and their container regions frame the card and its children.
-function bandElements(view: BandView, visualProjection: FlightDeckVisualProjection | null): ElementDefinition[] {
-  const layout = layoutBands(view);
+// are drawn as cards and their container regions frame the card and its children. Status lanes,
+// when drawn, are strips behind the band lanes, each labelled in a gutter before the first band.
+function bandElements(view: BandView, visualProjection: FlightDeckVisualProjection | null, statusLanes: boolean): ElementDefinition[] {
+  const layout = layoutBands(view, statusLanes);
   const columns = view.settings.orientation === "columns";
   const records = cytoscapeElements(buildRenderModel(view.snapshot, "data", visualProjection, view.containerMap)).map((element) => {
     if (element.group === "edges" || element.data.source !== undefined) {
@@ -765,7 +813,7 @@ function bandElements(view: BandView, visualProjection: FlightDeckVisualProjecti
       // Cards have room for the whole title, so they drop the model prefix and wrap instead.
       const label = String(element.data.label ?? id);
       const title = label.includes(": ") ? label.slice(label.indexOf(": ") + 2) : label;
-      return { ...element, data: { ...element.data, displayLabel: title }, classes: `${element.classes ?? ""} band-card`.trim() };
+      return { ...element, data: { ...element.data, displayLabel: title, statusGroup: view.statusOf.get(id) }, classes: `${element.classes ?? ""} band-card`.trim() };
     }
     if (element.classes?.includes("visual-container") && !element.classes.includes("collapsed")) {
       // A card frame follows its record and children; dragging those (each kept in its lane)
@@ -777,10 +825,10 @@ function bandElements(view: BandView, visualProjection: FlightDeckVisualProjecti
     }
     return element;
   });
-  const decoration = (id: string, color: string, label: string, width: number, height: number, x: number, y: number, classes: string): ElementDefinition => ({
+  const decoration = (id: string, color: string, label: string, width: number, height: number, x: number, y: number, classes: string, extra: Record<string, unknown> = {}): ElementDefinition => ({
     data: {
       id, label, displayLabel: label, model: "", color, shape: "round-rectangle",
-      roleBorderColor: color, roleBorderOpacity: 0, roleBorderWidth: 0, nodeWidth: width, nodeHeight: height
+      roleBorderColor: color, roleBorderOpacity: 0, roleBorderWidth: 0, nodeWidth: width, nodeHeight: height, ...extra
     },
     position: { x, y },
     classes,
@@ -788,19 +836,29 @@ function bandElements(view: BandView, visualProjection: FlightDeckVisualProjecti
     grabbable: false,
     locked: true
   });
+  const outlined = layout.statusLanes.length > 0 ? " band-lane-outline" : "";
   const lanes = layout.lanes.flatMap((lane) => [
-    decoration(`band-lane:${lane.key}`, BAND_COLORS[lane.kind], lane.label, lane.width, lane.height, lane.x, lane.y, "band-lane"),
-    decoration(`band-header:${lane.key}`, BAND_COLORS[lane.kind], `${lane.label}\n${lane.caption}`, 1, 1, lane.headerX, lane.headerY, "band-header")
+    decoration(`band-lane:${lane.key}`, BAND_COLORS[lane.kind], lane.label, lane.width, lane.height, lane.x, lane.y, `band-lane${outlined}`),
+    decoration(`band-header:${lane.key}`, BAND_COLORS[lane.kind], `${lane.label}\n${lane.caption}`, 1, 1, lane.headerX, lane.headerY, "band-header",
+      { textWidth: `${Math.round(columns ? lane.width - 24 : 150)}px` })
   ]);
-  return [...lanes, ...records];
+  const statuses = layout.statusLanes.flatMap((lane) => [
+    decoration(`band-status-lane:${lane.key}`, lane.color, lane.label, lane.width, lane.height, lane.x, lane.y, "band-status-lane", { statusGroup: lane.key, count: lane.count }),
+    decoration(`band-status-header:${lane.key}`, lane.color, lane.label, 1, 1, lane.headerX, lane.headerY, "band-header band-status-header", { statusGroup: lane.key, textWidth: `${Math.round(lane.labelWidth)}px` })
+  ]);
+  return [...statuses, ...lanes, ...records];
 }
 
-function bandPositions(view: BandView): Record<string, cytoscape.Position> {
-  const layout = layoutBands(view);
+function bandPositions(view: BandView, statusLanes: boolean): Record<string, cytoscape.Position> {
+  const layout = layoutBands(view, statusLanes);
   const positions: Record<string, cytoscape.Position> = { ...layout.positions };
   for (const lane of layout.lanes) {
     positions[`band-lane:${lane.key}`] = { x: lane.x, y: lane.y };
     positions[`band-header:${lane.key}`] = { x: lane.headerX, y: lane.headerY };
+  }
+  for (const lane of layout.statusLanes) {
+    positions[`band-status-lane:${lane.key}`] = { x: lane.x, y: lane.y };
+    positions[`band-status-header:${lane.key}`] = { x: lane.headerX, y: lane.headerY };
   }
   return positions;
 }
