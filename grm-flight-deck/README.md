@@ -359,12 +359,47 @@ and link direction.
 
 ## Browser Regression Tests
 
-Run `npm run test:e2e` from `grm-flight-deck`. Playwright uses local fixtures,
-starts Vite if needed, and reuses an existing dev server. No live datasource
-records are modified. The system Chromium executable defaults to
-`/snap/bin/chromium`; override it with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`. The
-tests use port 8081 and reuse whatever is already serving there; set
-`GRM_FLIGHT_DECK_E2E_PORT` to run them on another port.
+Run `npm run test:e2e` from `grm-flight-deck`. Playwright starts its own Vite
+server and drives the app on its local fixtures: no GRM service or gateway is
+needed and no live datasource records are read or modified. Headless Chromium
+draws WebGL in software (SwiftShader) where there is no GPU, as in CI and in a
+container, so none is needed.
+
+The tests' server listens on `127.0.0.1:18581`, not on 8081, so a run never
+drives a flight deck you already have open or deployed there. If the port is
+taken the run fails instead of using whatever is listening.
+
+| Variable | Effect |
+| --- | --- |
+| `GRM_FLIGHT_DECK_E2E_PORT` | Port for the tests' Vite server (default 18581). |
+| `GRM_FLIGHT_DECK_E2E_REUSE_SERVER=1` | Use a dev server already on that port instead of failing. Off by default. |
+| `PLAYWRIGHT_CHROMIUM_EXECUTABLE` | Chromium to run. Without it, `/snap/bin/chromium` if present (never in CI), otherwise the Chromium from `npx playwright install chromium`. |
+
+`npm run test:unit` bundles the unit tests into `.test-build/` (git-ignored)
+and runs them with `node --test`.
+
+### Run the tests in a container
+
+Without a local Node toolchain, run everything in the Playwright image whose
+tag matches the `@playwright/test` version in `package-lock.json` (1.55.0
+today). From `grm-flight-deck`:
+
+```bash
+docker run --rm --init --shm-size=1g \
+  -v "$PWD":/work -v grm-flight-deck-node-modules:/work/node_modules -w /work \
+  mcr.microsoft.com/playwright:v1.55.0-noble \
+  sh -c "npm ci && npm run build && npm run test:unit && npm run test:e2e"
+```
+
+The named volume keeps Linux `node_modules` out of the checkout. No port is
+published: the browser and the Vite server are both inside the container.
+
+### CI
+
+The `flight-deck-ui` job in `.github/workflows/ci.yml` runs `npm ci`,
+`npm run build`, `npm run test:unit` and `npm run test:e2e` on every push and
+pull request, with the Chromium that `npx playwright install` downloads. It
+uploads `playwright-report/` and `test-results/` as an artifact.
 
 Coverage includes node shapes, density, roles and palette; edge styles,
 direction, weights, stroke patterns and label visibility; container presentation
@@ -375,6 +410,14 @@ the breadcrumb trail, refresh, clear, and a missing record). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.
 Failures retain screenshots and traces; `npx playwright show-report` opens the
 HTML report.
+
+The 3D tests do not sleep for fixed times. They wait for the canvas to report
+`data-layout="settled"` (the force layout has stopped and the fit has begun),
+for the camera to stop moving, and for a frame that has resolved what is under
+the pointer; see `layoutSettled3d`, `cameraAtRest` and `pointerResolved` in the
+spec. Use those in new 3D tests instead of `waitForTimeout`. The 3D tests also
+have a 120s limit instead of the 30s default: the force layout alone runs for
+four seconds of wall time on every rebuild.
 
 ## Current Proof Boundary
 
