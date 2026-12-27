@@ -1416,8 +1416,9 @@ test.describe("flight-deck focus view", () => {
 
   async function clickRecord(page: Page, recordId: string, clicks = 1) {
     const canvas = page.getByTestId("focus-3d");
-    // Let the camera finish moving before asking where the box is on screen.
-    await cameraAtRest(canvas, "__flightDeckFocus");
+    // Let the camera finish moving before asking where the box is on screen. Selecting a record
+    // opens the selection panel, which narrows the view and frames it again.
+    await focusAtRest(page);
     const point = await canvas.evaluate((element, id) => {
       const host = element as FocusHost;
       const box = host.__flightDeckFocusLayout.boxes.find((entry) => entry.recordId === id && !entry.repeat)!;
@@ -1780,22 +1781,22 @@ test.describe("flight-deck selection panel width", () => {
     await expect(handle(page)).toHaveAttribute("aria-valuemin", String(SELECTION_PANEL_MIN_WIDTH));
     await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH));
     await expect(handle(page)).toHaveCSS("cursor", "col-resize");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
     expect((await handle(page).boundingBox())!.width).toBeGreaterThanOrEqual(10);
     const shellBefore = await width(shell);
     await page.screenshot({ path: "test-results/selection-panel-2d-default.png" });
 
-    await dragHandleBy(page, -150);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
-    expect(await width(shell)).toBe(shellBefore - 150);
+    const canvas2d = page.locator(".graph-canvas");
+    await sizeSettled(canvas2d, () => dragHandleBy(page, -150));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
+    await expect.poll(() => width(shell)).toBe(shellBefore - 150);
     await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH + 150));
     await expect(page.locator("body")).not.toHaveClass(/selection-panel-resizing/);
     // The canvas has followed its box, and nothing was selected as text on the way.
     await expect.poll(async () => { const w = await cytoscapeWidths(page); return w.cy === w.box && w.canvas === w.box; }).toBe(true);
     expect(await page.evaluate(() => String(window.getSelection()))).toBe("");
     expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_DEFAULT_WIDTH + 150));
-    // The graph is laid out again for its new box once the drag is over, and still fits in it.
-    await page.waitForTimeout(400);
+    // The graph was laid out again for its new box once the drag was over, and still fits in it.
     const graph = await renderedGraph(page);
     const boxWidth = (await cytoscapeWidths(page)).box;
     expect(graph.paintedPixels).toBeGreaterThan(0);
@@ -1807,13 +1808,12 @@ test.describe("flight-deck selection panel width", () => {
     await page.reload();
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
     await selectRecord(page, "13");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
 
     // Far past either end, the panel stops at its bounds.
-    await dragHandleBy(page, -1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
-    expect(await width(shell)).toBeGreaterThanOrEqual(SELECTION_PANEL_GRAPH_RESERVE);
-    await page.waitForTimeout(400);
+    await sizeSettled(canvas2d, () => dragHandleBy(page, -1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await expect.poll(() => width(shell)).toBeGreaterThanOrEqual(SELECTION_PANEL_GRAPH_RESERVE);
     await page.screenshot({ path: "test-results/selection-panel-2d-widest.png" });
     // The narrowed graph is framed below its toolbar, not under it.
     const clear = await page.locator(".graph-canvas").evaluate((element) => {
@@ -1822,15 +1822,14 @@ test.describe("flight-deck selection panel width", () => {
       return { top: cy.elements().renderedBoundingBox().y1, toolbarBottom: toolbar.bottom - element.getBoundingClientRect().top };
     });
     expect(clear.top).toBeGreaterThanOrEqual(clear.toolbarBottom);
-    await dragHandleBy(page, 1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
-    await page.waitForTimeout(400);
+    await sizeSettled(canvas2d, () => dragHandleBy(page, 1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
     await page.screenshot({ path: "test-results/selection-panel-2d-narrowest.png" });
     // Nothing in the panel is wider than the panel at its narrowest.
     expect(await panel(page).evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 
     await handle(page).dblclick();
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
     expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_DEFAULT_WIDTH));
   });
 
@@ -1840,28 +1839,28 @@ test.describe("flight-deck selection panel width", () => {
     await handle(page).focus();
     await page.keyboard.press("ArrowLeft");
     await expect(handle(page)).toHaveAttribute("aria-valuenow", String(SELECTION_PANEL_DEFAULT_WIDTH + 16));
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 16);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 16);
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("ArrowRight");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH - 16);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH - 16);
     await page.keyboard.press("Shift+ArrowLeft");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 48);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 48);
 
     await page.keyboard.press("Home");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
     await page.keyboard.press("ArrowRight");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
     await page.keyboard.press("End");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
     await page.keyboard.press("ArrowLeft");
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
     await expect(handle(page)).toBeFocused();
 
     // A smaller window takes width from the panel before the graph loses its reserve...
     await page.setViewportSize({ width: 1000, height: 900 });
     await expect(handle(page)).toHaveAttribute("aria-valuemax", String(1000 - SELECTION_PANEL_GRAPH_RESERVE));
-    expect(await width(panel(page))).toBe(1000 - SELECTION_PANEL_GRAPH_RESERVE);
-    expect(await width(shell)).toBe(SELECTION_PANEL_GRAPH_RESERVE);
+    await expect.poll(() => width(panel(page))).toBe(1000 - SELECTION_PANEL_GRAPH_RESERVE);
+    await expect.poll(() => width(shell)).toBe(SELECTION_PANEL_GRAPH_RESERVE);
     // ...the Schema catalogue beside it takes more...
     await openSchemaMode(page);
     await renderedGraph(page);
@@ -1870,22 +1869,23 @@ test.describe("flight-deck selection panel width", () => {
       cy.nodes().first().emit("tap");
     });
     await expect(handle(page)).toHaveAttribute("aria-valuemax", String(1000 - 245 - SELECTION_PANEL_GRAPH_RESERVE));
-    expect(await width(panel(page))).toBe(1000 - 245 - SELECTION_PANEL_GRAPH_RESERVE);
+    await expect.poll(() => width(panel(page))).toBe(1000 - 245 - SELECTION_PANEL_GRAPH_RESERVE);
     // ...and a window that grows again gives back the width that was asked for.
     await page.setViewportSize({ width: 1440, height: 1000 });
     const roomAgain = Math.min(SELECTION_PANEL_MAX_WIDTH, 1440 - 245 - SELECTION_PANEL_GRAPH_RESERVE);
     await expect(handle(page)).toHaveAttribute("aria-valuenow", String(roomAgain));
-    expect(await width(panel(page))).toBe(roomAgain);
+    await expect.poll(() => width(panel(page))).toBe(roomAgain);
     expect(await page.evaluate((key) => window.localStorage.getItem(key), SELECTION_PANEL_WIDTH_STORAGE_KEY)).toBe(String(SELECTION_PANEL_MAX_WIDTH));
 
     // Stacked below the graph on a narrow screen, the panel has no edge to drag.
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(panel(page)).toBeVisible();
     await expect(handle(page)).toBeHidden();
-    expect(await width(panel(page))).toBe(390);
+    await expect.poll(() => width(panel(page))).toBe(390);
   });
 
   test("the focus view is framed again below its toolbar when the panel edge moves, unless the camera was moved by hand", async ({ page }) => {
+    test.setTimeout(TEST_3D_TIMEOUT_MS);
     type Box = { x: number; y: number; z: number; w: number; h: number; d: number };
     type Host = HTMLElement & {
       __flightDeckFocus: { graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number }; cameraPosition(): { x: number; y: number; z: number } };
@@ -1910,15 +1910,18 @@ test.describe("flight-deck selection panel width", () => {
     await selectRecord(page, "14");
     await panel(page).getByRole("button", { name: "Focus on this record" }).click();
     await expect(canvas).toHaveAttribute("data-focus-root", "RoadmapItem:14");
-    await page.waitForTimeout(900);
+    await focusAtRest(page);
+    const fits = async () => Number(await canvas.getAttribute("data-fit-generation") ?? 0);
     const wide = await framing();
     expect(wide.top).toBeGreaterThanOrEqual(wide.toolbarBottom);
 
     // Widest panel: the view is narrow enough for the toolbar to drop under the breadcrumb, and
     // the tree is framed again under where the toolbar is now.
-    await dragHandleBy(page, -1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
-    await page.waitForTimeout(900);
+    const fitsWide = await fits();
+    await sizeSettled(canvas, () => dragHandleBy(page, -1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    expect(await fits()).toBeGreaterThan(fitsWide);
+    await focusAtRest(page);
     const narrow = await framing();
     expect(narrow.toolbarTop).toBeGreaterThan(wide.toolbarTop);
     expect(narrow.camera).not.toEqual(wide.camera);
@@ -1930,28 +1933,35 @@ test.describe("flight-deck selection panel width", () => {
     const box = (await canvas.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.7);
     await page.mouse.wheel(0, -400);
-    await page.waitForTimeout(400);
+    await expect.poll(async () => (await framing()).camera).not.toEqual(narrow.camera);
+    await focusAtRest(page);
     const zoomed = await framing();
-    expect(zoomed.camera).not.toEqual(narrow.camera);
-    await dragHandleBy(page, 1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
-    await page.waitForTimeout(900);
+    // The view answers its new size (the generation moves on) without framing the tree again.
+    const fitsZoomed = await fits();
+    await sizeSettled(canvas, () => dragHandleBy(page, 1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await focusAtRest(page);
+    expect(await fits()).toBe(fitsZoomed);
     expect((await framing()).camera).toEqual(zoomed.camera);
 
     // Fit takes the view back, and from then on it follows the size again.
     await page.getByRole("button", { name: "Fit", exact: true }).click();
-    await page.waitForTimeout(900);
+    await expect.poll(fits).toBe(fitsZoomed + 1);
+    await focusAtRest(page);
     const fitted = await framing();
     expect(fitted.camera).not.toEqual(zoomed.camera);
     expect(fitted.top).toBeGreaterThanOrEqual(fitted.toolbarBottom);
-    await dragHandleBy(page, -300);
-    await page.waitForTimeout(900);
+    await sizeSettled(canvas, () => dragHandleBy(page, -300));
+    // At least once: a slow drag can hold still long enough to be answered on the way.
+    expect(await fits()).toBeGreaterThan(fitsZoomed + 1);
+    await focusAtRest(page);
     const again = await framing();
     expect(again.camera).not.toEqual(fitted.camera);
     expect(again.top).toBeGreaterThanOrEqual(again.toolbarBottom);
   });
 
   test("the panel edge works in 3D, the focus view, Schema and the Design preview, and Audit has none", async ({ page }) => {
+    test.setTimeout(TEST_3D_TIMEOUT_MS);
     await selectRecord(page, "14");
     await handle(page).focus();
     await page.keyboard.press("Home");
@@ -1960,11 +1970,11 @@ test.describe("flight-deck selection panel width", () => {
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
     const canvas3d = page.getByTestId("graph-3d").locator("canvas").first();
     await expect(canvas3d).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: 15_000 });
+    await layoutSettled3d(page);
     await expect(panel(page)).toBeVisible();
     const before3d = await width(canvas3d);
     await dragHandleBy(page, -200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 200);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 200);
     await expect.poll(() => width(canvas3d)).toBe(before3d - 200);
     expect(await canvas3d.evaluate((element) => Math.round(element.getBoundingClientRect().width) === Math.round((element as HTMLCanvasElement).closest("[data-testid='graph-3d']")!.clientWidth))).toBe(true);
 
@@ -1974,21 +1984,22 @@ test.describe("flight-deck selection panel width", () => {
     await expect(page.getByTestId("focus-3d")).toHaveAttribute("data-focus-root", "RoadmapItem:14");
     await expect(focusCanvas).toBeVisible();
     await expect(panel(page)).toBeVisible();
-    await page.waitForTimeout(900);
-    await handle(page).dblclick();
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
-    await page.waitForTimeout(300);
+    const focusView = page.getByTestId("focus-3d");
+    await focusAtRest(page);
+    await sizeSettled(focusView, () => handle(page).dblclick());
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH);
+    await focusAtRest(page);
     await page.screenshot({ path: "test-results/selection-panel-focus-default.png" });
     const beforeFocus = await width(focusCanvas);
-    await dragHandleBy(page, -1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
+    await sizeSettled(focusView, () => dragHandleBy(page, -1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MAX_WIDTH);
     await expect.poll(() => width(focusCanvas)).toBe(beforeFocus - (SELECTION_PANEL_MAX_WIDTH - SELECTION_PANEL_DEFAULT_WIDTH));
-    await page.waitForTimeout(300);
+    await focusAtRest(page);
     await page.screenshot({ path: "test-results/selection-panel-focus-widest.png" });
-    await dragHandleBy(page, 1200);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
+    await sizeSettled(focusView, () => dragHandleBy(page, 1200));
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH);
     await expect.poll(() => width(focusCanvas)).toBe(beforeFocus + (SELECTION_PANEL_DEFAULT_WIDTH - SELECTION_PANEL_MIN_WIDTH));
-    await page.waitForTimeout(300);
+    await focusAtRest(page);
     await page.screenshot({ path: "test-results/selection-panel-focus-narrowest.png" });
     await page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "All records" }).click();
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
@@ -2012,9 +2023,9 @@ test.describe("flight-deck selection panel width", () => {
     const schemaShell = await width(page.locator(".graph-shell"));
     const schemaPanelWidth = await width(panel(page));
     await dragHandleBy(page, -100);
-    expect(await width(panel(page))).toBe(schemaPanelWidth + 100);
-    expect(await width(page.locator(".graph-shell"))).toBe(schemaShell - 100);
-    expect(await width(schemaPanel(page))).toBe(catalogueWidth);
+    await expect.poll(() => width(panel(page))).toBe(schemaPanelWidth + 100);
+    await expect.poll(() => width(page.locator(".graph-shell"))).toBe(schemaShell - 100);
+    await expect.poll(() => width(schemaPanel(page))).toBe(catalogueWidth);
     await expect.poll(async () => { const w = await cytoscapeWidths(page); return w.cy === w.box; }).toBe(true);
     await page.screenshot({ path: "test-results/selection-panel-schema.png" });
 
@@ -2030,8 +2041,8 @@ test.describe("flight-deck selection panel width", () => {
     await page.keyboard.press("Home");
     const designShell = await width(page.locator(".graph-shell"));
     await dragHandleBy(page, -120);
-    expect(await width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 120);
-    expect(await width(page.locator(".graph-shell"))).toBe(designShell - 120);
+    await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_MIN_WIDTH + 120);
+    await expect.poll(() => width(page.locator(".graph-shell"))).toBe(designShell - 120);
     const handleBox = (await handle(page).boundingBox())!;
     const panelBox = (await panel(page).boundingBox())!;
     expect(Math.abs(handleBox.x + handleBox.width / 2 - panelBox.x)).toBeLessThanOrEqual(1);
@@ -2130,6 +2141,32 @@ async function cameraAtRest(canvas: Locator, hook: "__flightDeck3d" | "__flightD
     };
     requestAnimationFrame(tick);
   }), hook);
+}
+
+// A graph canvas (2D, or the focus view) answers a change of its size after the size has held
+// still for a moment: the 2D graph is laid out again, the focus view is framed again unless its
+// camera was moved by hand. It says so with data-size ("settling", then "settled") and counts
+// each answer in data-size-generation, whether or not it had anything to do. This makes a
+// change that resizes the canvas, then waits for the answer to the size it ended at.
+async function sizeSettled(canvas: Locator, change: () => Promise<unknown>) {
+  const before = Number(await canvas.getAttribute("data-size-generation") ?? 0);
+  await change();
+  await sizeAtRest(canvas);
+  await expect.poll(async () => Number(await canvas.getAttribute("data-size-generation") ?? 0)).toBeGreaterThan(before);
+}
+
+// Waits out any change of size the canvas has still to answer. A ResizeObserver reports in the
+// frame after the size changed, so two frames are let pass for the last report to be in.
+async function sizeAtRest(canvas: Locator) {
+  await canvas.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(canvas).not.toHaveAttribute("data-size", "settling");
+}
+
+// The focus view, with any size change answered and its camera no longer moving.
+async function focusAtRest(page: Page) {
+  const canvas = page.getByTestId("focus-3d");
+  await sizeAtRest(canvas);
+  await cameraAtRest(canvas, "__flightDeckFocus");
 }
 
 // The 3D views work out what is under the pointer on an animation frame, at most once every

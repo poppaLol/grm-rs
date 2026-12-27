@@ -67,6 +67,12 @@ const DOUBLE_CLICK_MS = 450;
 const RESIZE_REFIT_DELAY_MS = 120;
 const RESIZE_REFIT_MS = 200;
 
+/** Says on the canvas element that the last change of size has been dealt with. */
+function markSizeSettled(element: HTMLElement) {
+  element.dataset.size = "settled";
+  element.dataset.sizeGeneration = String(Number(element.dataset.sizeGeneration ?? 0) + 1);
+}
+
 export default function FocusView3D({
   focus,
   visualProjection,
@@ -189,9 +195,12 @@ export default function FocusView3D({
       canvasHeight = element.clientHeight;
       graph.width(canvasWidth).height(canvasHeight);
       // Framed again once the size has settled, clear of the toolbar as it is at the new width.
+      // data-size says when that has been dealt with, whether or not the camera was moved.
+      element.dataset.size = "settling";
       window.clearTimeout(refitTimer);
       refitTimer = window.setTimeout(() => {
         if (!movedByHandRef.current) fitRef.current(RESIZE_REFIT_MS);
+        markSizeSettled(element);
       }, RESIZE_REFIT_DELAY_MS);
     });
     resizeObserver.observe(element);
@@ -248,6 +257,7 @@ export default function FocusView3D({
     if (placed) {
       movedByHandRef.current = false;
       graph.cameraPosition(placed.position, placed.target, ms);
+      element.dataset.fitGeneration = String(Number(element.dataset.fitGeneration ?? 0) + 1);
     }
   };
   fitRef.current = fit;

@@ -509,11 +509,20 @@ export function GraphCanvas({
           if (graph.width() !== canvasWidth || graph.height() !== canvasHeight) {
             canvasWidth = graph.width();
             canvasHeight = graph.height();
+            // data-size says when the new size has been dealt with, laid out again or not.
+            const element = graph.container();
+            if (element) element.dataset.size = "settling";
             window.clearTimeout(relayoutTimer);
             relayoutTimer = window.setTimeout(() => {
-              if (cancelled || manualPositionsRef.current) return;
-              runLayout();
-              fitBelowToolbar(graph, toolbarRef.current);
+              if (cancelled) return;
+              if (!manualPositionsRef.current) {
+                runLayout();
+                fitBelowToolbar(graph, toolbarRef.current);
+              }
+              if (element) {
+                element.dataset.size = "settled";
+                element.dataset.sizeGeneration = String(Number(element.dataset.sizeGeneration ?? 0) + 1);
+              }
             }, RESIZE_RELAYOUT_DELAY_MS);
           }
           if (!manualPositionsRef.current) fitBelowToolbar(graph, toolbarRef.current);
@@ -527,6 +536,8 @@ export function GraphCanvas({
       window.clearTimeout(startTimer);
       window.clearTimeout(clearTimer);
       window.clearTimeout(relayoutTimer);
+      // A relayout that was still waiting is not coming: this canvas is rebuilt at its new size.
+      if (containerRef.current?.dataset.size === "settling") containerRef.current.dataset.size = "settled";
       resizeObserver?.disconnect();
       hideNodeReticule(reticuleRef.current);
       graphRef.current?.destroy();
