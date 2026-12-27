@@ -444,6 +444,13 @@ spec. Use those in new 3D tests instead of `waitForTimeout`. The 3D tests also
 have a 120s limit instead of the 30s default: the force layout alone runs for
 four seconds of wall time on every rebuild.
 
+A graph canvas answers a change of its size (a dragged panel edge, a resized
+window) once the size has held still: the 2D graph is laid out again, the focus
+view is framed again. Both report it with `data-size` (`settling`, then
+`settled`) and count each answer in `data-size-generation`; the focus view also
+counts its camera fits in `data-fit-generation`. `sizeSettled`, `sizeAtRest`
+and `focusAtRest` in the spec wait on those.
+
 ## Current Proof Boundary
 
 - The checked-in React app is real and buildable as a Vite frontend.
