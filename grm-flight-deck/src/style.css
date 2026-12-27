@@ -608,6 +608,7 @@ button:disabled {
 }
 
 .flight-deck {
+  position: relative;
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -615,7 +616,7 @@ button:disabled {
 }
 
 .flight-deck.schema-open.selection-open {
-  grid-template-columns: 245px minmax(0, 1fr) 310px;
+  grid-template-columns: 245px minmax(0, 1fr) var(--selection-panel-width, 310px);
 }
 
 .flight-deck.schema-open.selection-collapsed {
@@ -623,7 +624,7 @@ button:disabled {
 }
 
 .flight-deck.schema-collapsed.selection-open {
-  grid-template-columns: minmax(0, 1fr) 310px;
+  grid-template-columns: minmax(0, 1fr) var(--selection-panel-width, 310px);
 }
 
 .flight-deck.schema-collapsed.selection-collapsed {
@@ -660,6 +661,57 @@ button:disabled {
 
 .inspector.open {
   padding: 1rem;
+}
+
+.inspector .panel-heading-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The panel's left edge. It is placed over the grid's last column (the panel), so it stays put
+   while the panel's own content scrolls. */
+.selection-resize-handle {
+  position: absolute;
+  grid-column: -2 / -1;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  z-index: 6;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.design-preview .selection-resize-handle {
+  grid-row: 2;
+}
+
+.selection-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 3px;
+  background: #5fb4a2;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.selection-resize-handle:hover::after,
+.selection-resize-handle:focus-visible::after,
+body.selection-panel-resizing .selection-resize-handle::after {
+  opacity: 1;
+}
+
+.selection-resize-handle:focus-visible {
+  outline: none;
+}
+
+body.selection-panel-resizing {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .panel-rail-button {
@@ -749,6 +801,7 @@ button:disabled {
 }
 
 .design-preview {
+  position: relative;
   display: grid;
   grid-template-rows: auto minmax(18rem, 1fr);
   grid-template-columns: minmax(0, 1fr);
@@ -758,7 +811,7 @@ button:disabled {
 }
 
 .design-preview.selection-open {
-  grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
+  grid-template-columns: minmax(0, 1fr) var(--selection-panel-width, 310px);
 }
 
 .design-preview .inspector {
@@ -1541,7 +1594,8 @@ pre {
   }
 
   .schema-panel,
-  .inspector {
+  .inspector,
+  .selection-resize-handle {
     display: none;
   }
 
@@ -1837,7 +1891,13 @@ button.focus-crumb:hover {
   width: 6.5rem;
 }
 
-@media (max-width: 1100px) {
+/* The focus view's overlays share one row while the view is wide. The view narrows with the
+   window and with the selection panel beside it, so this goes by the view's own width. */
+.focus-shell {
+  container-type: inline-size;
+}
+
+@container (max-width: 790px) {
   .focus-crumbs {
     max-width: calc(100% - 1.4rem);
   }
