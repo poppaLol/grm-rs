@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { assignWorkstreams, buildBoxPlan, derivedSeverity, OUTSIDE_BOX_KEY, SHARED_BOX_KEY, STATUS_FLOORS, statusStage } from "../src/areaLens";
+import { assignWorkstreams, buildBoxPlan, derivedSeverity, OUTSIDE_BOX_KEY, SHARED_BOX_KEY, STATUS_FLOORS } from "../src/areaLens";
 import { fixtureSnapshot, fixtureVisualProjection } from "../src/fixtures";
 import { toGraph3DData } from "../src/graph3dModel";
 import { buildVisualContainerMap } from "../src/containerMap";
 import { BOX_GAP, boxesSeparated, FLOOR_HEIGHT } from "../src/modelBoxes";
 import { buildRenderModel } from "../src/renderModel";
+import { recordStatusGroup, STATUS_GROUPS } from "../src/statusGroups";
 
 const node = (id: string, model: string) => ({ id, model });
 const link = (source: string, target: string) => ({ source, target });
@@ -38,15 +39,12 @@ test("a hub linked to many workstreams belongs to none and is not walked through
   assert.deepEqual(result.get("dir"), { kind: "none" });
 });
 
-test("free-text statuses map onto lifecycle stages", () => {
-  const cases: [unknown, string][] = [
-    ["planned - next slice (accepted 2026-11-11)", "planned"], ["proposed", "planned"], ["open - awaiting attention", "planned"],
-    ["active", "active"], ["in review - PR #172 open", "active"], ["reviewed-merge-ready", "active"], ["partial", "active"],
-    ["implemented locally - unpushed branch", "active"], ["blocked", "active"],
-    ["completed - issue closed", "done"], ["merged", "done"], ["resolved", "done"], ["proven-2026-08-11", "done"],
-    ["", "unknown"], [undefined, "unknown"], [3, "unknown"]
-  ];
-  for (const [status, stage] of cases) assert.equal(statusStage(status), stage, String(status));
+test("the status floors are the shared status groups, first group on the top floor", () => {
+  assert.deepEqual(STATUS_FLOORS.keys, STATUS_GROUPS.map((group) => group.key).reverse());
+  assert.deepEqual(STATUS_FLOORS.labels, STATUS_GROUPS.map((group) => group.label).reverse());
+  assert.deepEqual(STATUS_FLOORS.colors, STATUS_GROUPS.map((group) => group.color).reverse());
+  assert.equal(STATUS_FLOORS.keys.at(-1), "done");
+  assert.equal(STATUS_FLOORS.keys[0], "parked");
 });
 
 test("work inherits the highest severity of the risks it links to", () => {
@@ -107,13 +105,14 @@ test("status floors stack planned, in progress and done, and seeds start on thei
   // Only the storeys in use, in bottom-to-top order.
   assert.deepEqual(plan.floors!.keys, STATUS_FLOORS.keys.filter((key) => plan.floors!.keys.includes(key)));
   assert.ok(plan.floors!.keys.indexOf("planned") < plan.floors!.keys.indexOf("done"));
-  const stageOf = new Map(data.nodes.map((entry) => [entry.id, statusStage(entry.render.props.status)]));
+  const stageOf = new Map(data.nodes.map((entry) => [entry.id, recordStatusGroup(entry.render.props)]));
   for (const entry of data.nodes) {
     const storey = plan.floors!.keys.indexOf(stageOf.get(entry.id)!);
     const seed = plan.seeds.get(entry.id)!;
     assert.ok(seed.y >= storey * FLOOR_HEIGHT && seed.y <= (storey + 1) * FLOOR_HEIGHT, `${entry.id} seeded off its storey`);
     const cell = plan.cellOf.get(entry.id)!;
     assert.equal(cell.size.y, FLOOR_HEIGHT);
+    assert.equal(plan.floorOf.get(entry.id), stageOf.get(entry.id));
   }
   const heights = new Set(plan.boxes.map((box) => box.size.y));
   assert.equal(heights.size, 1, "every box has the same storeys");

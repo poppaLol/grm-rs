@@ -508,7 +508,7 @@ function BandControls({
         </label>
         <label>
           Status field
-          <select aria-label="Band status field" value={resolved?.statusField ?? bands.statusField ?? ""} onChange={(event) => update({ statusField: event.target.value })} disabled={fields.length === 0 || bands.grouping === "off"}>
+          <select aria-label="Band status field" value={resolved?.statusField ?? bands.statusField ?? ""} onChange={(event) => update({ statusField: event.target.value })} disabled={fields.length === 0}>
             <option value="">None</option>
             {fields.map((field) => <option value={field.name} key={field.name}>{field.name}</option>)}
           </select>
@@ -536,7 +536,7 @@ function BandControls({
           </select>
         </label>
       </div>
-      <p className="projection-note">Children go inside a record's card through a container rule from the band model. Links between records are drawn as usual.</p>
+      <p className="projection-note">Children go inside a record's card through a container rule from the band model. Links between records are drawn as usual. The status field also feeds the status lanes (2D) and status floors (3D), switched on from the graph toolbar.</p>
     </section>
   );
 }

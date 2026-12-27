@@ -103,7 +103,7 @@ test("statuses are grouped by their leading words, not an exact vocabulary", () 
   assert.equal(focusStatus("proposed - awaiting review"), "planned");
   assert.equal(focusStatus("deferred until next quarter"), "parked");
   assert.equal(focusStatus("superseded by 645"), "parked");
-  assert.equal(focusStatus("something else entirely"), "unknown");
+  assert.equal(focusStatus("something else entirely"), "other");
   // No status at all is different from a status nobody recognises.
   assert.equal(focusStatus(undefined), null);
   assert.equal(focusStatus("  "), null);

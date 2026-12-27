@@ -5,7 +5,8 @@
 import type { Graph3DData } from "./graph3dModel";
 import { colorForModel } from "./modelColors";
 import { planBoxes, type BoxCell, type BoxPlanNode, type FloorSpec, type ModelBoxPlan, type Vec3 } from "./modelBoxes";
-import { BAND_COLORS, bandOfRenderNode, type BandView } from "./orderedBands";
+import { BAND_COLORS, bandOfRenderNode, statusLaneOfRenderNode, type BandView } from "./orderedBands";
+import { recordStatusGroup, statusFloorSpec } from "./statusGroups";
 
 export type BoxGrouping = "model" | "workstream";
 export type BoxFloors = "none" | "status" | "severity";
@@ -78,32 +79,15 @@ export function assignWorkstreams(
   return result;
 }
 
-// Floors are listed bottom to top.
-export const STATUS_FLOORS: FloorSpec = {
-  keys: ["unknown", "planned", "active", "done"],
-  labels: ["no status", "planned", "in progress", "done"],
-  colors: ["#5c6b73", "#6db6e8", "#d19a4a", "#2dbe8f"]
-};
+// Floors are listed bottom to top. The status floors are the status groups of statusGroups.ts,
+// first group on the top floor.
+export const STATUS_FLOORS: FloorSpec = statusFloorSpec();
 
 export const SEVERITY_FLOORS: FloorSpec = {
   keys: ["none", "low", "medium", "high", "critical"],
   labels: ["no risk", "low", "medium", "high", "critical"],
   colors: ["#5c6b73", "#2f9fd0", "#c9a227", "#e07b39", "#d64550"]
 };
-
-const DONE_PREFIXES = ["complete", "merged", "done", "closed", "resolved", "answered", "accepted", "proven", "shipped", "mitigated", "superseded"];
-const ACTIVE_PREFIXES = ["active", "in-progress", "in progress", "in-review", "in review", "review", "implement", "partial", "confirmed", "started", "blocked"];
-const PLANNED_PREFIXES = ["proposed", "open", "next", "ready", "approved", "pending", "planned", "idea", "deferred", "recommended", "strategic", "todo", "backlog", "draft"];
-
-/** Maps free-text statuses ("planned - next slice", "completed - issue closed") onto lifecycle stages. */
-export function statusStage(status: unknown): string {
-  if (typeof status !== "string") return "unknown";
-  const value = status.trim().toLowerCase();
-  if (DONE_PREFIXES.some((prefix) => value.startsWith(prefix))) return "done";
-  if (ACTIVE_PREFIXES.some((prefix) => value.startsWith(prefix))) return "active";
-  if (PLANNED_PREFIXES.some((prefix) => value.startsWith(prefix))) return "planned";
-  return "unknown";
-}
 
 const SEVERITY_RANK: Record<string, number> = { low: 1, medium: 2, high: 3, critical: 4 };
 
@@ -155,7 +139,7 @@ export function buildBoxPlan(data: Graph3DData, grouping: BoxGrouping, floors: B
     // that record and takes over its links, so it is grouped by its own id.
     const anchorId = node.render.kind === "container" ? node.render.anchorId : undefined;
     const groupId = anchorId && drawn.has(anchorId) ? anchorId : node.id;
-    const floor = floors === "status" ? statusStage(node.render.props.status)
+    const floor = floors === "status" ? recordStatusGroup(node.render.props)
       : severities ? severities.get(node.id) ?? "none"
       : undefined;
     const membership = workstreams?.get(groupId);
@@ -187,9 +171,11 @@ export function buildBandBoxPlan(data: Graph3DData, view: BandView, floors: BoxF
   const severities = floors === "severity" ? derivedSeverity(records, links) : null;
   const bands = new Map(view.plan.bands.map((band) => [band.key, band]));
   const inputs: BoxPlanNode[] = data.nodes.map((node) => {
-    const key = bandOfRenderNode(view, node.id, node.render.kind === "container" ? node.render.anchorId : undefined) ?? "band:unplaced";
+    const anchorId = node.render.kind === "container" ? node.render.anchorId : undefined;
+    const key = bandOfRenderNode(view, node.id, anchorId) ?? "band:unplaced";
     const band = bands.get(key);
-    const floor = floors === "status" ? statusStage(node.render.props.status)
+    // A banded record's floor is its 2D status lane. A record inside a card keeps its own.
+    const floor = floors === "status" ? view.statusOf.get(node.id) ?? statusLaneOfRenderNode(view, node.id, anchorId)
       : severities ? severities.get(node.id) ?? "none"
       : undefined;
     return { id: node.id, box: key, label: band?.label ?? "Unplaced", color: band ? BAND_COLORS[band.kind] : "#5c6b73", floor };
