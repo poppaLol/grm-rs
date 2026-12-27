@@ -10,6 +10,7 @@ import { buildVisualContainerMap } from "./containerMap";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { toGraph3DData, type Graph3DLink, type Graph3DNode, type Node3DGeometry } from "./graph3dModel";
 import { buildBandBoxPlan, buildBoxPlan, hasWorkstreams, type BoxFloors, type BoxGrouping } from "./areaLens";
+import { readBoxLens, writeBoxLens, type BoxLens } from "./boxLens";
 import { buildBandView, type BandSettingsOverlay, type BandView } from "./orderedBands";
 import { planModelBoxes, type ModelBoxPlan } from "./modelBoxes";
 import { buildRenderModel } from "./renderModel";
@@ -90,32 +91,6 @@ function writeLayout3D(layout: Layout3D) {
     window.localStorage.setItem(LAYOUT_3D_STORAGE_KEY, layout);
   } catch {
     // Storage can be unavailable (private mode); the choice then lasts for this page only.
-  }
-}
-
-export interface BoxLens {
-  grouping: BoxGrouping;
-  floors: BoxFloors;
-}
-export const BOX_LENS_STORAGE_KEY = "grm-flight-deck.layout-3d-boxes.v1";
-
-function readBoxLens(): BoxLens {
-  try {
-    const stored = JSON.parse(window.localStorage.getItem(BOX_LENS_STORAGE_KEY) ?? "{}") as Partial<BoxLens>;
-    return {
-      grouping: stored.grouping === "workstream" ? "workstream" : "model",
-      floors: stored.floors === "status" || stored.floors === "severity" ? stored.floors : "none"
-    };
-  } catch {
-    return { grouping: "model", floors: "none" };
-  }
-}
-
-function writeBoxLens(lens: BoxLens) {
-  try {
-    window.localStorage.setItem(BOX_LENS_STORAGE_KEY, JSON.stringify(lens));
-  } catch {
-    // As above: the choice then lasts for this page only.
   }
 }
 
