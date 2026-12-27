@@ -5,8 +5,8 @@ use neo4rs::{BoltMap, BoltString, BoltType, Graph, Node, Query, Relation, Row, T
 use serde_json::Value;
 
 use crate::backend::{
-    BackendCapabilities, BackendIdType, BackendIdentity, GraphBackend, GraphTx, StoredNode,
-    StoredRel,
+    BackendCapabilities, BackendIdType, BackendIdentity, GraphBackend, GraphTx,
+    ROW_RESULTS_NOT_SUPPORTED, StoredNode, StoredRel,
 };
 use crate::dsl::{GraphQuery, KernelValue, NodeValue, QueryResult, RelValue, Return, VarId};
 use crate::error::{GrmError, Result};
@@ -114,6 +114,10 @@ impl GraphTx for Neo4jTx {
     }
 
     async fn execute_graph(&mut self, q: &GraphQuery) -> Result<QueryResult> {
+        // Row results are not translated to Cypher yet (ADR 0017, step 1).
+        if q.row_columns().is_some() {
+            return Err(GrmError::NotSupported(ROW_RESULTS_NOT_SUPPORTED));
+        }
         let cypher = graph_query_to_cypher(q)?;
         let mut rows = self
             .tx
@@ -374,21 +378,22 @@ fn graph_query_row(q: &GraphQuery, row: Row) -> Result<QueryRow> {
         values.insert(var, value);
     }
 
-    match q.ret {
+    match &q.ret {
         Return::Node(var) => {
-            if !matches!(values.get(&var), Some(KernelValue::Node(_))) {
+            if !matches!(values.get(var), Some(KernelValue::Node(_))) {
                 return Err(GrmError::Mapping(format!(
                     "Neo4j GraphQuery row return var {var:?} was not a node"
                 )));
             }
         }
         Return::Rel(var) => {
-            if !matches!(values.get(&var), Some(KernelValue::Rel(_))) {
+            if !matches!(values.get(var), Some(KernelValue::Rel(_))) {
                 return Err(GrmError::Mapping(format!(
                     "Neo4j GraphQuery row return var {var:?} was not a relationship"
                 )));
             }
         }
+        Return::Row(_) => return Err(GrmError::NotSupported(ROW_RESULTS_NOT_SUPPORTED)),
     }
 
     Ok(QueryRow { values })

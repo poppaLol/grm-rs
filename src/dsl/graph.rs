@@ -78,11 +78,95 @@ pub struct HopMatch {
     pub end_labels: &'static [&'static str],
 }
 
+/// What a [`GraphQuery`] returns for each match.
 #[derive(Debug, Clone)]
 pub enum Return {
+    /// One node per row, each node once.
     Node(VarId),
+    /// One relationship per row, each relationship once.
     Rel(VarId),
-    // future: Tuple(Vec<VarId>), Subgraph, Path, etc.
+    /// A row of several columns, one row per matched path. Rows are not made
+    /// distinct. See [`ReturnColumn`] and [`crate::dsl::RowSet`].
+    Row(Vec<ReturnColumn>),
+    // future: Subgraph, Path, etc.
+}
+
+/// One column of a [`Return::Row`]: a matched variable or one value of it,
+/// with an optional output name.
+///
+/// A column with no name is called `v<n>` for a whole node or relationship
+/// and `v<n>.<property>` for a value of it, where `<n>` is the variable's
+/// number. Column names must be unique within a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnColumn {
+    pub var: VarId,
+    pub value: ColumnValue,
+    pub name: Option<String>,
+}
+
+/// Which value of a matched variable a [`ReturnColumn`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnValue {
+    /// The whole node or relationship.
+    Entity,
+    /// One property. The cell is null when the property is absent.
+    Property(String),
+    /// The backend id of the node or relationship.
+    Id,
+    /// The id of the node a relationship starts at. Relationships only.
+    StartId,
+    /// The id of the node a relationship ends at. Relationships only.
+    EndId,
+}
+
+impl ReturnColumn {
+    /// The whole node or relationship bound to `var`.
+    pub fn entity(var: VarId) -> Self {
+        Self {
+            var,
+            value: ColumnValue::Entity,
+            name: None,
+        }
+    }
+
+    /// One property of the node or relationship bound to `var`.
+    pub fn property(var: VarId, key: impl Into<String>) -> Self {
+        Self {
+            var,
+            value: ColumnValue::Property(key.into()),
+            name: None,
+        }
+    }
+
+    /// The backend id of the node or relationship bound to `var`.
+    pub fn id(var: VarId) -> Self {
+        Self {
+            var,
+            value: ColumnValue::Id,
+            name: None,
+        }
+    }
+
+    /// Give the column an output name.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The column's output name: the one given, or the default.
+    pub fn output_name(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        let var = format!("v{}", self.var.0);
+        match &self.value {
+            ColumnValue::Entity => var,
+            ColumnValue::Property(key) => format!("{var}.{key}"),
+            ColumnValue::Id => format!("{var}.id"),
+            ColumnValue::StartId => format!("{var}.from"),
+            ColumnValue::EndId => format!("{var}.to"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,9 +187,22 @@ impl GraphQuery {
         Return::Rel(var)
     }
 
+    /// Return a row of columns, one row per matched path.
+    pub fn return_row(columns: Vec<ReturnColumn>) -> Return {
+        Return::Row(columns)
+    }
+
+    /// The returned variable. A [`Return::Row`] has no single one: for it
+    /// this is the variable of the first column, or the root when the row
+    /// has no columns (which `validate` refuses). Use [`Self::row_columns`]
+    /// for a row.
     pub fn return_var(&self) -> VarId {
-        match self.ret {
-            Return::Node(v) | Return::Rel(v) => v,
+        match &self.ret {
+            Return::Node(v) | Return::Rel(v) => *v,
+            Return::Row(columns) => columns
+                .first()
+                .map(|column| column.var)
+                .unwrap_or_else(|| self.root_var()),
         }
     }
 
@@ -113,7 +210,28 @@ impl GraphQuery {
         match self.ret {
             Return::Node(_) => ReturnKind::Node,
             Return::Rel(_) => ReturnKind::Rel,
+            Return::Row(_) => ReturnKind::Row,
         }
+    }
+
+    /// The columns of a [`Return::Row`], or `None` for a node or
+    /// relationship return.
+    pub fn row_columns(&self) -> Option<&[ReturnColumn]> {
+        match &self.ret {
+            Return::Row(columns) => Some(columns),
+            Return::Node(_) | Return::Rel(_) => None,
+        }
+    }
+
+    /// The relationship variables this query binds, in match order.
+    pub fn rel_vars(&self) -> Vec<VarId> {
+        self.matches
+            .iter()
+            .filter_map(|clause| match clause {
+                MatchClause::Hop(hop) => Some(hop.rel_var),
+                MatchClause::Node(_) => None,
+            })
+            .collect()
     }
 
     /// Convenience for executors / repos
@@ -196,6 +314,50 @@ impl GraphQuery {
             }
         }
 
+        if let Return::Row(columns) = &self.ret {
+            self.validate_row_columns(columns)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_row_columns(&self, columns: &[ReturnColumn]) -> Result<()> {
+        if columns.is_empty() {
+            return Err(GrmError::Mapping(
+                "GraphQuery row return has no columns".into(),
+            ));
+        }
+        let bound = self.bound_vars();
+        let rel_vars = self.rel_vars();
+        let mut names = std::collections::BTreeSet::new();
+        for column in columns {
+            if !bound.contains(&column.var) {
+                return Err(GrmError::Mapping(format!(
+                    "row column refers to {:?}, which the query does not bind",
+                    column.var
+                )));
+            }
+            match &column.value {
+                ColumnValue::Property(key) if key.is_empty() => {
+                    return Err(GrmError::Mapping(
+                        "row column has an empty property name".into(),
+                    ));
+                }
+                ColumnValue::StartId | ColumnValue::EndId if !rel_vars.contains(&column.var) => {
+                    return Err(GrmError::Mapping(format!(
+                        "row column asks for an endpoint of {:?}, which is not a relationship",
+                        column.var
+                    )));
+                }
+                _ => {}
+            }
+            let name = column.output_name();
+            if !names.insert(name.clone()) {
+                return Err(GrmError::Mapping(format!(
+                    "duplicate row column name '{name}'"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -204,6 +366,8 @@ impl GraphQuery {
 pub enum ReturnKind {
     Node,
     Rel,
+    /// A row of several columns ([`Return::Row`]).
+    Row,
 }
 
 #[derive(Debug, Clone)]

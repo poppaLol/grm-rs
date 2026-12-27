@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::backend::inmemory::InMemoryTx;
 use crate::backend::{GraphTx, StoredNode, StoredRel};
-use crate::dsl::{GraphQuery, QueryResult};
+use crate::dsl::{GraphQuery, QueryResult, RowSet};
 use crate::error::{GrmError, Result};
 
 #[async_trait]
@@ -18,6 +18,10 @@ impl GraphTx for InMemoryTx {
 
     async fn execute_graph(&mut self, q: &GraphQuery) -> Result<QueryResult> {
         self.execute_graph_query(q).await
+    }
+
+    async fn execute_graph_rows(&mut self, q: &GraphQuery) -> Result<RowSet> {
+        InMemoryTx::execute_graph_rows(self, q).await
     }
 
     async fn create_node(

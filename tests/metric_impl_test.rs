@@ -189,6 +189,7 @@ async fn test_document_schema_construction() -> Result<()> {
                 row.values.get(&ret_var),
                 Some(KernelValue::Rel(_))
             )),
+            ReturnKind::Row => panic!("this query returns a node or a relationship"),
         }
     }
 

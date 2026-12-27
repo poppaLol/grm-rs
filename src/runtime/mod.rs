@@ -9,6 +9,7 @@ mod format_migration;
 mod neo4j;
 mod ops;
 mod parser;
+pub mod select;
 mod session;
 mod storage_layout;
 #[doc(hidden)]
@@ -53,7 +54,7 @@ pub use format_migration::{
 pub use neo4j::{
     Neo4jBatchOutcome, apply_neo4j_batch, apply_neo4j_batch_saving_schema, neo4j_edge_create,
     neo4j_edge_delete, neo4j_edge_find, neo4j_edge_update, neo4j_node_create, neo4j_node_delete,
-    neo4j_node_find, neo4j_node_update,
+    neo4j_node_find, neo4j_node_update, neo4j_select,
 };
 pub use ops::{
     AdminRequest, BatchRequest, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat,
@@ -70,6 +71,10 @@ pub use ops::{
 };
 pub use parser::{
     KeyValueArg, QueryTerm, SessionCommand, parse_command_line, parse_query_terms_from_strs,
+};
+pub use select::{
+    SelectCell, SelectColumn, SelectColumnInfo, SelectColumnKind, SelectOrder, SelectOrderBy,
+    SelectRequest, SelectResponse, SelectStep,
 };
 pub use session::{
     CliSession, SessionCompactSummary, SessionFindResult, SessionState, write_link_show,

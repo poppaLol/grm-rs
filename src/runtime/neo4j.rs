@@ -12,8 +12,8 @@ use super::{
     DurableOperation, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
     NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeUpdateRequest, OrderDirection,
     OrderSpec, PredicateOp, PrimitiveKind, PropertyPredicate, RuntimeField, RuntimeNodeModel,
-    RuntimeRelModel, RuntimeValueType, SessionBatchEndpoint, SessionBatchFieldParam,
-    SessionBatchOp, SessionBatchParams, SessionBatchResponse, SessionState,
+    RuntimeRelModel, RuntimeValueType, SelectRequest, SelectResponse, SessionBatchEndpoint,
+    SessionBatchFieldParam, SessionBatchOp, SessionBatchParams, SessionBatchResponse, SessionState,
     compare_typed_value_order, compare_typed_values, parse_typed_value, typed_value_kind,
     typed_value_payload, validate_value_for_kind,
 };
@@ -65,6 +65,19 @@ pub async fn neo4j_node_delete(
     let mut tx = client.transaction().await?;
     delete_node(&mut tx, request.id, &model).await?;
     tx.commit().await
+}
+
+/// A select against a Neo4j graph session. Row results are not translated
+/// to Cypher yet (ADR 0017, step 1), so every select is refused with
+/// `GrmError::NotSupported`; nothing is sent to Neo4j.
+pub async fn neo4j_select(
+    _client: &GraphClient<Neo4jBackend>,
+    _state: &SessionState,
+    _request: SelectRequest,
+) -> Result<SelectResponse> {
+    Err(GrmError::NotSupported(
+        crate::backend::ROW_RESULTS_NOT_SUPPORTED,
+    ))
 }
 
 pub async fn neo4j_node_find(

@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
 use super::plan::BackendCapabilities;
-use crate::{GraphQuery, GrmError, StoredNode, StoredRel, dsl::QueryResult, error::Result};
+use crate::{
+    GraphQuery, GrmError, StoredNode, StoredRel,
+    dsl::{QueryResult, RowSet},
+    error::Result,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +24,10 @@ impl BackendIdType {
         }
     }
 }
+
+/// What a backend without row results says when it is asked for them.
+pub const ROW_RESULTS_NOT_SUPPORTED: &str =
+    "row results (select) are not supported by this backend";
 
 #[async_trait]
 pub trait GraphTx {
@@ -48,6 +56,22 @@ pub trait GraphTx {
     /// - behavior after a consumed/closed transaction is exposed by the
     ///   `client::Transaction` wrapper as `GrmError::TransactionClosed`
     async fn execute_graph(&mut self, _q: &GraphQuery) -> Result<QueryResult>;
+
+    /// Execute a kernel graph query that returns a row of columns
+    /// ([`Return::Row`](crate::dsl::Return::Row)).
+    ///
+    /// Result contract:
+    /// - one row per matched path, in match order; rows are not made distinct
+    /// - one cell per column, in column order
+    /// - a cell is a node, a relationship, a stored value, or null when the
+    ///   property is absent
+    /// - the query's `offset` and `limit` count rows
+    ///
+    /// A backend that has not implemented row results returns
+    /// `GrmError::NotSupported`, which is the default.
+    async fn execute_graph_rows(&mut self, _q: &GraphQuery) -> Result<RowSet> {
+        Err(GrmError::NotSupported(ROW_RESULTS_NOT_SUPPORTED))
+    }
 
     async fn create_node(
         &mut self,
@@ -157,6 +181,15 @@ pub trait GraphBackend: Send + Sync + Clone {
     async fn execute_graph(&self, q: &GraphQuery) -> Result<QueryResult> {
         let mut tx = self.begin_tx().await?;
         let out = tx.execute_graph(q).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// Execute a row query in its own transaction. See
+    /// [`GraphTx::execute_graph_rows`].
+    async fn execute_graph_rows(&self, q: &GraphQuery) -> Result<RowSet> {
+        let mut tx = self.begin_tx().await?;
+        let out = tx.execute_graph_rows(q).await?;
         tx.commit().await?;
         Ok(out)
     }
