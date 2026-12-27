@@ -6,8 +6,10 @@ import {
   createFlightDeckGraphStore,
   DEFAULT_GRAPH_FILTER,
   focusIsShown,
+  schemaFocusIsShown,
   useFlightDeckGraphStore
 } from "./graphStore";
+import { schemaFocusResponse, schemaNodeId } from "./schemaFocus";
 import { directionLabel, focusTargets, readFocusBounds, sanitizeFocusBounds, writeFocusBounds, type FocusBounds, type FocusTarget } from "./focusEntry";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
@@ -33,6 +35,7 @@ import type {
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
   FocusRequest,
+  FocusState,
   GraphFilter,
   GraphView,
   QueryEvidence,
@@ -623,8 +626,10 @@ interface SelectionFocus {
   /** The direction last used, which the main action uses again. */
   incoming: boolean;
   onFocus: (target: FocusTarget, incoming: boolean) => void;
-  /** The record the focus view is on now, as "model:id". */
+  /** What the focus view is on now, as "model:id". */
   focused?: string;
+  /** What is being offered: a record and its tree, or (in the Schema view) a model and the models it links to and from. */
+  subject: "record" | "model";
 }
 
 const DIRECTION_WORDS = { out: "links out only", both: "links out and in" };
@@ -633,13 +638,14 @@ const DIRECTION_WORDS = { out: "links out only", both: "links out and in" };
 // used, and the button beside it with the other one.
 function FocusActions({ focus }: { focus: SelectionFocus }) {
   if (focus.targets.length === 0) return null;
+  const model = focus.subject === "model";
   return (
-    <div className="focus-actions" role="group" aria-label="Focus view">
+    <div className="focus-actions" role="group" aria-label={model ? "Schema focus" : "Focus view"}>
       {focus.targets.map((target) => {
         if (target.role === "self" && focus.focused === `${target.model}:${target.id}`) {
-          return <p className="muted focus-here" key={target.role}>The focus view is on this record.</p>;
+          return <p className="muted focus-here" key={target.role}>{model ? "The schema focus is on this model." : "The focus view is on this record."}</p>;
         }
-        const text = target.role === "self" ? "Focus on this record" : target.role === "from" ? "Focus on source" : "Focus on target";
+        const text = target.role === "self" ? `Focus on this ${focus.subject}` : target.role === "from" ? "Focus on source" : "Focus on target";
         const name = `${text}: ${target.label}`;
         const words = (incoming: boolean) => incoming ? DIRECTION_WORDS.both : DIRECTION_WORDS.out;
         // The other direction, named as the focus view's own switch names it.
@@ -651,7 +657,9 @@ function FocusActions({ focus }: { focus: SelectionFocus }) {
               className="focus-button"
               onClick={() => focus.onFocus(target, focus.incoming)}
               aria-label={`${name}, ${words(focus.incoming)}`}
-              title={`Show this record and what hangs off it as a tree, following ${words(focus.incoming)}`}
+              title={model
+                ? `Show this model and the models it links to and from, taken from the schema, following ${words(focus.incoming)}`
+                : `Show this record and what hangs off it as a tree, following ${words(focus.incoming)}`}
             >
               <Crosshair size={16} aria-hidden="true" />
               <span className="focus-button-text">
@@ -1226,9 +1234,11 @@ export function App() {
     queryEvidence,
     schemaFilter,
     visualProjection,
-    focus
+    focus,
+    schemaFocus
   } = storeState;
   const focusShown = focusIsShown(storeState);
+  const schemaFocusShown = schemaFocusIsShown(storeState);
 
   const modelOptions = useMemo(() => {
     if (!snapshot) {
@@ -1385,6 +1395,35 @@ export function App() {
     incoming
   });
   const focusOnRecord = (model: string, id: string) => focusOn(model, id);
+
+  // Schema focus: a model and the models it links to and from. It is worked out here from the
+  // schema already loaded, whole (the schema filter narrows the catalogue, not this), so there
+  // is nothing to fetch.
+  const schemaFocusRequest = schemaFocus?.request;
+  const schemaFocusResult = useMemo(
+    () => schemaFocusRequest && snapshot ? schemaFocusResponse(snapshot, schemaFocusRequest) : null,
+    [schemaFocusRequest, snapshot]
+  );
+  const schemaFocusState = useMemo<FocusState | null>(() => schemaFocus && schemaFocusResult
+    ? { request: schemaFocus.request, trail: schemaFocus.trail, status: "ready", result: schemaFocusResult, error: "", returnSelection: schemaFocus.returnSelection }
+    : null, [schemaFocus, schemaFocusResult]);
+  // A refresh can bring a schema that no longer has the model.
+  useEffect(() => {
+    if (schemaFocus && snapshot && !schemaFocusResult) graphStore.clearSchemaFocus();
+  }, [schemaFocus, snapshot, schemaFocusResult]);
+  const openSchemaFocus = (request: FocusRequest) => {
+    const bounds = sanitizeFocusBounds(request);
+    setFocusBounds(bounds);
+    writeFocusBounds(window.localStorage, bounds);
+    graphStore.openSchemaFocus({ ...request, ...bounds });
+  };
+  const focusOnModel = (model: string, incoming = focusBounds.incoming) =>
+    openSchemaFocus({ model, id: schemaNodeId(model), depth: focusBounds.depth, incoming });
+  const handleSchemaFocusFailure = useCallback((error: unknown) => {
+    console.error("Schema focus failed; returning to the schema", error);
+    graphStore.clearSchemaFocus();
+    setToast({ message: "The schema focus needs 3D, which could not start in this browser.", error: true });
+  }, []);
   const clearFocus = () => {
     focusControllerRef.current?.abort();
     focusControllerRef.current = null;
@@ -1400,30 +1439,44 @@ export function App() {
   // the Design tab's live preview.
   const recordsShown = activeWorkspacePanel === "design" || (activeWorkspacePanel === "query" && graphView === "data");
   const focusOffered = connectionStatus === "connected" && recordsShown;
+  // The Schema view offers the same on models: a focus on the schema, not on records.
+  const schemaFocusOffered = connectionStatus === "connected" && activeWorkspacePanel === "query" && graphView === "schema";
   const selectionFocus: SelectionFocus | undefined = focusOffered ? {
     // A link's ends are looked up among the records on screen.
     targets: focusTargets(selectedItem, focusShown && focus?.result ? focus.result.result : visibleSnapshot),
     incoming: focusBounds.incoming,
     onFocus: (target, incoming) => focusOn(target.model, target.id, incoming),
-    focused: focusShown && focus ? `${focus.request.model}:${focus.request.id}` : undefined
+    focused: focusShown && focus ? `${focus.request.model}:${focus.request.id}` : undefined,
+    subject: "record"
+  } : schemaFocusOffered ? {
+    targets: focusTargets(selectedItem, null),
+    incoming: focusBounds.incoming,
+    onFocus: (target, incoming) => focusOnModel(target.model, incoming),
+    focused: schemaFocusShown && schemaFocus ? `${schemaFocus.request.model}:${schemaFocus.request.id}` : undefined,
+    subject: "model"
   } : undefined;
-  const onFocusRecord = focusOffered ? focusOnRecord : undefined;
+  const focusOnSchemaModel = (model: string) => focusOnModel(model);
+  const onFocusRecord = focusOffered ? focusOnRecord : schemaFocusOffered ? focusOnSchemaModel : undefined;
 
   // Escape leaves the focus view, as Clear focus does. Nothing else in the app acts on Escape;
   // it is left alone while typing in a field (where it belongs to the field) and while the
   // connection dialog is open.
   useEffect(() => {
-    if (!focusShown) return;
+    if (!focusShown && !schemaFocusShown) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || connectionDetailsOpen) return;
       if (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable='true']")) return;
+      if (schemaFocusShown) {
+        graphStore.clearSchemaFocus();
+        return;
+      }
       focusControllerRef.current?.abort();
       focusControllerRef.current = null;
       graphStore.clearFocus();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusShown, connectionDetailsOpen]);
+  }, [focusShown, schemaFocusShown, connectionDetailsOpen]);
 
   const selectWorkspaceMode = (mode: "data" | "schema" | "audit" | "design") => {
     if (mode === "audit" || mode === "design") {
@@ -1573,7 +1626,25 @@ export function App() {
         />
       </Suspense>
     </GraphErrorBoundary>
+  ) : schemaFocusShown && schemaFocusState ? (
+    <GraphErrorBoundary key="schema-focus" onError={handleSchemaFocusFailure}>
+      <Suspense fallback={<section className="graph-shell" aria-label="Schema focus"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading schema focus</span></div></section>}>
+        <FocusView3D
+          subject="schema"
+          focus={schemaFocusState}
+          visualProjection={effectiveVisualProjection}
+          selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+          onSelect={handleSelect}
+          onHover={setHovered}
+          onFocus={openSchemaFocus}
+          onClear={graphStore.clearSchemaFocus}
+          onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+        />
+      </Suspense>
+    </GraphErrorBoundary>
   ) : null;
+  // Behind either focus view, the view it was opened from keeps the selection it was left with.
+  const parkedSelection = focusShown && focus ? focus.returnSelection : schemaFocus?.returnSelection ?? null;
 
   const profileName = profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection";
   // A hidden query bar can still be narrowing the graph, by a filter or by an executed query
@@ -2069,7 +2140,7 @@ export function App() {
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
                       // Behind the focus view the scene keeps the selection it was left with.
-                      selection={focusView && focus ? focus.returnSelection : selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+                      selection={focusView ? parkedSelection : selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
                       onFocusRecord={onFocusRecord}
                       parked={focusView !== null}
                     />

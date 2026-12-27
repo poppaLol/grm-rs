@@ -35,7 +35,7 @@ interface Graph3DCanvasProps {
   onDimensionChange: (dimension: RenderDimension) => void;
   /** The app's current selection, so it survives a rebuild and a switch from 2D. */
   selection?: GraphSelection | null;
-  /** When set, double-clicking a record opens the focus view on it. */
+  /** When set, double-clicking a record (or, in the Schema view, a model) opens the focus view on it. */
   onFocusRecord?: (model: string, id: string) => void;
   /**
    * Kept as it is, out of sight and not drawn, while the focus view stands in front of it: the
@@ -251,8 +251,7 @@ export default function Graph3DCanvas({
           props: node.render.props
         });
         const flight = flyTo(graph, node, element);
-        // Schema cards are models, not records: there is nothing to focus on.
-        noteClick(node.render.kind !== "schema-model" ? { node, time: performance.now(), x: event.clientX, y: event.clientY, flight } : null);
+        noteClick({ node, time: performance.now(), x: event.clientX, y: event.clientY, flight });
       })
       .onLinkClick((link, event) => {
         if (focusOnSecondClick(event)) return;
@@ -592,7 +591,7 @@ export default function Graph3DCanvas({
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
       </div>
       <div ref={containerRef} className="graph-canvas graph-canvas-3d" data-testid="graph-3d" />
-      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan{onFocusRecord && graphView === "data" ? " · double-click a record to focus on it" : ""}</div>
+      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan{onFocusRecord ? ` · double-click a ${graphView === "schema" ? "model" : "record"} to focus on it` : ""}</div>
       {!snapshot && <div className="empty-state">Load a bounded workspace snapshot.</div>}
       {snapshot && data && data.nodes.length === 0 && <div className="empty-state">No graph items match the current filter.</div>}
       {rendering && (

@@ -16,6 +16,7 @@ import {
   type FocusBox,
   type FocusLayout
 } from "./focusTree";
+import { SCHEMA_FOCUS_LABELS } from "./schemaFocus";
 import { colorForToken } from "./modelColors";
 import type { BandSettingsOverlay } from "./orderedBands";
 import { fitCamera, type Point3 } from "./view3d";
@@ -36,7 +37,38 @@ interface FocusView3DProps {
   onRefresh?: () => void;
   refreshing?: boolean;
   onOpenDetails?: () => void;
+  /**
+   * What the boxes stand for. "schema": models and the legal links between them, read from the
+   * loaded schema, not records; the view says so wherever it would say "record".
+   */
+  subject?: FocusSubject;
 }
+
+export type FocusSubject = "records" | "schema";
+
+/** The words that differ between a focus on a record and a focus on the schema. */
+const WORDING = {
+  records: {
+    view: "Focus view",
+    leave: "All records",
+    leaveTitle: "Leave the focus view",
+    one: "record",
+    many: "records",
+    clearTitle: "Leave the focus view and return to the graph",
+    depthTitle: "How many links out from the focused record to show",
+    directionTitle: "Follow only links leaving each record, or links arriving at it as well"
+  },
+  schema: {
+    view: "Schema focus",
+    leave: "Schema",
+    leaveTitle: "Leave the schema focus and return to the whole schema",
+    one: "model",
+    many: "models",
+    clearTitle: "Leave the schema focus and return to the whole schema",
+    depthTitle: "How many links out from the focused model to show",
+    directionTitle: "Follow only the links a model may have to others, or the links others may have to it as well"
+  }
+} as const;
 
 type FocusNode = { id: string; box: FocusBox; x: number; y: number; z: number; fx: number; fy: number; fz: number };
 type Graph = ForceGraph3DInstance<FocusNode, { source: string; target: string }>;
@@ -84,11 +116,17 @@ export default function FocusView3D({
   onClear,
   onRefresh,
   refreshing = false,
-  onOpenDetails
+  onOpenDetails,
+  subject = "records"
 }: FocusView3DProps) {
+  const schema = subject === "schema";
+  const words = WORDING[subject];
+  const subjectRef = useRef(subject);
+  subjectRef.current = subject;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const legendRef = useRef<HTMLUListElement | null>(null);
+  const notesRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Graph | null>(null);
   const sceneRef = useRef<{ group: THREE.Group; dispose: () => void } | null>(null);
   const outlineRef = useRef<THREE.LineSegments | null>(null);
@@ -111,12 +149,13 @@ export default function FocusView3D({
   const fitRef = useRef<(ms: number) => void>(() => {});
 
   const result = focus.result;
-  const tree = useMemo(() => result ? buildFocusTree(result, visualBands) : null, [result, visualBands]);
+  // A model may link to itself, and that is part of its schema; a record's tree leaves such links out.
+  const tree = useMemo(() => result ? buildFocusTree(result, schema ? undefined : visualBands, { selfLinks: schema }) : null, [result, visualBands, schema]);
   const layout = useMemo(() => {
     if (!tree) return null;
     const tokens = new Map(visualProjection?.nodeModels.map((model) => [model.model, model.colorToken]));
-    return layoutFocusTree(tree, (model) => colorForToken(tokens.get(model), model));
-  }, [tree, visualProjection]);
+    return layoutFocusTree(tree, (model) => colorForToken(tokens.get(model), model), schema ? SCHEMA_FOCUS_LABELS : undefined);
+  }, [tree, visualProjection, schema]);
   layoutRef.current = layout;
 
   // Create the WebGL scene once per mount.
@@ -139,10 +178,10 @@ export default function FocusView3D({
       .enableNodeDrag(false)
       .warmupTicks(0)
       .cooldownTicks(2)
-      .nodeLabel((node) => tooltip(node.box))
+      .nodeLabel((node) => tooltip(node.box, subjectRef.current))
       .onNodeHover((node) => {
         element.style.cursor = node?.box.recordId ? "pointer" : "";
-        callbacksRef.current.onHover(node ? hoverLabel(node.box) : null);
+        callbacksRef.current.onHover(node ? hoverLabel(node.box, subjectRef.current) : null);
       })
       .onNodeClick((node) => {
         const box = node.box;
@@ -245,7 +284,9 @@ export default function FocusView3D({
     const width = element.clientWidth || 1;
     const height = element.clientHeight || 1;
     const toolbar = toolbarRef.current;
-    const toolbarBottom = toolbar ? toolbar.offsetTop + toolbar.offsetHeight : 0;
+    // The summary line sits under the breadcrumb and can wrap below the toolbar's own bottom.
+    const notes = notesRef.current;
+    const toolbarBottom = Math.max(toolbar ? toolbar.offsetTop + toolbar.offsetHeight : 0, notes && notes.offsetHeight > 0 ? notes.offsetTop + notes.offsetHeight : 0);
     const camera = graph.camera() as THREE.PerspectiveCamera;
     const points: Point3[] = [];
     for (const x of [bounds.minX, bounds.maxX]) for (const z of [bounds.minZ, bounds.maxZ]) for (const y of [0, bounds.maxY]) points.push({ x, y, z });
@@ -291,7 +332,7 @@ export default function FocusView3D({
     element.dataset.boxCount = String(layout.boxes.length);
     element.dataset.recordCount = String(tree?.recordCount ?? 0);
     element.dataset.arrowCount = String(layout.arrows.length);
-    element.dataset.focusRoot = `${result.root.model}:${result.root.id}`;
+    element.dataset.focusRoot = schema ? `schema:${result.root.model}` : `${result.root.model}:${result.root.id}`;
     (element as HTMLElement & { __flightDeckFocusLayout?: FocusLayout }).__flightDeckFocusLayout = layout;
     markSelected(boxKeyForSelection(layout, selectionRef.current, selectedKeyRef.current));
 
@@ -314,16 +355,19 @@ export default function FocusView3D({
 
   const request = focus.request;
   const rootNode = result?.result.nodes.find((node) => node.id === result.root.id);
-  const rootLabel = result && rootNode && result.root.id === request.id && result.root.model === request.model
-    ? rootNode.label
-    : `${request.model} ${request.id}`;
+  const rootLabel = schema
+    // Said in full where the view names what it is on: this is the schema, not a record.
+    ? `Schema focus: ${request.model}`
+    : result && rootNode && result.root.id === request.id && result.root.model === request.model
+      ? rootNode.label
+      : `${request.model} ${request.id}`;
   const loading = focus.status === "loading";
   const busy = loading || refreshing;
 
   return (
-    <section className="graph-shell graph-shell-3d focus-shell" aria-label="Focus view">
+    <section className="graph-shell graph-shell-3d focus-shell" aria-label={words.view} data-focus-subject={subject}>
       <nav className="focus-crumbs" aria-label="Focus path">
-        <button type="button" className="focus-crumb" onClick={onClear} title="Leave the focus view">All records</button>
+        <button type="button" className="focus-crumb" onClick={onClear} title={words.leaveTitle}>{words.leave}</button>
         {focus.trail.map((crumb) => (
           <span className="focus-crumb-step" key={`${crumb.request.model}:${crumb.request.id}`}>
             <ChevronRight size={14} aria-hidden="true" />
@@ -332,17 +376,17 @@ export default function FocusView3D({
         ))}
         <span className="focus-crumb-step">
           <ChevronRight size={14} aria-hidden="true" />
-          <span className="focus-crumb current" aria-current="location" title={`${request.model} ${request.id}`}>{rootLabel}</span>
+          <span className="focus-crumb current" aria-current="location" title={schema ? `The model ${request.model} and the models it links to and from, from the schema` : `${request.model} ${request.id}`}>{rootLabel}</span>
         </span>
       </nav>
       <div className="graph-toolbar" ref={toolbarRef}>
-        <div className="dimension-toggle" role="group" aria-label="Links out from the focused record" title="How many links out from the focused record to show">
+        <div className="dimension-toggle" role="group" aria-label={`Links out from the focused ${words.one}`} title={words.depthTitle}>
           {Array.from({ length: FOCUS_MAX_DEPTH }, (_, i) => i + 1).map((depth) => (
             <button key={depth} type="button" className={request.depth === depth ? "active" : ""} aria-pressed={request.depth === depth} disabled={busy}
               onClick={() => onFocus({ ...request, depth })}>{depth}</button>
           ))}
         </div>
-        <div className="dimension-toggle" role="group" aria-label="Link directions" title="Follow only links leaving each record, or links arriving at it as well">
+        <div className="dimension-toggle" role="group" aria-label="Link directions" title={words.directionTitle}>
           {([[false, "Out"], [true, "Out + in"]] as const).map(([incoming, label]) => (
             <button key={label} type="button" className={request.incoming === incoming ? "active" : ""} aria-pressed={request.incoming === incoming} disabled={busy}
               onClick={() => onFocus({ ...request, incoming })}>{label}</button>
@@ -359,33 +403,34 @@ export default function FocusView3D({
         <button type="button" className="icon-button" title="Fit the tree to the view" aria-label="Fit" onClick={() => fit(600)} disabled={!layout}>
           <Maximize size={18} aria-hidden="true" />
         </button>
-        <button type="button" className="focus-clear" onClick={onClear} title="Leave the focus view and return to the graph">
+        <button type="button" className="focus-clear" onClick={onClear} title={words.clearTitle}>
           <X size={16} aria-hidden="true" />Clear focus
         </button>
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
       </div>
       <div ref={containerRef} className="graph-canvas graph-canvas-3d" data-testid="focus-3d" />
       {result && (
-        <div className="focus-notes">
+        <div className="focus-notes" ref={notesRef}>
           <p className="focus-summary" role="status">
-            {tree?.recordCount ?? 0} {tree?.recordCount === 1 ? "record" : "records"} within {result.depth} {result.depth === 1 ? "link" : "links"}
+            {schema ? `Schema focus: ${result.root.model} · ` : ""}
+            {tree?.recordCount ?? 0} {tree?.recordCount === 1 ? words.one : words.many}{schema ? " (not records)" : ""} within {result.depth} {result.depth === 1 ? "link" : "links"}
             {result.incoming ? ", links out and in" : ", links out"}
-            {tree && tree.repeatCount > 0 ? ` · ${tree.repeatCount} shown again under another record` : ""}
+            {tree && tree.repeatCount > 0 ? ` · ${tree.repeatCount} shown again under another ${words.one}` : ""}
           </p>
           {result.truncated && (
             <p className="warning focus-truncated" role="alert">
               Incomplete: {result.partialReason ?? `the focus stopped at its cap of ${result.recordCap} records`}.
             </p>
           )}
-          {tree?.clipped && <p className="warning" role="alert">Too many links to draw: some branches are left out. Show fewer links out, or focus on a record further down.</p>}
+          {tree?.clipped && <p className="warning" role="alert">Too many links to draw: some branches are left out. Show fewer links out, or focus on a {words.one} further down.</p>}
           {focus.status === "failed" && <p className="warning focus-stale" role="alert">Could not fetch this focus again: {focus.error}. Showing the last result.</p>}
         </div>
       )}
-      <ul className="focus-legend" ref={legendRef} aria-label="Status colours and line arrows">
-        {FOCUS_STATUSES.map((status) => (
+      <ul className="focus-legend" ref={legendRef} aria-label={schema ? "Model boxes and line arrows" : "Status colours and line arrows"}>
+        {!schema && FOCUS_STATUSES.map((status) => (
           <li key={status.key}><span className="focus-swatch" style={{ background: status.color }} />{status.label}</li>
         ))}
-        <li><span className="focus-swatch" style={{ background: FOCUS_NO_STATUS_COLOR }} />no status</li>
+        <li><span className="focus-swatch" style={{ background: FOCUS_NO_STATUS_COLOR }} />{schema ? "a model (models have no status)" : "no status"}</li>
         <li><span className="focus-swatch focus-swatch-model" />stripe: model</li>
         <li>
           <svg className="focus-arrow-key" viewBox="0 0 22 10" aria-hidden="true">
@@ -395,7 +440,7 @@ export default function FocusView3D({
           line arrow: the way a link points
         </li>
       </ul>
-      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan · double-click a record to focus on it</div>
+      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan · double-click a {words.one} to focus on it</div>
       {loading && !result && (
         <div className="rendering-overlay" role="status" aria-live="polite">
           <span className="spinner" />
@@ -413,8 +458,8 @@ export default function FocusView3D({
 }
 
 /** What the status line says for the box under the pointer; a branch says which way its links point. */
-function hoverLabel(box: FocusBox): string {
-  if (box.kind !== "branch") return `${box.tag}: ${box.title}`;
+function hoverLabel(box: FocusBox, subject: FocusSubject): string {
+  if (box.kind !== "branch") return subject === "schema" ? `Schema model ${box.tag}` : `${box.tag}: ${box.title}`;
   return `${box.tag} (${box.direction === "in" ? "links in" : "links out"}): ${box.title}`;
 }
 
@@ -525,7 +570,7 @@ function labelCanvas(box: FocusBox): HTMLCanvasElement {
   context.textBaseline = "middle";
   context.fillStyle = ink;
   const lines: { text: string; bold: boolean }[] = [{ text: `${box.repeat ? "↪ " : ""}${box.tag}`, bold: true }];
-  const body = box.kind === "branch" ? `${box.title} · by ${box.orderedBy}` : box.title;
+  const body = box.kind === "branch" && box.orderedBy ? `${box.title} · by ${box.orderedBy}` : box.title;
   const room = Math.max(1, Math.floor((canvas.height - 16) / lineHeight) - 1);
   context.font = `500 ${size}px system-ui, sans-serif`;
   for (const text of wrap(context, body, width, room)) lines.push({ text, bold: false });
@@ -565,14 +610,15 @@ function wrap(context: CanvasRenderingContext2D, text: string, width: number, ma
 }
 
 // Tooltip content is built from text nodes: graph values are never parsed as HTML.
-function tooltip(box: FocusBox): HTMLElement {
+function tooltip(box: FocusBox, subject: FocusSubject): HTMLElement {
   const element = document.createElement("div");
   element.className = "graph-3d-tooltip";
   const heading = document.createElement("strong");
   heading.textContent = box.tag;
   const body = document.createElement("span");
+  const one = subject === "schema" ? "model" : "record";
   body.textContent = box.kind === "branch"
-    ? `${box.title}, ${box.direction === "in" ? "pointing at this record" : "this record points at them"}, ordered by ${box.orderedBy}`
+    ? `${box.title}, ${box.direction === "in" ? `pointing at this ${one}` : `this ${one} points at them`}${box.orderedBy ? `, ordered by ${box.orderedBy}` : ""}`
     : box.title;
   element.append(heading, body);
   if (box.statusText) {

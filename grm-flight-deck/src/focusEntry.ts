@@ -3,6 +3,7 @@
 // model: the targets come from the selection and the loaded records and links.
 
 import { FOCUS_DEFAULT_DEPTH, FOCUS_MAX_DEPTH } from "./focusTree";
+import { schemaNodeId } from "./schemaFocus";
 import type { FlightDeckSnapshot, SelectedGraphItem } from "./types";
 
 // The bounds last used, so the next focus opens the same way.
@@ -63,14 +64,23 @@ export interface FocusTarget {
 }
 
 /**
- * The records a selection offers to focus on. A record offers itself. A link has no tree of
- * its own, so it offers the record at each end, the one it leaves first; a link from a record
- * to itself offers that record once. An end that is not among the loaded records is left out.
+ * What a selection offers to focus on. A record offers itself. A link has no tree of its own,
+ * so it offers the record at each end, the one it leaves first; a link from a record to itself
+ * offers that record once. An end that is not among the loaded records is left out.
+ *
+ * In the Schema view the same holds of models: a model offers itself, and a relationship
+ * model's legal direction offers the model at each end.
  */
 export function focusTargets(selected: SelectedGraphItem | null, graph: Pick<FlightDeckSnapshot, "nodes" | "edges"> | null): FocusTarget[] {
   if (!selected) return [];
   if (selected.kind === "node") {
     return [{ role: "self", model: selected.model, id: selected.id, label: selected.label }];
+  }
+  if (selected.id.startsWith("schema-edge:")) {
+    const ends = [["from", selected.props.fromModel] as const, ["to", selected.props.toModel] as const]
+      .filter((end): end is readonly ["from" | "to", string] => typeof end[1] === "string" && end[1] !== "");
+    return (ends.length === 2 && ends[0][1] === ends[1][1] ? ends.slice(0, 1) : ends)
+      .map(([role, model]) => ({ role, model, id: schemaNodeId(model), label: model }));
   }
   const edge = graph?.edges.find((entry) => entry.id === selected.id);
   if (!edge || !graph) return [];

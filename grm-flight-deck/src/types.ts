@@ -140,6 +140,19 @@ export interface FocusState {
   returnSelection: GraphSelection | null;
 }
 
+/**
+ * A focus on the schema: one model, and the models it links to and from. It is worked out from
+ * the loaded schema, so there is nothing to fetch and no result to hold. `request.id` is the
+ * model's selection id.
+ */
+export interface SchemaFocusState {
+  request: FocusRequest;
+  /** Models the focus has been on, oldest first, that re-rooting led away from. */
+  trail: FocusCrumb[];
+  /** The selection in the Schema view the focus was opened from, restored when it is cleared. */
+  returnSelection: GraphSelection | null;
+}
+
 export interface FlightDeckVisualProjection {
   workspace: string;
   provenance: FlightDeckVisualProjectionProvenance;

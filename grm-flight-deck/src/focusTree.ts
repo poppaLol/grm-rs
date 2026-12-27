@@ -164,6 +164,14 @@ export interface FocusTree {
   clipped: boolean;
 }
 
+export interface FocusTreeOptions {
+  /**
+   * Draw a link from a node to itself, as that node shown again under itself. Off for records;
+   * a schema focus turns it on, since a model that links to itself is part of what it shows.
+   */
+  selfLinks?: boolean;
+}
+
 /**
  * Builds the tree for a focus result, breadth first. Under each record, one branch per
  * relationship model and direction. A record reached by several parents is walked from only
@@ -174,7 +182,7 @@ export interface FocusTree {
  * link comes from is a leaf: it is shown, and nothing hangs off it. Walking up to a parent and
  * back down would bring in all of that parent's other children. The gateway walks the same way.
  */
-export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSettingsOverlay): FocusTree | null {
+export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSettingsOverlay, options: FocusTreeOptions = {}): FocusTree | null {
   const snapshot = response.result;
   const nodes = new Map(snapshot.nodes.map((node) => [node.id, node]));
   const rootNode = nodes.get(response.root.id);
@@ -185,7 +193,12 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
     links.set(id, [...(links.get(id) ?? []), entry]);
   };
   for (const edge of snapshot.edges) {
-    if (edge.from === edge.to || !nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+    if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+    if (edge.from === edge.to) {
+      // One branch, not one each way: the link leaves and arrives at the same node.
+      if (options.selfLinks) link(edge.from, { edge, other: edge.to, direction: "out" });
+      continue;
+    }
     link(edge.from, { edge, other: edge.to, direction: "out" });
     if (response.incoming) link(edge.to, { edge, other: edge.from, direction: "in" });
   }
@@ -208,8 +221,8 @@ export function buildFocusTree(response: FlightDeckFocusResponse, bands?: BandSe
     const path = ancestors.get(parent.key)!;
     const groups = new Map<string, { edgeModel: string; direction: FocusDirection; ids: string[] }>();
     for (const entry of links.get(parent.node.id) ?? []) {
-      // Never back along the path that led here.
-      if (path.has(entry.other)) continue;
+      // Never back along the path that led here. (A link to itself is not a step back.)
+      if (path.has(entry.other) && entry.other !== parent.node.id) continue;
       const key = `${entry.direction}:${entry.edge.model}`;
       const group = groups.get(key) ?? { edgeModel: entry.edge.model, direction: entry.direction, ids: [] };
       if (!group.ids.includes(entry.other)) group.ids.push(entry.other);
@@ -353,7 +366,14 @@ function leafRows(branch: FocusBranch): FocusTreeNode[][] {
   return rows;
 }
 
-export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) => string = colorForModel): FocusLayout {
+/** What is written on the boxes, when it is not a record's model, id and name. */
+export interface FocusLabels {
+  record(node: FlightDeckNode): { tag: string; title: string };
+  /** A branch written this way says nothing of an order: `orderedBy` is left off its box. */
+  branch(branch: FocusBranch): { title: string };
+}
+
+export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) => string = colorForModel, labels?: FocusLabels): FocusLayout {
   const pitch = FOCUS_SIZES.record.d + ROW_GAP;
   const extents = new Map<string, number>();
   const branchExtent = (branch: FocusBranch): number => branch.children.every(isLeaf)
@@ -391,8 +411,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
       ...size,
       recordId: node.node.id,
       model: node.node.model,
-      tag: `${node.node.model} ${node.node.id}`,
-      title: recordTitle(node.node),
+      ...(labels?.record(node.node) ?? { tag: `${node.node.model} ${node.node.id}`, title: recordTitle(node.node) }),
       status,
       statusText,
       color: status ? focusStatusColor(status) : FOCUS_NO_STATUS_COLOR,
@@ -426,7 +445,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
         ...FOCUS_SIZES.branch,
         model: branch.childModel,
         tag: branch.edgeModel,
-        title: `${branch.children.length} ${branch.childModel}`,
+        title: labels?.branch(branch).title ?? `${branch.children.length} ${branch.childModel}`,
         status: null,
         statusText: "",
         color: FOCUS_BRANCH_COLOR,
@@ -435,7 +454,7 @@ export function layoutFocusTree(tree: FocusTree, colorOfModel: (model: string) =
         depth: node.depth,
         direction: branch.direction,
         count: branch.children.length,
-        orderedBy: branch.orderedBy
+        orderedBy: labels ? undefined : branch.orderedBy
       });
       lines.push([spineX, headerS, headerX, headerS], [headerX, headerS, childSpineX, headerS]);
       arrow(spineX, headerS, branch, branch.key);
