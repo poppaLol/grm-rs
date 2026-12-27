@@ -183,6 +183,86 @@ advisory view, not inferred domain containment. Rules persist in the existing
 profile/workspace browser overlay; graph data and generated defaults are not
 modified. Nested regions and spatial pinning are deferred.
 
+## Ordered Bands and Status Groups
+
+Under Design, choose the `Ordered bands` layout mode, then in Ordered Bands a
+band model and a field to order by. The Data view then shows that model's
+records in one band per value of the field, in order: numbers ascending, dates
+by time, text alphabetically, records without a value last. In 2D the bands are
+lanes of cards, side by side (`Left to right`) or stacked (`Top to bottom`); in
+3D each band is a box, in the same order along the ground. Nothing names a
+model: any model and any of its fields can be chosen. After a layout, a resize
+and Fit the 2D bands are framed the same way as every other 2D layout: an even
+margin, with the top of it clear of the toolbar.
+
+A status field (the one chosen, or else a field called `status`) adds grouping
+by status in three places, all from one rule:
+
+- **First and last bands.** Done records are pulled into a first `Completed`
+  band and parked ones into a last `Parked` band, so a roadmap reads done so
+  far, next, later, parked. `Completed and parked` can hide those records or
+  switch this off.
+- **Status lanes (2D) and status floors (3D).** `Lanes: status` in the 2D
+  toolbar and `Floors: status` in the 3D toolbar are one stored choice, off by
+  default, so switching dimension keeps it. In 3D every box is cut into
+  storeys, one per status group. In 2D the same groups are lanes that cross
+  the bands: with bands left to right the lanes run top to bottom under the
+  band labels, the first group on top, as the floors look from the front; with
+  bands top to bottom the lanes run left to right. Each lane is tinted and
+  labelled with its group's colour and name, in a gutter before the first
+  band; the bands stay, as outlines. A record sits where its band crosses its
+  status lane, so inside a lane the records still run in the order of the
+  chosen field. A crossing with more than four records wraps into a second
+  line. Groups with no record are left out. A card cannot be dragged out of
+  its crossing. When no record of the band model carries a status the lanes
+  cannot be switched on and the bands look as they do without them.
+- **Focus view.** Records are coloured by the same groups.
+
+### The one rule for a status
+
+`src/statusGroups.ts` is the only place that reads a status. It decides the
+group a record is in, the group's label, colour and place in the order, and
+how records are ordered by a field. The first and last bands, the 2D lanes,
+the 3D floors (in ordered bands and in the model and workstream boxes) and the
+focus view all call it, so a record is in the same group in each.
+
+A status is free text whose leading words carry the meaning, for example
+`completed 2026-12-27 - PRs merged` or `idea, largely overtaken`. The text is
+lower-cased; hyphens, underscores and capitals inside a word are read as
+spaces, so `in-progress`, `in_progress` and `InProgress` are all `in
+progress`; an apostrophe is dropped. The group is the one holding the longest
+entry the text starts with. Entries are prefixes: `complete` also takes
+`completed`, and `cancel` takes `cancelled`.
+
+| Group, in order | Colour | Leading words |
+| --- | --- | --- |
+| done | `#2dbe8f` | complete, done, merged, closed, resolved, shipped, delivered, finished, released, fixed, landed, answered, accepted, proven, mitigated |
+| in progress | `#d19a4a` | active, in progress, inprogress, in review, under review, review, ready for review, ready for merge, ready to merge, awaiting review, implement, partial, partly, started, starting, ongoing, underway, under way, wip, doing, confirmed, blocked |
+| planned | `#6db6e8` | planned, proposed, open, next, ready, approved, pending, recommended, strategic, todo, to do, backlog, draft, queued, scheduled, not started, upcoming |
+| other status | `#5c6b73` | any other text |
+| no status | `#5c6b73` | no value, blank, or a value that is not text |
+| parked | `#7d8b91` | parked, deferred, postponed, paused, shelved, on hold, someday, idea, superseded, overtaken, obsolete, duplicate, rejected, declined, abandoned, dropped, withdrawn, cancel, wont, will not |
+
+Lists and 2D lanes show the groups in that order; 3D floors show it from the
+top floor down, so `done` is the top floor and `parked` the ground floor.
+
+Choices worth knowing:
+
+- `blocked` is in progress: the work is in hand and stuck, not set aside.
+- `in review`, `ready for review` and `awaiting review` are in progress; `ready`
+  alone is planned.
+- `partial`, `partly` and `partially` are in progress.
+- `deferred`, `idea`, `superseded`, `cancelled`, `rejected`, `abandoned` and
+  `withdrawn` are parked. Parked means set aside, replaced or dropped: not
+  expected to move as things stand.
+- `implemented` is in progress, not done, because real statuses read
+  `implemented locally - unpushed branch`. Write `done` or `merged` for done.
+- `approved` is planned (cleared to start); `accepted` is done (a decision
+  that has been taken).
+
+To teach it a new word, add it to `STATUS_WORDS` in that file and to the table
+above; `tests/statusGroups.test.ts` checks every entry.
+
 ## Focus View
 
 The focus view starts from one record and shows what hangs off it as a
@@ -224,16 +304,18 @@ breadcrumb), which returns to the graph and the selection that was there.
   record. Hovering a branch says the same in words.
 - **Order.** Within a branch, records are ordered by the field chosen for
   their model under Design, Ordered Bands, with that feature's handling
-  (numbers ascending, dates by time, finished records first, parked ones last).
+  (numbers ascending, dates by time, done records first, parked ones last).
   Without a choice: a numeric `rank` when the records have one, otherwise
-  status with finished records first, otherwise name. Each branch says which
-  field ordered it. Records with nothing under them wrap four to a row.
-- **Status.** A record with a `status` is coloured by it, using the same
-  grouping and colours as the 3D status floors: the leading words of the free
-  text decide between done, in progress, planned and parked, and anything else
-  is "other status". A record without a status has a neutral slate face. Every
-  record carries a stripe in its model's colour, since the model palette shares
-  hues with the status colours and could not stand in for them.
+  status in the order of the status groups, otherwise name. Each branch says
+  which field ordered it. Records with nothing under them wrap four to a row.
+- **Status.** A record with a status is coloured by its status group: the
+  groups, their colours and the words that decide them are those of
+  [the one rule for a status](#the-one-rule-for-a-status), shared with the 2D
+  status lanes and the 3D status floors. The status is read from the field
+  chosen for the record's model under Design, Ordered Bands, or else from
+  `status`. A record without a status is left unpainted, with a neutral slate
+  face. Every record carries a stripe in its model's colour, since the model
+  palette shares hues with the status colours and could not stand in for them.
 - **Repeats.** A record linked from several records in the tree is drawn under
   each of them, faded and marked with a hooked arrow where it has been drawn
   before; what hangs off it is drawn once, where an outgoing link first
@@ -429,7 +511,10 @@ Coverage includes node shapes, density, roles and palette; edge styles,
 direction, weights, stroke patterns and label visibility; container presentation
 and collapse; all layout presets on desktop and mobile; layout persistence,
 manual arrangement, Fit, panel toggles, the selection panel's width (drag,
-keys, bounds, persistence), connection/profile actions, and the
+keys, bounds, persistence), connection/profile actions, the ordered bands'
+status lanes (their order, labels and colours, each card in its lane, the same
+grouping on the 3D floors, a model without a status, dragging, and framing
+after a layout, a resize and Fit), and the
 focus view (entry by id and from a selection, depth and direction, drill-down,
 the breadcrumb trail, refresh, clear, and a missing record). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.
