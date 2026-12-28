@@ -252,6 +252,8 @@ test.describe("flight-deck Visual Design Space", () => {
       for (const mode of ["Data", "Schema"]) {
         await page.getByRole("tab", { name: mode, exact: true }).click();
         await renderedGraph(page);
+        // The canvas answers the new window size once it has held still, not at once.
+        await sizeAtRest(page.locator(".graph-canvas"));
         const framing = await page.locator(".graph-canvas").evaluate((element) => {
           const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
           const bounds = cy.elements().renderedBoundingBox();
@@ -2323,7 +2325,7 @@ test.describe("flight-deck focus from every view", () => {
     __flightDeck3d: {
       camera(): { position: Vec };
       controls(): { target: Vec };
-      graphData(): { nodes: (Vec & { id: string; render: { id: string; anchorId?: string; model: string } })[] };
+      graphData(): { nodes: (Vec & { id: string; render: { id: string; anchorId?: string; model: string; label: string } })[] };
       graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number };
     };
     __flightDeck3dSelectionRing?: { visible: boolean };
@@ -2800,9 +2802,46 @@ test.describe("flight-deck focus from every view", () => {
       return graph.graphData().nodes.map((node) => {
         const screen = graph.graph2ScreenCoords(node.x, node.y, node.z);
         return { id: node.id, model: node.render.model, record: node.render.anchorId ?? node.render.id, x: rect.left + screen.x, y: rect.top + screen.y,
+          // What the status line says when the scene finds this record under the pointer.
+          hover: `${node.render.model}: ${node.render.label}`,
           off: Math.hypot(screen.x - rect.width / 2, screen.y - rect.height / 2) };
       }).sort((a, b) => a.off - b.off);
     });
+  }
+  type Record3d = Awaited<ReturnType<typeof recordsOnScreen3d>>[number];
+
+  // Moves the pointer to where a record is drawn and says whether the scene finds that record
+  // there. Another record can stand in front of it, and free-floating records drift, so where
+  // a record is drawn does not settle what a click there lands on: the scene's own answer does.
+  async function pointerIsOn3d(page: Page, record: Record3d): Promise<boolean> {
+    const canvas = page.getByTestId("graph-3d");
+    // Off the record first, so the answer read is for this move and not a previous one.
+    const box = (await canvas.boundingBox())!;
+    await page.mouse.move(box.x + 3, box.y + box.height - 3);
+    await page.mouse.move(record.x, record.y);
+    await pointerResolved(canvas);
+    return await page.locator(".hover-preview").count() === 1 && await page.locator(".hover-preview").textContent() === record.hover;
+  }
+
+  // The first of the given records that the pointer can be put on, with the pointer left on it.
+  async function pointAtFirst3d(page: Page, records: Record3d[]): Promise<Record3d> {
+    await cameraAtRest(page.getByTestId("graph-3d"));
+    for (const record of records) {
+      if (await pointerIsOn3d(page, record)) return record;
+    }
+    throw new Error("no record of the 3D scene could be put under the pointer");
+  }
+
+  // Puts the pointer on one record, reading afresh where it is drawn until the scene agrees.
+  async function pointAt3d(page: Page, id: string): Promise<Record3d> {
+    let found: Record3d | undefined;
+    await expect(async () => {
+      await cameraAtRest(page.getByTestId("graph-3d"));
+      const record = (await recordsOnScreen3d(page)).find((entry) => entry.id === id)!;
+      expect(await pointerIsOn3d(page, record)).toBe(true);
+      found = record;
+    }).toPass({ timeout: LAYOUT_TIMEOUT_MS });
+    return found!;
   }
 
   // Selects a record with one click, lets the camera fly to it, then focuses on it with a
@@ -2813,20 +2852,20 @@ test.describe("flight-deck focus from every view", () => {
     const canvas = page.getByTestId("graph-3d");
     await layoutSettled3d(page);
     await cameraAtRest(canvas);
-    const [nearest] = await recordsOnScreen3d(page);
-    await page.mouse.move(nearest.x, nearest.y);
-    await pointerResolved(canvas);
+    // The record nearest the middle that nothing stands in front of.
+    const nearest = await pointAtFirst3d(page, await recordsOnScreen3d(page));
     await page.mouse.click(nearest.x, nearest.y);
-    await expect(canvas).toHaveAttribute("data-selected-node", /.+/);
+    await expect(canvas).toHaveAttribute("data-selected-node", nearest.id);
     await mark3d(page);
     const before = await state3d(page);
-    const selected = (await recordsOnScreen3d(page)).find((entry) => entry.id === before.selected)!;
+    expect(before.selected).toBe(nearest.id);
     expect(before.ring).toBe(true);
+    // The camera has flown to it, and it may have drifted: the pointer goes back on it, as the
+    // scene sees it, before the double-click.
+    const selected = await pointAt3d(page, nearest.id);
     const heading = fixtureSnapshot.nodes.find((node) => node.id === selected.record)!.label;
     await expect(selectionPanel(page).getByRole("heading", { name: heading })).toBeVisible();
 
-    await page.mouse.move(selected.x, selected.y);
-    await pointerResolved(canvas);
     await page.mouse.dblclick(selected.x, selected.y);
     await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `${selected.model}:${selected.record}`);
     await expect(canvas).toBeHidden();
@@ -2866,10 +2905,9 @@ test.describe("flight-deck focus from every view", () => {
     // the second click, in the same place, no longer lands on it.
     const records = await recordsOnScreen3d(page);
     const rect = (await canvas.boundingBox())!;
-    const far = [...records].reverse().find((entry) => entry.x > rect.x + 40 && entry.x < rect.x + rect.width - 40 && entry.y > rect.y + 120 && entry.y < rect.y + rect.height - 60)!;
-    expect(far.off).toBeGreaterThan(60);
-    await page.mouse.move(far.x, far.y);
-    await pointerResolved(canvas);
+    // The furthest such record that nothing stands in front of, with the pointer on it.
+    const far = await pointAtFirst3d(page, [...records].reverse().filter((entry) =>
+      entry.off > 60 && entry.x > rect.x + 40 && entry.x < rect.x + rect.width - 40 && entry.y > rect.y + 120 && entry.y < rect.y + rect.height - 60));
     await page.mouse.dblclick(far.x, far.y);
     await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `${far.model}:${far.record}`);
     await leaveFocus(page, "button");
@@ -3343,9 +3381,7 @@ test.describe("flight-deck focus from every view", () => {
       const canvas = page.getByTestId("graph-3d");
       await cameraAtRest(canvas);
       await mark3d(page);
-      const [nearest] = await recordsOnScreen3d(page);
-      await page.mouse.move(nearest.x, nearest.y);
-      await pointerResolved(canvas);
+      const nearest = await pointAtFirst3d(page, await recordsOnScreen3d(page));
       await page.mouse.dblclick(nearest.x, nearest.y);
       await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `schema:${nearest.model}`);
       await expect(page.getByRole("navigation", { name: "Focus path" }).locator("[aria-current=location]")).toHaveText(`Schema focus: ${nearest.model}`);
