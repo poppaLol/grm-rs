@@ -37,12 +37,21 @@ interface Graph3DCanvasProps {
   selection?: GraphSelection | null;
   /** When set, double-clicking a record opens the focus view on it. */
   onFocusRecord?: (model: string, id: string) => void;
+  /**
+   * Kept as it is, out of sight and not drawn, while the focus view stands in front of it: the
+   * layout, the camera and the selected record are all there when the focus is cleared.
+   */
+  parked?: boolean;
 }
 
 type ForceNode = Graph3DNode & { x?: number; y?: number; z?: number; vx?: number; vy?: number; vz?: number; fx?: number; fy?: number; fz?: number };
 /** arch: drawn as an arch over the boxes (ordered bands), with its own arrowhead. */
 type ForceLink = Graph3DLink & { arch?: boolean };
 type Graph = ForceGraph3DInstance<ForceNode, ForceLink>;
+/** Where a camera move ends: where the camera stands and what it looks at. */
+type CameraPlace = { position: Point3; target: Point3 };
+/** A click on a record: where and when, and where it sent the camera. */
+type RecordClick = { node: ForceNode; time: number; x: number; y: number; flight: CameraPlace };
 
 const BACKGROUND = "#0a0d0e";
 const SELECTED_EMISSIVE = new THREE.Color("#ffb000");
@@ -70,8 +79,10 @@ const FLY_TO_NODE_PX = 16;
 const FREE_GRAVITY = 0.02;
 // Link hit radius as a fraction of camera distance: roughly 5 screen pixels at any zoom.
 const LINK_PICK_RATIO = 0.0045;
-// Two clicks on a record within this long open the focus view on it.
+// Two clicks within this long, and this many CSS pixels of each other, are a double-click on the
+// record the first one landed on, and open the focus view on it.
 const DOUBLE_CLICK_MS = 450;
+const DOUBLE_CLICK_PX = 6;
 // Schema nodes start from the data floor plan, shrunk to schema link lengths.
 const SCHEMA_SEED_SCALE = 0.35;
 
@@ -108,7 +119,8 @@ export default function Graph3DCanvas({
   onOpenDetails,
   onDimensionChange,
   selection = null,
-  onFocusRecord
+  onFocusRecord,
+  parked = false
 }: Graph3DCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Graph | null>(null);
@@ -121,7 +133,10 @@ export default function Graph3DCanvas({
   const selectedLinkRef = useRef<string | null>(null);
   const callbacksRef = useRef({ onSelect, onHover, onFocusRecord });
   callbacksRef.current = { onSelect, onHover, onFocusRecord };
-  const lastClickRef = useRef<{ id: string; time: number } | null>(null);
+  // The click just made, when it landed on a record, and the one before it: the two halves of
+  // a double-click.
+  const lastClickRef = useRef<RecordClick | null>(null);
+  const earlierClickRef = useRef<RecordClick | null>(null);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   // Set by the scene effect: marks a record or link as selected without reporting it back.
@@ -224,16 +239,8 @@ export default function Graph3DCanvas({
         element.style.cursor = link?.render ? "pointer" : "";
         callbacksRef.current.onHover(link?.render ? `${link.render.model}: ${link.render.label}` : null);
       })
-      .onNodeClick((node) => {
-        const now = performance.now();
-        const last = lastClickRef.current;
-        lastClickRef.current = { id: node.id, time: now };
-        // Schema cards are models, not records: there is nothing to focus on.
-        if (last && last.id === node.id && now - last.time < DOUBLE_CLICK_MS && node.render.kind !== "schema-model" && callbacksRef.current.onFocusRecord) {
-          lastClickRef.current = null;
-          callbacksRef.current.onFocusRecord(node.render.model, entityIdOfNode(node));
-          return;
-        }
+      .onNodeClick((node, event) => {
+        if (focusOnSecondClick(event)) return;
         setSelectedLink(null);
         setSelected(node);
         callbacksRef.current.onSelect({
@@ -243,9 +250,13 @@ export default function Graph3DCanvas({
           model: node.render.model,
           props: node.render.props
         });
-        flyTo(graph, node, element);
+        const flight = flyTo(graph, node, element);
+        // Schema cards are models, not records: there is nothing to focus on.
+        noteClick(node.render.kind !== "schema-model" ? { node, time: performance.now(), x: event.clientX, y: event.clientY, flight } : null);
       })
-      .onLinkClick((link) => {
+      .onLinkClick((link, event) => {
+        if (focusOnSecondClick(event)) return;
+        noteClick(null);
         if (!link.render) return;
         setSelected(null);
         setSelectedLink(link.id);
@@ -257,11 +268,52 @@ export default function Graph3DCanvas({
           props: link.render.props
         });
       })
-      .onBackgroundClick(() => {
+      .onBackgroundClick((event) => {
+        if (focusOnSecondClick(event)) return;
+        noteClick(null);
         setSelected(null);
         setSelectedLink(null);
         callbacksRef.current.onSelect(null);
       });
+
+    // The first click of a double-click selects the record and starts flying the camera to it,
+    // so by the second click the record has usually moved from under the pointer. The second
+    // click is therefore known by where and when it lands, not by what it lands on: it opens
+    // the focus view on the record the first click selected, and selects nothing else.
+    const noteClick = (click: RecordClick | null) => {
+      earlierClickRef.current = lastClickRef.current;
+      lastClickRef.current = click;
+    };
+    const near = (event: MouseEvent, click: RecordClick) => Math.hypot(event.clientX - click.x, event.clientY - click.y) <= DOUBLE_CLICK_PX;
+    const focusOnClicked = (click: RecordClick) => {
+      lastClickRef.current = null;
+      earlierClickRef.current = null;
+      // Pressing the pointer stops a camera flight where it is, which would leave the scene
+      // turned part of the way. Finish the first click's flight at once, so the view the focus
+      // returns to is at rest on the record.
+      graph.cameraPosition(click.flight.position, click.flight.target, 0);
+      callbacksRef.current.onFocusRecord?.(click.node.render.model, entityIdOfNode(click.node));
+    };
+    const focusOnSecondClick = (event: MouseEvent): boolean => {
+      const first = lastClickRef.current;
+      if (!first || !callbacksRef.current.onFocusRecord) return false;
+      if (performance.now() - first.time >= DOUBLE_CLICK_MS || !near(event, first)) return false;
+      focusOnClicked(first);
+      return true;
+    };
+    // The browser has the last word on what a double-click is: a second click that came too
+    // late to be taken for one above (a long system double-click time, or a page busy drawing)
+    // was handled as a click of its own, on whatever was under it by then. Put the selection
+    // back on the record the first click chose, and focus on that.
+    const onDoubleClick = (event: MouseEvent) => {
+      const first = earlierClickRef.current;
+      if (!first || !callbacksRef.current.onFocusRecord || !near(event, first)) return;
+      setSelectedLink(null);
+      setSelected(first.node);
+      callbacksRef.current.onSelect({ kind: "node", id: entityIdOfNode(first.node), label: first.node.render.label, model: first.node.render.model, props: first.node.render.props });
+      focusOnClicked(first);
+    };
+    element.addEventListener("dblclick", onDoubleClick);
 
     const setSelected = (node: ForceNode | null) => {
       const id = node?.id ?? null;
@@ -373,6 +425,7 @@ export default function Graph3DCanvas({
       delete (element as HTMLElement & { __flightDeck3dSelectionRing?: THREE.Sprite }).__flightDeck3dSelectionRing;
       resizeObserver.disconnect();
       element.removeEventListener("pointermove", updateLinkPicking);
+      element.removeEventListener("dblclick", onDoubleClick);
       delete (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d;
       graph._destructor();
       disposeMaterials([...materials.values(), ...extraMaterials.values()]);
@@ -388,6 +441,17 @@ export default function Graph3DCanvas({
       graphRef.current = null;
     };
   }, []);
+
+  // A parked scene stops drawing and simulating, so it costs nothing behind the focus view and
+  // is exactly where it was left on return.
+  const wasParkedRef = useRef(false);
+  useEffect(() => {
+    const graph = graphRef.current;
+    if (!graph || parked === wasParkedRef.current) return;
+    wasParkedRef.current = parked;
+    if (parked) graph.pauseAnimation();
+    else graph.resumeAnimation();
+  }, [parked]);
 
   // Load (or reload) the graph data; fit once the layout settles.
   useEffect(() => {
@@ -528,7 +592,7 @@ export default function Graph3DCanvas({
         {onOpenDetails && <button type="button" className="icon-button" title="Open selection details" aria-label="Open selection details" aria-expanded={false} onClick={onOpenDetails}><PanelRightOpen size={18} aria-hidden="true" /></button>}
       </div>
       <div ref={containerRef} className="graph-canvas graph-canvas-3d" data-testid="graph-3d" />
-      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan</div>
+      <div className="graph-3d-hint" aria-hidden="true">Drag to orbit · scroll to zoom · right-drag to pan{onFocusRecord && graphView === "data" ? " · double-click a record to focus on it" : ""}</div>
       {!snapshot && <div className="empty-state">Load a bounded workspace snapshot.</div>}
       {snapshot && data && data.nodes.length === 0 && <div className="empty-state">No graph items match the current filter.</div>}
       {rendering && (
@@ -1027,7 +1091,7 @@ function boxObjects(
 // viewing angle so the scene does not swing round. Never closer than where the record is
 // FLY_TO_NODE_PX in radius, and never further back than the camera already is: a click
 // focuses, it does not zoom out. Already closer than that, it only re-centres.
-function flyTo(graph: Graph, node: ForceNode, element: HTMLElement) {
+function flyTo(graph: Graph, node: ForceNode, element: HTMLElement): CameraPlace {
   const target = { x: node.x ?? 0, y: node.y ?? 0, z: node.z ?? 0 };
   const camera = graph.camera() as THREE.PerspectiveCamera;
   const pivot = (graph.controls() as { target?: THREE.Vector3 }).target ?? new THREE.Vector3();
@@ -1052,11 +1116,13 @@ function flyTo(graph: Graph, node: ForceNode, element: HTMLElement) {
   const minimum = (node.radius * (element.clientHeight || 1)) / 2 / (tanHalf * FLY_TO_NODE_PX);
   const distance = Math.min(Math.max(needed, minimum), offset.length());
   const back = direction.clone().normalize();
+  const position = { x: target.x + back.x * distance, y: target.y + back.y * distance, z: target.z + back.z * distance };
   graph.cameraPosition(
-    { x: target.x + back.x * distance, y: target.y + back.y * distance, z: target.z + back.z * distance },
+    position,
     target,
     900
   );
+  return { position, target };
 }
 
 // Says on the canvas element that the layout has stopped moving and the fit has started, and

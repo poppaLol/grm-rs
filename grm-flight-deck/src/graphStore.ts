@@ -555,9 +555,13 @@ export function sanitizeConnectionProfile(profile: ConnectionProfile): Connectio
   };
 }
 
-/** True when the Data view is showing the focus view's own result instead of the snapshot. */
+/**
+ * True when a view of the records is showing the focus view's own result instead of the
+ * snapshot: the Data view, or the Design tab's live preview of it.
+ */
 export function focusIsShown(state: Pick<FlightDeckGraphStoreState, "focus" | "activeWorkspacePanel" | "graphView">): boolean {
-  return state.focus !== null && state.activeWorkspacePanel === "query" && state.graphView === "data";
+  if (state.focus === null) return false;
+  return state.activeWorkspacePanel === "design" || (state.activeWorkspacePanel === "query" && state.graphView === "data");
 }
 
 function deriveState(state: FlightDeckGraphStoreState): FlightDeckGraphStoreState {

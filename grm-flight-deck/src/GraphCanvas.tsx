@@ -30,6 +30,11 @@ interface GraphCanvasProps {
   onDimensionChange?: (dimension: RenderDimension) => void;
   /** When set, double-clicking a record opens the focus view on it. */
   onFocusRecord?: (model: string, id: string) => void;
+  /**
+   * Kept as it is, out of sight, while the focus view stands in front of it: the arrangement,
+   * the framing and the selected record are all there when the focus is cleared.
+   */
+  parked?: boolean;
 }
 
 type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
@@ -83,13 +88,24 @@ export function GraphCanvas({
   onLayoutStyleChange,
   onOpenDetails,
   onDimensionChange,
-  onFocusRecord
+  onFocusRecord,
+  parked = false
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   // Read when the double-click happens, so a new callback does not rebuild the graph.
   const onFocusRecordRef = useRef(onFocusRecord);
   onFocusRecordRef.current = onFocusRecord;
+  // A parked canvas ignores resizes (the selection panel opening beside the focus view would
+  // otherwise re-run the layout); it catches up, if its size really changed, when it returns.
+  const parkedRef = useRef(parked);
+  parkedRef.current = parked;
+  const resizeRef = useRef<((returning?: boolean) => void) | null>(null);
+  const wasParkedRef = useRef(parked);
+  useEffect(() => {
+    if (wasParkedRef.current && !parked) resizeRef.current?.(true);
+    wasParkedRef.current = parked;
+  }, [parked]);
   const reticuleRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<Core | null>(null);
   const manualPositionsRef = useRef<{ snapshot: FlightDeckSnapshot; graphView: GraphView; positions: Record<string, cytoscape.Position> } | null>(null);
@@ -133,6 +149,8 @@ export function GraphCanvas({
     let clearTimer = 0;
     let resizeObserver: ResizeObserver | undefined;
     let relayoutTimer: number | undefined;
+    let removeDoubleClick = () => {};
+    let removeWindowResize = () => {};
     setRendering(true);
     const renderStartedAt = window.performance.now();
 
@@ -468,12 +486,58 @@ export function GraphCanvas({
         window.requestAnimationFrame(updateReticule);
       });
 
-      graph.on("dbltap", "node", (event) => {
-        const data = event.target.data();
-        const id = String(data.anchorId ?? data.id);
-        // Schema cards are models, not records: there is nothing to focus on.
-        if (!id.startsWith("schema-node:")) onFocusRecordRef.current?.(data.model, id);
+      // Double-click focuses on a record. Cytoscape reports one when two taps land on the same
+      // record soon enough. That misses when the first click of the pair moved the record: it
+      // selects it, which can open the selection panel, resize the canvas and run the layout
+      // again. So the browser's own double-click is heard as well, and taken to mean the
+      // record the first click landed on, wherever that record is by the second.
+      type Tap = { node: cytoscape.NodeSingular; x: number; y: number };
+      let lastTap: Tap | null = null;
+      let earlierTap: Tap | null = null;
+      let focusedAt = Number.NEGATIVE_INFINITY;
+      const canFocusOn = (node: cytoscape.NodeSingular): boolean => {
+        const data = node.data();
+        // Band lanes and their headers are drawn as nodes but stand for no record. Schema cards
+        // are models, not records: there is nothing to focus on.
+        if (!data.model || String(data.anchorId ?? data.id).startsWith("schema-node:") || !onFocusRecordRef.current) return false;
+        // Both ways of hearing one double-click may fire: act on the first.
+        return window.performance.now() - focusedAt >= 700;
+      };
+      const focusOnTapped = (node: cytoscape.NodeSingular) => {
+        if (!canFocusOn(node)) return;
+        focusedAt = window.performance.now();
+        const data = node.data();
+        onFocusRecordRef.current?.(data.model, String(data.anchorId ?? data.id));
+      };
+      graph.on("tap", (event) => {
+        earlierTap = lastTap;
+        const target = event.target as cytoscape.NodeSingular | Core;
+        // A tap made by code, not by a pointer, has no place on screen.
+        const at = event.renderedPosition as cytoscape.Position | undefined;
+        lastTap = at && target !== graph && (target as cytoscape.NodeSingular).isNode()
+          ? { node: target as cytoscape.NodeSingular, x: at.x, y: at.y }
+          : null;
       });
+      graph.on("dbltap", "node", (event) => {
+        focusOnTapped(event.target as cytoscape.NodeSingular);
+      });
+      const onDoubleClick = (event: MouseEvent) => {
+        const first = earlierTap;
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (!first || !rect || first.node.removed()) return;
+        if (Math.hypot(event.clientX - rect.left - first.x, event.clientY - rect.top - first.y) > 6) return;
+        if (!canFocusOn(first.node)) return;
+        // The second click selected whatever it landed on, or nothing: put the selection back
+        // on the record first, so that is what clearing the focus returns to.
+        graph.elements().unselect();
+        first.node.select();
+        const data = first.node.data();
+        onSelect({ kind: "node", id: data.anchorId ?? data.id, label: data.label, model: data.model, props: data.props ?? {} });
+        focusOnTapped(first.node);
+      };
+      const doubleClickHost = containerRef.current;
+      doubleClickHost.addEventListener("dblclick", onDoubleClick);
+      removeDoubleClick = () => doubleClickHost.removeEventListener("dblclick", onDoubleClick);
 
       graph.on("tap", "edge", (event) => {
         const data = event.target.data();
@@ -530,33 +594,70 @@ export function GraphCanvas({
       }
       let canvasWidth = graph.width();
       let canvasHeight = graph.height();
-      // The canvas follows its box at once, and keeps the graph framed; the layout is only run
-      // again when the size has settled, so dragging a panel edge does not lay out every frame.
-      resizeObserver = new ResizeObserver(() => {
-        if (!cancelled) {
-          graph.resize();
-          if (graph.width() !== canvasWidth || graph.height() !== canvasHeight) {
-            canvasWidth = graph.width();
-            canvasHeight = graph.height();
-            // data-size says when the new size has been dealt with, laid out again or not.
-            const element = graph.container();
-            if (element) element.dataset.size = "settling";
-            window.clearTimeout(relayoutTimer);
-            relayoutTimer = window.setTimeout(() => {
-              if (cancelled) return;
-              if (!manualPositionsRef.current) {
-                runLayout();
-                fitBelowToolbar(graph, toolbarRef.current);
-              }
-              if (element) {
-                element.dataset.size = "settled";
-                element.dataset.sizeGeneration = String(Number(element.dataset.sizeGeneration ?? 0) + 1);
-              }
-            }, RESIZE_RELAYOUT_DELAY_MS);
-          }
+      // A layout that arranges records to the shape of the canvas (a grid, a hierarchy spread
+      // across it) is run again for a new size. Every other layout puts records where their
+      // links and groups say, whatever the canvas: those keep their arrangement, and only the
+      // framing follows the canvas. So opening the selection panel beside a force layout does
+      // not move the records being looked at.
+      const plain = !bandView && !containerMap?.regions.length;
+      const followsCanvas = plain && (layoutMode === "grid" || layoutMode === "hierarchy");
+      // A force layout is spread to the proportions of the canvas it was made for, so it is
+      // made again when the window itself is resized: the whole page is being reshaped then.
+      // A panel opening or its edge being dragged is not that; the records stay put.
+      let windowResized = false;
+      const onWindowResize = () => { windowResized = true; };
+      window.addEventListener("resize", onWindowResize);
+      removeWindowResize = () => window.removeEventListener("resize", onWindowResize);
+      const remade = () => plain && layoutMode === "force" && windowResized;
+      const element = graph.container();
+      const markSettled = () => {
+        if (!element) return;
+        element.dataset.size = "settled";
+        element.dataset.sizeGeneration = String(Number(element.dataset.sizeGeneration ?? 0) + 1);
+      };
+      // Set when a new size was met while parked behind the focus view, where nothing is done
+      // about it: the framing is put right on return.
+      let fitOwed = false;
+      // The canvas follows its box at once, and keeps the graph framed; a layout that follows
+      // the canvas is only run again when the size has settled, so dragging a panel edge does
+      // not lay out every frame.
+      resizeRef.current = (returning = false) => {
+        if (cancelled || parkedRef.current) return;
+        graph.resize();
+        const changed = graph.width() !== canvasWidth || graph.height() !== canvasHeight;
+        if (returning) {
+          // Back from behind the focus view. Nothing is laid out again, so every record is
+          // where it was left; the view is framed again only if the canvas is another size now.
+          if (!changed && !fitOwed) return;
+          canvasWidth = graph.width();
+          canvasHeight = graph.height();
+          fitOwed = false;
+          window.clearTimeout(relayoutTimer);
           if (!manualPositionsRef.current) fitBelowToolbar(graph, toolbarRef.current);
+          markSettled();
+          return;
         }
-      });
+        if (changed) {
+          canvasWidth = graph.width();
+          canvasHeight = graph.height();
+          // data-size says when the new size has been dealt with, laid out again or not.
+          if (element) element.dataset.size = "settling";
+          window.clearTimeout(relayoutTimer);
+          relayoutTimer = window.setTimeout(() => {
+            if (cancelled) return;
+            if (parkedRef.current) {
+              fitOwed = true;
+            } else if (!manualPositionsRef.current) {
+              if (followsCanvas || remade()) runLayout();
+              fitBelowToolbar(graph, toolbarRef.current);
+            }
+            windowResized = false;
+            markSettled();
+          }, RESIZE_RELAYOUT_DELAY_MS);
+        }
+        if (!manualPositionsRef.current) fitBelowToolbar(graph, toolbarRef.current);
+      };
+      resizeObserver = new ResizeObserver(() => resizeRef.current?.());
       resizeObserver.observe(containerRef.current);
     }, RENDER_START_DELAY_MS);
 
@@ -568,6 +669,9 @@ export function GraphCanvas({
       // A relayout that was still waiting is not coming: this canvas is rebuilt at its new size.
       if (containerRef.current?.dataset.size === "settling") containerRef.current.dataset.size = "settled";
       resizeObserver?.disconnect();
+      removeDoubleClick();
+      removeWindowResize();
+      resizeRef.current = null;
       hideNodeReticule(reticuleRef.current);
       graphRef.current?.destroy();
       graphRef.current = null;

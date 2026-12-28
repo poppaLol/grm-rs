@@ -1443,8 +1443,9 @@ test.describe("flight-deck focus view", () => {
     const depthTwo = focusFromSnapshot(fixtureFocusSnapshot, { model: "RoadmapItem", id: "13", depth: 2, incoming: true })!;
     await expect(canvas).toHaveAttribute("data-record-count", String(depthTwo.result.nodes.length));
     expect(depthTwo.result.nodes.some((node) => node.model === "AcceptanceCriterion")).toBe(true);
-    // The 2D graph is replaced, not drawn underneath.
-    await expect(page.locator(".graph-canvas")).toHaveCount(1);
+    // The 2D graph is not drawn underneath: it is kept, out of sight, for when the focus is cleared.
+    await expect(page.locator(".graph-canvas:visible")).toHaveCount(1);
+    await expect(page.locator(".graph-canvas").first()).toBeHidden();
 
     // The focused record is selected, so its fields are in the selection panel.
     const selection = page.getByRole("complementary", { name: "Selection", exact: true });
@@ -2310,6 +2311,606 @@ test.describe("flight-deck status lanes", () => {
     });
     await page.getByRole("button", { name: "Fit", exact: true }).click();
     await expect.poll(async () => { const graph = await bandGraph(page); return graph ? near(graph, framed) : false; }).toBe(true);
+  });
+});
+
+// Focus can be opened from every view of the records, and clearing it shows that view as it
+// was left: the same arrangement, framing and selection, without a rebuild.
+test.describe("flight-deck focus from every view", () => {
+  type Vec = { x: number; y: number; z: number };
+  type Host3d = HTMLElement & {
+    __flightDeck3d: {
+      camera(): { position: Vec };
+      controls(): { target: Vec };
+      graphData(): { nodes: (Vec & { id: string; render: { id: string; anchorId?: string; model: string } })[] };
+      graph2ScreenCoords(x: number, y: number, z: number): { x: number; y: number };
+    };
+    __flightDeck3dSelectionRing?: { visible: boolean };
+  };
+
+  test.describe.configure({ timeout: TEST_3D_TIMEOUT_MS });
+
+  test.beforeEach(async ({ page }) => {
+    collectUnexpectedBrowserErrors(page);
+    await page.goto("/");
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
+  });
+
+  test.afterEach(async ({ page }) => {
+    expect(pageErrors.get(page) ?? []).toEqual([]);
+  });
+
+  const selectionPanel = (page: Page) => page.getByRole("complementary", { name: "Selection", exact: true });
+  const focusCanvas = (page: Page) => page.getByTestId("focus-3d");
+  // The view the focus was opened from: the first canvas, in front of or behind the focus view.
+  const canvas2d = (page: Page) => page.locator(".graph-canvas").first();
+
+  // Where every record is, how the canvas is framed and what is selected in it.
+  async function arrangement2d(page: Page) {
+    const read = () => canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg?: { cy?: Core } })._cyreg?.cy;
+      if (!cy || cy.destroyed() || document.querySelector(".rendering-overlay")) return null;
+      const round = (value: number) => Math.round(value * 1000) / 1000;
+      return JSON.stringify({
+        zoom: round(cy.zoom()),
+        pan: { x: round(cy.pan().x), y: round(cy.pan().y) },
+        selected: cy.$(":selected").map((item) => item.id()),
+        positions: cy.nodes().map((node) => [node.id(), round(node.position().x), round(node.position().y)])
+      });
+    });
+    // Selecting a record opens the selection panel, which resizes the canvas and can run the
+    // layout again: wait until two readings in a row agree.
+    let last: string | null = null;
+    await expect.poll(async () => {
+      const now = await read();
+      const stable = now !== null && now === last;
+      last = now;
+      return stable;
+    }, { timeout: LAYOUT_TIMEOUT_MS }).toBe(true);
+    return JSON.parse(last!) as { zoom: number; pan: { x: number; y: number }; selected: string[]; positions: [string, number, number][] };
+  }
+
+  // The middle of a drawn node, when nothing else is drawn or laid over it there.
+  async function findNode2d(page: Page, ids: string[]) {
+    return canvas2d(page).evaluate((element, candidates) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core & { renderer(): { findNearestElement(x: number, y: number, interactive: boolean, touch: boolean): { id(): string } | undefined } } } })._cyreg.cy;
+      const rect = element.getBoundingClientRect();
+      for (const id of candidates) {
+        const node = cy.getElementById(id);
+        if (node.empty()) continue;
+        const at = node.renderedPosition();
+        const point = { id, x: rect.left + at.x, y: rect.top + at.y };
+        const top = document.elementFromPoint(point.x, point.y);
+        if (!top || !element.contains(top)) continue;
+        if (cy.renderer().findNearestElement(node.position().x, node.position().y, true, false)?.id() === id) return point;
+      }
+      return null;
+    }, ids);
+  }
+
+  async function pointOfNode2d(page: Page, ids: string[]) {
+    const found = await findNode2d(page, ids);
+    expect(found, `one of ${ids.join(", ")} can be clicked`).not.toBeNull();
+    return found!;
+  }
+
+  const labelOf = (id: string) => fixtureSnapshot.nodes.find((node) => node.id === id.replace("visual-container:", ""))!.label;
+
+  // Selects one of the given records with a real click, and returns the one selected. The
+  // first selection opens the selection panel, which resizes the canvas and can lay it out
+  // again, so the record is chosen (and clicked) once that has happened: it is then known to
+  // be in the clear, away from the toolbar.
+  async function selectNode2d(page: Page, ids: string[]) {
+    const first = await pointOfNode2d(page, ids);
+    await page.mouse.click(first.x, first.y);
+    await expect(selectionPanel(page)).toBeVisible();
+    await arrangement2d(page);
+    // Still in the clear: it is selected. (A second click on it would be a double-click.)
+    if (await findNode2d(page, [first.id])) return first.id;
+    const point = await pointOfNode2d(page, ids.filter((id) => id !== first.id));
+    await page.mouse.click(point.x, point.y);
+    await expect(selectionPanel(page).getByRole("heading", { name: labelOf(point.id) })).toBeVisible();
+    await arrangement2d(page);
+    return point.id;
+  }
+
+  async function doubleClickNode2d(page: Page, id: string) {
+    const point = await pointOfNode2d(page, [id]);
+    await page.mouse.dblclick(point.x, point.y);
+  }
+
+  const LEAVE = ["button", "escape", "crumb"] as const;
+  async function leaveFocus(page: Page, how: (typeof LEAVE)[number]) {
+    if (how === "button") await page.getByRole("button", { name: "Clear focus" }).click();
+    else if (how === "escape") await page.keyboard.press("Escape");
+    else await page.getByRole("navigation", { name: "Focus path" }).getByRole("button", { name: "All records" }).click();
+    await expect(focusCanvas(page)).toHaveCount(0);
+  }
+
+  // Opens the focus view on a selected record, checks the view behind it is kept, and leaves.
+  async function roundTrip2d(page: Page, options: { record: string; root: string; enter: "double-click" | "panel"; leave: (typeof LEAVE)[number]; heading: string }) {
+    await expect(selectionPanel(page).getByRole("heading", { name: options.heading })).toBeVisible();
+    const before = await arrangement2d(page);
+    expect(before.selected).toEqual([options.record]);
+    if (options.enter === "double-click") await doubleClickNode2d(page, options.record);
+    else await selectionPanel(page).getByRole("button", { name: "Focus on this record" }).click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", options.root);
+    // The view is still there, behind the focus view: out of sight and out of reach.
+    await expect(page.locator(".graph-stage-layer.parked")).toHaveCount(1);
+    await expect(canvas2d(page)).toBeHidden();
+    await expect(page.locator(".graph-stage-layer.parked")).toHaveAttribute("inert", "");
+    await leaveFocus(page, options.leave);
+    await expect(canvas2d(page)).toBeVisible();
+    expect(await arrangement2d(page)).toEqual(before);
+    await expect(selectionPanel(page).getByRole("heading", { name: options.heading })).toBeVisible();
+    await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "1");
+  }
+
+  test("2D edge network: a double-click focuses even when the first click moves the record", async ({ page }) => {
+    // With nothing selected, the first click of a double-click opens the selection panel, the
+    // canvas narrows and the force layout runs again: the record is no longer under the
+    // pointer for the second click. It is still the record that is focused on.
+    await renderedGraph(page);
+    await expect(selectionPanel(page)).toHaveCount(0);
+    const point = await pointOfNode2d(page, ["14", "13", "15", "16", "17"]);
+    await page.mouse.dblclick(point.x, point.y);
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `RoadmapItem:${point.id}`);
+    await leaveFocus(page, "button");
+    // Back in the graph, on that record: selected in the panel and marked on the canvas.
+    await expect(selectionPanel(page).getByRole("heading", { name: labelOf(point.id) })).toBeVisible();
+    expect((await arrangement2d(page)).selected).toEqual([point.id]);
+    await expect(page.locator(".selection-reticule")).toHaveCSS("opacity", "1");
+  });
+
+  test("2D edge network: every layout style returns as it was, with moved records and framing", async ({ page }) => {
+    const layout = page.getByRole("combobox", { name: "Layout", exact: true });
+    const styles = ["force", "groups", "hierarchy", "circle", "grid"];
+    for (const [index, style] of styles.entries()) {
+      await test.step(style, async () => {
+        await layout.selectOption(style);
+        await expect(layout).toHaveValue(style);
+        await renderedGraph(page);
+        const record = await selectNode2d(page, ["14", "13", "15", "16", "17"]);
+        const heading = labelOf(record);
+        if (style === "force") {
+          // Move a record by hand (towards the middle, to stay clear of the toolbar), then zoom
+          // and pan: all of it must still be there afterwards.
+          const point = await pointOfNode2d(page, [record]);
+          const box = (await canvas2d(page).boundingBox())!;
+          const towards = { x: Math.sign(box.x + box.width / 2 - point.x) || 1, y: Math.sign(box.y + box.height / 2 - point.y) || 1 };
+          await page.mouse.move(point.x, point.y);
+          await page.mouse.down();
+          await page.mouse.move(point.x + towards.x * 46, point.y + towards.y * 28, { steps: 10 });
+          await page.mouse.up();
+          await expect(page.getByLabel("Arrangement moved", { exact: true })).toHaveText("*");
+          await canvas2d(page).evaluate((element, [id, towards]) => {
+            const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+            cy.zoom({ level: cy.zoom() * 1.15, renderedPosition: cy.getElementById(id).renderedPosition() });
+            cy.panBy({ x: towards.x * 14, y: towards.y * 9 });
+          }, [record, towards] as const);
+        }
+        await roundTrip2d(page, {
+          record,
+          root: `RoadmapItem:${record}`,
+          enter: index % 2 === 0 ? "double-click" : "panel",
+          leave: LEAVE[index % LEAVE.length],
+          heading
+        });
+        if (style === "force") await expect(page.getByLabel("Arrangement moved", { exact: true })).toHaveText("*");
+        // Deselect, so the next style starts with the selection panel closed.
+        await canvas2d(page).evaluate((element) => {
+          const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+          cy.elements().unselect();
+          cy.emit("tap");
+        });
+        await expect(selectionPanel(page)).toHaveCount(0);
+      });
+    }
+  });
+
+  test("2D container map: a collapsed region focuses on its source record, an open one on a member", async ({ page }) => {
+    await openDesignMode(page);
+    const containers = designSpace(page).getByRole("region", { name: "Containers" });
+    await containers.getByLabel("Containment source").selectOption("HAS_WORK_SLICE");
+    await containers.getByLabel("Collapse affordance").selectOption("collapsed");
+    await designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Container/map" }).click();
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect(page.locator(".container-map-summary")).toContainText("5 regions / 5 collapsed");
+    await renderedGraph(page);
+
+    // A collapsed region stands for its source record: selecting it opens that record, and so
+    // does focusing on it.
+    const region = await selectNode2d(page, ["13", "14", "15", "16", "17"].map((id) => `visual-container:${id}`));
+    await roundTrip2d(page, { record: region, root: `RoadmapItem:${region.replace("visual-container:", "")}`, enter: "double-click", leave: "button", heading: labelOf(region) });
+    await expect(page.locator(".container-map-summary")).toContainText("5 regions / 5 collapsed");
+
+    // Open regions: a member is a record like any other.
+    await page.getByRole("tab", { name: "Design", exact: true }).click();
+    await containers.getByLabel("Containment source").selectOption("HAS_WORK_SLICE");
+    await containers.getByLabel("Collapse affordance").selectOption("expanded");
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect(page.locator(".container-map-summary")).toContainText("5 regions / 0 collapsed");
+    await renderedGraph(page);
+    const member = await selectNode2d(page, ["568", "571", "575", "579", "583", "566", "570"]);
+    await roundTrip2d(page, { record: member, root: `WorkSlice:${member}`, enter: "double-click", leave: "escape", heading: labelOf(member) });
+  });
+
+  test("2D ordered bands: a banded record focuses, a band's own lane does not", async ({ page }) => {
+    await openDesignMode(page);
+    await designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Ordered bands" }).click();
+    const bands = designSpace(page).getByRole("region", { name: "Ordered Bands" });
+    await bands.getByLabel("Band model").selectOption("WorkSlice");
+    await bands.getByLabel("Order bands by").selectOption("readiness");
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await expect(page.locator(".container-map-summary")).toContainText("by readiness");
+    await renderedGraph(page);
+
+    // Lanes and their headers are drawn as nodes, but they are not records.
+    await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.nodes().filter((node) => !node.data("model")).forEach((node) => { node.emit("dbltap"); });
+    });
+    const record = await selectNode2d(page, ["568", "571", "575", "579", "583"]);
+    const heading = labelOf(record);
+    await expect(focusCanvas(page)).toHaveCount(0);
+    await roundTrip2d(page, { record, root: `WorkSlice:${record}`, enter: "double-click", leave: "crumb", heading });
+    await expect(page.locator(".container-map-summary")).toContainText("by readiness");
+  });
+
+  test("Design preview: focus opens in the preview and returns to it", async ({ page }) => {
+    await openDesignMode(page);
+    await renderedGraph(page);
+    const preview = page.locator(".design-preview");
+    const record = await selectNode2d(page, ["14", "13", "15", "16", "17"]);
+    const heading = labelOf(record);
+    await roundTrip2d(page, { record, root: `RoadmapItem:${record}`, enter: "panel", leave: "button", heading });
+    await roundTrip2d(page, { record, root: `RoadmapItem:${record}`, enter: "double-click", leave: "escape", heading });
+    // Throughout, this is the Design tab: its controls stay beside the preview.
+    await doubleClickNode2d(page, record);
+    await expect(preview.getByTestId("focus-3d")).toHaveAttribute("data-focus-root", `RoadmapItem:${record}`);
+    await expect(designSpace(page)).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Design", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(preview.getByRole("complementary", { name: "Selection", exact: true }).getByText("The focus view is on this record.")).toBeVisible();
+    await leaveFocus(page, "button");
+  });
+
+  // What the 3D view looks like from outside: where the camera and every record are, what is
+  // selected, and whether it is still the scene that was marked (a rebuilt view would not be).
+  type State3d = { camera: Vec; target: Vec; nodes: [string, number, number, number][]; selected: string; ring: boolean; marked: boolean };
+  async function state3d(page: Page): Promise<State3d> {
+    const canvas = page.getByTestId("graph-3d");
+    const read = async () => {
+      await cameraAtRest(canvas);
+      return canvas.evaluate((element): State3d => {
+        const host = element as Host3d & { __focusTestMark?: boolean };
+        const graph = host.__flightDeck3d;
+        const vec = (value: Vec) => ({ x: value.x, y: value.y, z: value.z });
+        return {
+          camera: vec(graph.camera().position),
+          target: vec(graph.controls().target),
+          nodes: graph.graphData().nodes.map((node) => [node.id, node.x, node.y, node.z]),
+          selected: element.dataset.selectedNode ?? "",
+          ring: host.__flightDeck3dSelectionRing?.visible ?? false,
+          marked: host.__focusTestMark === true
+        };
+      });
+    };
+    // A click on a record that can be dragged lets the force layout run on for a while, so
+    // records drift: wait until two readings in a row are as good as the same.
+    let last = await read();
+    await expect.poll(async () => {
+      const now = await read();
+      const still = gap3d(now, last) < 0.5;
+      last = now;
+      return still;
+    }, { timeout: LAYOUT_TIMEOUT_MS, intervals: [400] }).toBe(true);
+    return last;
+  }
+
+  // The furthest any record, the camera or its pivot is from where it was.
+  function gap3d(a: State3d, b: State3d): number {
+    const apart = (p: Vec, q: Vec) => Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+    const before = new Map(b.nodes.map(([id, x, y, z]) => [id, { x, y, z }]));
+    return Math.max(apart(a.camera, b.camera), apart(a.target, b.target),
+      ...a.nodes.map(([id, x, y, z]) => before.has(id) ? apart({ x, y, z }, before.get(id)!) : Number.POSITIVE_INFINITY));
+  }
+
+  const mark3d = (page: Page) => page.getByTestId("graph-3d").evaluate((element) => { (element as HTMLElement & { __focusTestMark?: boolean }).__focusTestMark = true; });
+
+  // The records of the 3D scene, nearest the middle of the canvas first, with where each is drawn.
+  async function recordsOnScreen3d(page: Page) {
+    return page.getByTestId("graph-3d").evaluate((element) => {
+      const graph = (element as Host3d).__flightDeck3d;
+      const rect = element.getBoundingClientRect();
+      return graph.graphData().nodes.map((node) => {
+        const screen = graph.graph2ScreenCoords(node.x, node.y, node.z);
+        return { id: node.id, model: node.render.model, record: node.render.anchorId ?? node.render.id, x: rect.left + screen.x, y: rect.top + screen.y,
+          off: Math.hypot(screen.x - rect.width / 2, screen.y - rect.height / 2) };
+      }).sort((a, b) => a.off - b.off);
+    });
+  }
+
+  // Selects a record with one click, lets the camera fly to it, then focuses on it with a
+  // double-click and comes back: it is the same scene, with everything where it was. Records
+  // that can be dragged drift a little whenever one is clicked, so "where it was" allows for
+  // that; pinned records (ordered bands) must not move at all.
+  async function roundTrip3d(page: Page, leave: (typeof LEAVE)[number], tolerance: number) {
+    const canvas = page.getByTestId("graph-3d");
+    await layoutSettled3d(page);
+    await cameraAtRest(canvas);
+    const [nearest] = await recordsOnScreen3d(page);
+    await page.mouse.move(nearest.x, nearest.y);
+    await pointerResolved(canvas);
+    await page.mouse.click(nearest.x, nearest.y);
+    await expect(canvas).toHaveAttribute("data-selected-node", /.+/);
+    await mark3d(page);
+    const before = await state3d(page);
+    const selected = (await recordsOnScreen3d(page)).find((entry) => entry.id === before.selected)!;
+    expect(before.ring).toBe(true);
+    const heading = fixtureSnapshot.nodes.find((node) => node.id === selected.record)!.label;
+    await expect(selectionPanel(page).getByRole("heading", { name: heading })).toBeVisible();
+
+    await page.mouse.move(selected.x, selected.y);
+    await pointerResolved(canvas);
+    await page.mouse.dblclick(selected.x, selected.y);
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `${selected.model}:${selected.record}`);
+    await expect(canvas).toBeHidden();
+    await leaveFocus(page, leave);
+    await expect(canvas).toBeVisible();
+    const after = await state3d(page);
+    expect({ selected: after.selected, ring: after.ring, marked: after.marked }).toEqual({ selected: before.selected, ring: true, marked: true });
+    expect(gap3d(after, before)).toBeLessThanOrEqual(tolerance);
+    await expect(selectionPanel(page).getByRole("heading", { name: heading })).toBeVisible();
+    return selected;
+  }
+
+  // How far a record that can be dragged may drift across a focus and back, in a scene some
+  // hundreds of units across. A view that had been rebuilt would be laid out afresh.
+  const DRIFT_3D = 12;
+  // Free-floating records have no box to hold them, and drift further after a click.
+  const FREE_DRIFT_3D = 60;
+
+  const to3d = async (page: Page) => {
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await layoutSettled3d(page);
+  };
+
+  test("3D force view: a double-click focuses even as the first click flies the camera away", async ({ page }) => {
+    await to3d(page);
+    await layoutRebuilt3d(page, () => page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click());
+    const canvas = page.getByTestId("graph-3d");
+    await cameraAtRest(canvas);
+    await mark3d(page);
+    const settled = await state3d(page);
+
+    // A record well away from the middle: the first click starts the camera flying to it, so
+    // the second click, in the same place, no longer lands on it.
+    const records = await recordsOnScreen3d(page);
+    const rect = (await canvas.boundingBox())!;
+    const far = [...records].reverse().find((entry) => entry.x > rect.x + 40 && entry.x < rect.x + rect.width - 40 && entry.y > rect.y + 120 && entry.y < rect.y + rect.height - 60)!;
+    expect(far.off).toBeGreaterThan(60);
+    await page.mouse.move(far.x, far.y);
+    await pointerResolved(canvas);
+    await page.mouse.dblclick(far.x, far.y);
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `${far.model}:${far.record}`);
+    await leaveFocus(page, "button");
+
+    // Back in the same scene: it was not rebuilt, the record is selected and ringed, and the
+    // camera has finished the flight the first click began, so it pivots on the record. (The
+    // second click of a double-click would otherwise stop that flight part of the way.)
+    const after = await state3d(page);
+    expect({ selected: after.selected, ring: after.ring, marked: after.marked }).toEqual({ selected: far.id, ring: true, marked: true });
+    const flown = after.nodes.find(([id]) => id === far.id)!;
+    // (Stopped part of the way, the pivot would be hundreds of units off, far beyond the record.)
+    expect(Math.hypot(after.target.x - flown[1], after.target.y - flown[2], after.target.z - flown[3])).toBeLessThan(FREE_DRIFT_3D);
+    expect(after.nodes.map(([id]) => id)).toEqual(settled.nodes.map(([id]) => id));
+
+    // And from rest, a focus and back leaves everything where it was.
+    await roundTrip3d(page, "escape", FREE_DRIFT_3D);
+  });
+
+  test("3D model boxes return as they were", async ({ page }) => {
+    await to3d(page);
+    await expect(page.getByTestId("graph-3d")).not.toHaveAttribute("data-box-count", "0");
+    await expect(page.getByLabel("Group boxes by")).toHaveValue("model");
+    await roundTrip3d(page, "button", DRIFT_3D);
+  });
+
+  test("3D workstream boxes with status floors return as they were", async ({ page }) => {
+    await to3d(page);
+    await layoutRebuilt3d(page, async () => {
+      await page.getByLabel("Group boxes by").selectOption("workstream");
+      await page.getByLabel("Floors").selectOption("status");
+    });
+    await roundTrip3d(page, "crumb", DRIFT_3D);
+    await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
+    await expect(page.getByLabel("Floors")).toHaveValue("status");
+  });
+
+  test("3D ordered bands return as they were", async ({ page }) => {
+    await openDesignMode(page);
+    await designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Ordered bands" }).click();
+    const bands = designSpace(page).getByRole("region", { name: "Ordered Bands" });
+    await bands.getByLabel("Band model").selectOption("WorkSlice");
+    await bands.getByLabel("Order bands by").selectOption("readiness");
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await to3d(page);
+    await expect(page.locator(".graph-toolbar .container-map-summary")).toContainText("by readiness");
+    // Banded records are pinned: nothing may move at all.
+    const focused = await roundTrip3d(page, "button", 0.01);
+    expect(focused.model).toBe("WorkSlice");
+    await expect(page.locator(".graph-toolbar .container-map-summary")).toContainText("by readiness");
+  });
+
+  test("a selected link offers to focus on the record at either end", async ({ page }) => {
+    const link = fixtureSnapshot.edges.find((edge) => edge.id === "2")!;
+    await canvas2d(page).evaluate((element, id) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      const edge = cy.edges().filter((item) => String(item.data("sourceId") ?? item.id()) === id);
+      edge.select();
+      edge.emit("tap");
+    }, link.id);
+    const panel = selectionPanel(page);
+    await expect(panel.getByRole("heading", { name: link.model })).toBeVisible();
+    await expect(panel.locator(".kind")).toContainText("edge");
+    const actions = panel.getByRole("group", { name: "Focus view" });
+    await expect(actions.getByRole("button")).toHaveCount(4);
+    const source = actions.getByRole("button", { name: `Focus on source: ${labelOf(link.from)}, links out and in`, exact: true });
+    const target = actions.getByRole("button", { name: `Focus on target: ${labelOf(link.to)}, links out and in`, exact: true });
+    await expect(source).toContainText(labelOf(link.from));
+    await expect(target).toContainText(labelOf(link.to));
+    await expect(actions.getByRole("button", { name: `Out only: focus on source ${labelOf(link.from)}`, exact: true })).toHaveText("Out only");
+    await expect(actions.getByRole("button", { name: `Out only: focus on target ${labelOf(link.to)}`, exact: true })).toHaveText("Out only");
+    const before = await arrangement2d(page);
+    expect(before.selected).toHaveLength(1);
+
+    await target.click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `WorkSlice:${link.to}`);
+    await expect(panel.getByRole("heading", { name: labelOf(link.to) })).toBeVisible();
+    await leaveFocus(page, "button");
+    // Back on the link, which is still selected and still offers both ends.
+    await expect(panel.getByRole("heading", { name: link.model })).toBeVisible();
+    expect(await arrangement2d(page)).toEqual(before);
+
+    await source.click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", `RoadmapItem:${link.from}`);
+    await leaveFocus(page, "escape");
+    await expect(panel.getByRole("heading", { name: link.model })).toBeVisible();
+  });
+
+  test("the direction and depth last used open the next focus, here and after a reload", async ({ page }) => {
+    const select = async (id: string) => {
+      await canvas2d(page).evaluate((element, nodeId) => {
+        const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+        cy.getElementById(nodeId).emit("tap");
+      }, id);
+      await expect(selectionPanel(page).getByRole("heading", { name: fixtureSnapshot.nodes.find((node) => node.id === id)!.label })).toBeVisible();
+    };
+    const depth = page.getByRole("group", { name: "Links out from the focused record" });
+    const direction = page.getByRole("group", { name: "Link directions" });
+    const actions = selectionPanel(page).getByRole("group", { name: "Focus view" });
+
+    // To begin with: links out and in on the main action, links out only beside it.
+    await select("14");
+    await expect(actions.getByRole("button", { name: /^Focus on this record: .*, links out and in$/ })).toContainText("links out and in");
+    await expect(actions.getByRole("button", { name: "Out only: focus on Deliver a secure typed API", exact: true })).toHaveText("Out only");
+    await actions.getByText("Out only", { exact: true }).click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+    await expect(direction.getByRole("button", { name: "Out", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(depth.getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".focus-summary")).toContainText("within 2 links, links out");
+    await expect(page.locator(".focus-summary")).not.toContainText("links out and in");
+    await depth.getByRole("button", { name: "3" }).click();
+    await expect(depth.getByRole("button", { name: "3" })).toHaveAttribute("aria-pressed", "true");
+    await leaveFocus(page, "button");
+
+    // The main action now uses links out only, and the other direction is beside it.
+    await select("15");
+    await expect(actions.getByRole("button", { name: /^Focus on this record: .*, links out only$/ })).toContainText("links out only");
+    await expect(actions.getByRole("button", { name: /^Out \+ in: focus on / })).toHaveText("Out + in");
+    await actions.getByRole("button", { name: /^Focus on this record: .*, links out only$/ }).click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", "RoadmapItem:15");
+    await expect(direction.getByRole("button", { name: "Out", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(depth.getByRole("button", { name: "3" })).toHaveAttribute("aria-pressed", "true");
+    // A direction chosen in the focus view is remembered as well.
+    await direction.getByRole("button", { name: "Out + in" }).click();
+    await expect(direction.getByRole("button", { name: "Out + in" })).toHaveAttribute("aria-pressed", "true");
+    await depth.getByRole("button", { name: "1" }).click();
+    await expect(depth.getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "true");
+    await leaveFocus(page, "button");
+    expect(await page.evaluate(() => window.localStorage.getItem("grm-flight-deck.focus-bounds.v1"))).toBe(JSON.stringify({ depth: 1, incoming: true }));
+
+    await page.reload();
+    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await renderedGraph(page);
+    // Entering by model and id uses them too.
+    const form = page.getByRole("form", { name: "Focus on a record" });
+    await form.getByLabel("Focus model").selectOption("RoadmapItem");
+    await form.getByLabel("Record id").fill("16");
+    await form.getByRole("button", { name: "Focus" }).click();
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", "RoadmapItem:16");
+    await expect(direction.getByRole("button", { name: "Out + in" })).toHaveAttribute("aria-pressed", "true");
+    await expect(depth.getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("focus is reachable from the keyboard, and Escape leaves it except while typing", async ({ page }) => {
+    await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById("14").emit("tap");
+    });
+    const panel = selectionPanel(page);
+    const primary = panel.getByRole("button", { name: "Focus on this record: Deliver a secure typed API, links out and in", exact: true });
+    await expect(primary).toBeVisible();
+    // Tab from the panel's first control reaches the focus actions in order.
+    await panel.getByRole("button", { name: "Collapse selection details" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(primary).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(panel.getByRole("button", { name: "Out only: focus on Deliver a secure typed API", exact: true })).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+
+    // The view behind the focus view cannot be tabbed into.
+    expect(await page.locator(".graph-stage-layer.parked").evaluate((element) => element.matches("[inert]") && element.getAttribute("aria-hidden"))).toBe("true");
+
+    // Escape in a field belongs to the field.
+    await page.getByLabel("Search").focus();
+    await page.keyboard.press("Escape");
+    await expect(focusCanvas(page)).toHaveAttribute("data-focus-root", "RoadmapItem:14");
+    // And the connection dialog keeps it to itself.
+    await page.getByRole("button", { name: "Change connection" }).click();
+    await page.getByRole("dialog", { name: "Connection settings" }).getByRole("button", { name: "Save profile" }).focus();
+    await page.keyboard.press("Escape");
+    await expect(focusCanvas(page)).toHaveCount(1);
+    await page.getByRole("button", { name: "Close connection settings" }).click();
+
+    await page.getByRole("button", { name: "Fit", exact: true }).focus();
+    await page.keyboard.press("Escape");
+    await expect(focusCanvas(page)).toHaveCount(0);
+    await expect(panel.getByRole("heading", { name: "Deliver a secure typed API" })).toBeVisible();
+  });
+
+  test("the focus actions fit the selection panel at 240px, with a wider font", async ({ page }) => {
+    const narrow = async (label: string) => {
+      const panel = selectionPanel(page);
+      await expect(panel).toBeVisible();
+      const fit = await panel.evaluate((element) => {
+        const aside = element as HTMLElement;
+        aside.style.width = "240px";
+        aside.style.boxSizing = "border-box";
+        aside.style.justifySelf = "end";
+        // CI's system font is wider than the one here.
+        aside.style.letterSpacing = "0.08em";
+        const edge = aside.getBoundingClientRect();
+        const padding = Number.parseFloat(getComputedStyle(aside).paddingRight);
+        const buttons = [...aside.querySelectorAll<HTMLElement>(".focus-actions button")].map((button) => {
+          const box = button.getBoundingClientRect();
+          return { text: button.textContent ?? "", left: box.left - edge.left, right: edge.right - box.right, clipped: button.scrollWidth > button.clientWidth + 1 };
+        });
+        return { width: edge.width, overflow: aside.scrollWidth - aside.clientWidth, padding, buttons };
+      });
+      expect(fit.width, label).toBe(240);
+      expect(fit.overflow, `${label}: no sideways scroll`).toBeLessThanOrEqual(0);
+      expect(fit.buttons.length, label).toBeGreaterThan(0);
+      for (const button of fit.buttons) {
+        expect(button.left, `${label}: "${button.text}" inside the left padding`).toBeGreaterThanOrEqual(fit.padding - 1);
+        expect(button.right, `${label}: "${button.text}" inside the right padding`).toBeGreaterThanOrEqual(fit.padding - 1);
+        expect(button.clipped, `${label}: "${button.text}" is not cut off`).toBe(false);
+      }
+    };
+    await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.getElementById("14").emit("tap");
+    });
+    await narrow("a record");
+    await canvas2d(page).evaluate((element) => {
+      const cy = (element as HTMLElement & { _cyreg: { cy: Core } })._cyreg.cy;
+      cy.edges().filter((item) => String(item.data("sourceId") ?? item.id()) === "work:572").emit("tap");
+    });
+    await expect(selectionPanel(page).getByRole("group", { name: "Focus view" }).getByRole("button")).toHaveCount(4);
+    await narrow("a link");
   });
 });
 
