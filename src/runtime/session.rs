@@ -20,6 +20,7 @@ use super::command_input::{
     unknown_model_error,
 };
 use super::format_migration::{MigrationOperator, StorageCounts, WorkspaceCreateOptions};
+use super::name_intern::{intern_labels, intern_name};
 use super::storage_layout::{self, DecodeError, StorageFormat, unsupported_version_error};
 use super::value_typing::{FieldOwner, split_filter_key};
 use super::{DurabilityFormat, DurableOperation};
@@ -2818,7 +2819,7 @@ impl SessionState {
     ) -> Result<RuntimeTraversalPlan> {
         let mut vg = VarGen::default();
         let root_var = vg.fresh();
-        let root_labels = leak_labels(&root_model.label);
+        let root_labels = intern_labels(&root_model.label);
         // Only the filters the engine evaluates as a flat find would go into
         // the anchor. The caller applies every root filter to the rows.
         let root_filters = self
@@ -2826,7 +2827,9 @@ impl SessionState {
             .into_iter()
             .filter(|(_, op, value)| anchor_evaluates_root_filter(*op, value))
             .map(|(key, op, value)| crate::dsl::PropertyFilter {
-                key: leak_string(key),
+                // `key` is a declared field: `parse_model_predicates` refuses
+                // any other name.
+                key: intern_name(&key),
                 op,
                 value,
             })
@@ -2854,10 +2857,8 @@ impl SessionState {
 
             let rel_var = vg.fresh();
             let end_var = vg.fresh();
-            let rel_type = rel_model
-                .as_ref()
-                .map(|model| leak_string(model.rel_type.clone()));
-            let end_labels = leak_labels(&end_model.label);
+            let rel_type = rel_model.as_ref().map(|model| intern_name(&model.rel_type));
+            let end_labels = intern_labels(&end_model.label);
 
             matches.push(MatchClause::Hop(HopMatch {
                 start: current_var,
@@ -6558,15 +6559,6 @@ fn parse_traversal_step(raw: &str) -> Result<SessionTraversalStep> {
         rel_model_name,
         end_model_name,
     })
-}
-
-fn leak_string(value: String) -> &'static str {
-    Box::leak(value.into_boxed_str())
-}
-
-fn leak_labels(label: &str) -> &'static [&'static str] {
-    let leaked_label = leak_string(label.to_string());
-    Box::leak(vec![leaked_label].into_boxed_slice())
 }
 
 fn validate_traversal_step_models(
