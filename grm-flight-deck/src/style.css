@@ -1768,22 +1768,94 @@ button.focus-crumb:hover {
 }
 
 
-.focus-clear,
-.focus-button {
+.focus-clear {
   display: inline-flex;
   gap: 0.35rem;
   align-items: center;
   white-space: nowrap;
 }
 
+/* The view a focus was opened from stays mounted behind the focus view, out of sight and out
+   of reach, at the same size: its arrangement and camera are there when the focus is cleared. */
+.graph-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.graph-stage-layer {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.graph-stage-layer.parked {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Selection panel: one row per record that can be focused on. Everything wraps, so the row
+   fits the panel at its narrowest and with a wider system font. */
+.focus-actions {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.75rem;
+}
+
+.focus-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  /* The other direction keeps its own height beside a main action whose label has wrapped. */
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.focus-button {
+  flex: 1 1 9rem;
+  min-width: 0;
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  text-align: left;
+}
+
+.focus-button svg {
+  flex: none;
+}
+
+.focus-button-text {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.focus-button-record {
+  font-weight: 500;
+}
+
+.focus-button-bounds {
+  color: #a9cddb;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.focus-alt-button {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
 .graph-toolbar .focus-clear {
   min-height: 2.25rem;
   padding: 0 0.6rem;
   font-size: 0.78rem;
-}
-
-.focus-button {
-  margin-top: 0.75rem;
 }
 
 /* In the selection panel the button gives way to the panel's width: at the narrowest setting,
@@ -1799,7 +1871,7 @@ button.focus-crumb:hover {
 }
 
 .focus-here {
-  margin: 0.75rem 0 0;
+  margin: 0;
 }
 
 .focus-notes {

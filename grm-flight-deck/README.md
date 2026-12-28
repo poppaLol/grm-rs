@@ -273,11 +273,53 @@ slice its acceptance criteria, estimates, risks, open questions and the
 decisions that inform it. Nothing in it names a model; the branches come from
 the loaded schema's relationship models and the links themselves.
 
-Open it from the Data tab in any of three ways: select a record and choose
-`Focus on this record` in the selection panel, double-click a record in the 2D
-or 3D graph, or enter a model and record id beside the query controls. The
-view replaces the graph until `Clear focus` (or `All records` in the
-breadcrumb), which returns to the graph and the selection that was there.
+It is a quick way to cut any view of the records down to one record and the
+few things related to it, so it opens the same way from all of them: the Data
+tab in every layout (edge network in each layout style, container map, ordered
+bands), in 2D and in 3D (free, model boxes, workstream boxes, floors, ordered
+bands), and the Design tab's live preview.
+
+- **Selection panel.** Select a record and choose `Focus on this record`. The
+  button says which links it will follow, `links out and in` or `links out
+  only`, and the button beside it (`Out only` or `Out + in`) focuses with the
+  other. The direction and the number of links last used are remembered in the
+  browser (`localStorage`, key `grm-flight-deck.focus-bounds.v1`) and open the
+  next focus, whichever way it is opened.
+- **A link.** A link has no tree of its own, so selecting one offers
+  `Focus on source` and `Focus on target`, each naming the record at that end
+  and each with the other direction beside it. A link from a record to itself
+  offers that record once.
+- **Double-click.** Double-click a record in the 2D or 3D graph. A collapsed
+  container region stands for its source record, as it does when selected. A
+  band's lane or header is not a record and does nothing.
+- **By id.** Enter a model and record id beside the query controls.
+- **Keyboard.** The selection panel's buttons are ordinary buttons, in tab
+  order after the panel's collapse button, and are named after the record
+  (`Focus on this record: <label>, links out and in`). `Escape` leaves the
+  focus view, except while typing in a field or with the connection dialog
+  open; nothing else in the app acts on `Escape`.
+
+The focus view stands in front of the view it was opened from until `Clear
+focus`, `All records` in the breadcrumb, or `Escape`. That view is not rebuilt
+on return: it stays mounted behind the focus view, hidden, inert and (in 3D)
+not drawing, so records moved by hand, the framing, the 3D camera and the
+selection are as they were left. A focus opened in the Design preview is shown
+in the preview, beside the design controls.
+
+Double-click shares the pointer with other gestures, and takes nothing from
+them: the first click still selects the record, as a single click does, a drag
+is not a click, and collapsing a container region is a Design setting, not a
+gesture. What the first click sets off can move the record before the second
+click lands, though. In 2D, selecting a record can open the selection panel,
+which narrows the canvas and runs a force layout again. In 3D the first click
+starts the camera flying to the record, and pressing the pointer again stops a
+flight part of the way. So a double-click always means the record the first
+click landed on, whatever is under the pointer by the second: the second click
+is known by where it lands (within 6 pixels of the first) and when (within
+450 ms in 3D, Cytoscape's own double-tap in 2D, or whenever the browser itself
+reports a double-click). It selects nothing else, and in 3D it finishes the
+flight at once, so the view returned to is at rest on the record that was
+focused.
 
 - **Bounds.** `1`, `2`, `3` choose how many links out from the focused record
   to show; the default is 2 and the most is 3. `Out` follows only links leaving
@@ -367,12 +409,19 @@ Limits, plainly:
   branches are the ones cut.
 - It is read-only. Nothing can be edited from it, and the endpoint has no write
   form.
-- One focus at a time, in 3D only. A browser without WebGL is returned to the
-  graph with a message.
+- One focus at a time, in 3D only, whichever view opened it: moving between
+  the Data and Design tabs carries it along. A browser without WebGL is
+  returned to the graph with a message.
 - The query bar's search and filters apply to the graph, not to the focus
   tree, and executing a query leaves the focus view to show its result.
-- Records in the tree are picked with a pointer. Keyboard users can reach a
-  record by entering its model and id.
+- Records in the graph and in the tree are picked with a pointer. Keyboard
+  users can reach a record by entering its model and id, and then use the
+  selection panel's buttons.
+- Selecting a record re-runs a 2D force layout when the selection panel opens
+  beside it (the canvas changes size); that is the graph's behaviour, not the
+  focus view's. What is restored is the view as it stood when focus was opened.
+- Records in the 3D force layouts drift a little for a few seconds after any
+  click on one, focused or not.
 - In fixture mode the focus walks the fixture snapshot plus a small set of
   subordinate records (acceptance criteria, effort estimates, risks, open
   questions and decisions) that the snapshot itself does not load, much as a
@@ -516,7 +565,10 @@ status lanes (their order, labels and colours, each card in its lane, the same
 grouping on the 3D floors, a model without a status, dragging, and framing
 after a layout, a resize and Fit), and the
 focus view (entry by id and from a selection, depth and direction, drill-down,
-the breadcrumb trail, refresh, clear, and a missing record). Tests
+the breadcrumb trail, refresh, clear, and a missing record; entry from every
+2D and 3D view and the Design preview with the view restored on return, the
+two ends of a link, the remembered direction and depth, the keyboard, and the
+selection panel at its narrowest). Tests
 inspect rendered Cytoscape styles and canvas pixels, not just selected controls.
 Failures retain screenshots and traces; `npx playwright show-report` opens the
 HTML report.

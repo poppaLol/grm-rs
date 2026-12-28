@@ -8,7 +8,7 @@ import {
   focusIsShown,
   useFlightDeckGraphStore
 } from "./graphStore";
-import { FOCUS_DEFAULT_DEPTH } from "./focusTree";
+import { directionLabel, focusTargets, readFocusBounds, sanitizeFocusBounds, writeFocusBounds, type FocusBounds, type FocusTarget } from "./focusEntry";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
 import { SelectionResizeHandle } from "./SelectionResizeHandle";
@@ -558,17 +558,14 @@ function SelectionPanel({
   projection,
   open,
   onOpenChange,
-  onFocus,
-  focusedRecord
+  focus
 }: {
   selected: SelectedGraphItem | null;
   projection: FlightDeckVisualProjection | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** When set, a record can be made the root of the focus view from here. */
-  onFocus?: (model: string, id: string) => void;
-  /** The record the focus view is on now, as "model:id". */
-  focusedRecord?: string;
+  /** When set, what is selected can be made the root of the focus view from here. */
+  focus?: SelectionFocus;
 }) {
   if (!selected || !open) {
     return null;
@@ -601,15 +598,7 @@ function SelectionPanel({
           <PanelRightClose size={18} aria-hidden="true" />
         </button>
       </div>
-      {onFocus && selected.kind === "node" && !selected.id.startsWith("schema-node:") && (
-        focusedRecord === `${selected.model}:${selected.id}` ? (
-          <p className="muted focus-here">The focus view is on this record.</p>
-        ) : (
-          <button type="button" className="focus-button" onClick={() => onFocus(selected.model, selected.id)} title="Show this record and what hangs off it as a tree">
-            <Crosshair size={16} aria-hidden="true" />Focus on this record
-          </button>
-        )
-      )}
+      {focus && <FocusActions focus={focus} />}
       {entries.length > 0 ? (
         <dl className="selection-fields">
           {entries.map(([field, value]) => (
@@ -624,6 +613,66 @@ function SelectionPanel({
       )}
     </aside>
     </>
+  );
+}
+
+/** What the selection panel needs to offer the focus view for what is selected. */
+interface SelectionFocus {
+  /** The selected record, or the record at each end of a selected link. */
+  targets: FocusTarget[];
+  /** The direction last used, which the main action uses again. */
+  incoming: boolean;
+  onFocus: (target: FocusTarget, incoming: boolean) => void;
+  /** The record the focus view is on now, as "model:id". */
+  focused?: string;
+}
+
+const DIRECTION_WORDS = { out: "links out only", both: "links out and in" };
+
+// One row per record that can be focused on: the main action focuses with the direction last
+// used, and the button beside it with the other one.
+function FocusActions({ focus }: { focus: SelectionFocus }) {
+  if (focus.targets.length === 0) return null;
+  return (
+    <div className="focus-actions" role="group" aria-label="Focus view">
+      {focus.targets.map((target) => {
+        if (target.role === "self" && focus.focused === `${target.model}:${target.id}`) {
+          return <p className="muted focus-here" key={target.role}>The focus view is on this record.</p>;
+        }
+        const text = target.role === "self" ? "Focus on this record" : target.role === "from" ? "Focus on source" : "Focus on target";
+        const name = `${text}: ${target.label}`;
+        const words = (incoming: boolean) => incoming ? DIRECTION_WORDS.both : DIRECTION_WORDS.out;
+        // The other direction, named as the focus view's own switch names it.
+        const alternative = focus.incoming ? "Out only" : directionLabel(true);
+        return (
+          <div className="focus-action" key={target.role}>
+            <button
+              type="button"
+              className="focus-button"
+              onClick={() => focus.onFocus(target, focus.incoming)}
+              aria-label={`${name}, ${words(focus.incoming)}`}
+              title={`Show this record and what hangs off it as a tree, following ${words(focus.incoming)}`}
+            >
+              <Crosshair size={16} aria-hidden="true" />
+              <span className="focus-button-text">
+                <span>{text}</span>
+                {target.role !== "self" && <span className="focus-button-record">{target.label}</span>}
+                <span className="focus-button-bounds">{words(focus.incoming)}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="secondary-button focus-alt-button"
+              onClick={() => focus.onFocus(target, !focus.incoming)}
+              aria-label={`${alternative}: focus on ${target.role === "self" ? "" : target.role === "from" ? "source " : "target "}${target.label}`}
+              title={`Focus following ${words(!focus.incoming)} instead`}
+            >
+              {alternative}
+            </button>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1120,6 +1169,8 @@ export function App() {
   const queryControllerRef = useRef<AbortController | null>(null);
   const focusControllerRef = useRef<AbortController | null>(null);
   const [focusEntry, setFocusEntry] = useState({ model: "", id: "" });
+  // The depth and direction last used: a new focus opens the same way, here and after a reload.
+  const [focusBounds, setFocusBounds] = useState<FocusBounds>(() => readFocusBounds(window.localStorage));
   const [schemaPanelOpen, setSchemaPanelOpen] = useState(false);
   const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
   const [connectionBarHidden, setConnectionBarHidden] = useState(() => readHidden(CONNECTION_BAR_HIDDEN_STORAGE_KEY));
@@ -1308,6 +1359,9 @@ export function App() {
     focusControllerRef.current?.abort();
     const controller = new AbortController();
     focusControllerRef.current = controller;
+    const bounds = sanitizeFocusBounds(request);
+    setFocusBounds(bounds);
+    writeFocusBounds(window.localStorage, bounds);
     graphStore.openFocus(request);
     try {
       const response = await fetchFocus(settings, request, controller.signal);
@@ -1321,14 +1375,16 @@ export function App() {
       if (focusControllerRef.current === controller) focusControllerRef.current = null;
     }
   };
-  // A new focus takes the bounds of the one on screen, so drilling down keeps the chosen depth.
-  const focusOn = (model: string, id: string) => void openFocus({
+  // A new focus takes the bounds last used (those of the one on screen, when there is one), so
+  // drilling down keeps the chosen depth. A direction given here is used, and remembered.
+  const focusOn = (model: string, id: string, incoming = focusBounds.incoming) => void openFocus({
     model,
     // As the gateway writes ids back ("+013" is record 13), so the answer matches the request.
     id: id.trim().replace(/^\+/, "").replace(/^(-?)0+(?=\d)/, "$1"),
-    depth: focus?.request.depth ?? FOCUS_DEFAULT_DEPTH,
-    incoming: focus?.request.incoming ?? true
+    depth: focusBounds.depth,
+    incoming
   });
+  const focusOnRecord = (model: string, id: string) => focusOn(model, id);
   const clearFocus = () => {
     focusControllerRef.current?.abort();
     focusControllerRef.current = null;
@@ -1340,9 +1396,34 @@ export function App() {
     graphStore.clearFocus();
     setToast({ message: "The focus view needs 3D, which could not start in this browser.", error: true });
   }, []);
-  const selectionFocusProps = connectionStatus === "connected" && activeWorkspacePanel === "query" && graphView === "data"
-    ? { onFocus: focusOn, focusedRecord: focusShown && focus ? `${focus.request.model}:${focus.request.id}` : undefined }
-    : {};
+  // Every view of the records offers the focus view: the Data tab in any layout, 2D or 3D, and
+  // the Design tab's live preview.
+  const recordsShown = activeWorkspacePanel === "design" || (activeWorkspacePanel === "query" && graphView === "data");
+  const focusOffered = connectionStatus === "connected" && recordsShown;
+  const selectionFocus: SelectionFocus | undefined = focusOffered ? {
+    // A link's ends are looked up among the records on screen.
+    targets: focusTargets(selectedItem, focusShown && focus?.result ? focus.result.result : visibleSnapshot),
+    incoming: focusBounds.incoming,
+    onFocus: (target, incoming) => focusOn(target.model, target.id, incoming),
+    focused: focusShown && focus ? `${focus.request.model}:${focus.request.id}` : undefined
+  } : undefined;
+  const onFocusRecord = focusOffered ? focusOnRecord : undefined;
+
+  // Escape leaves the focus view, as Clear focus does. Nothing else in the app acts on Escape;
+  // it is left alone while typing in a field (where it belongs to the field) and while the
+  // connection dialog is open.
+  useEffect(() => {
+    if (!focusShown) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || connectionDetailsOpen) return;
+      if (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable='true']")) return;
+      focusControllerRef.current?.abort();
+      focusControllerRef.current = null;
+      graphStore.clearFocus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [focusShown, connectionDetailsOpen]);
 
   const selectWorkspaceMode = (mode: "data" | "schema" | "audit" | "design") => {
     if (mode === "audit" || mode === "design") {
@@ -1471,6 +1552,28 @@ export function App() {
       }
     }
   };
+
+  // The focus view stands in front of the view it was opened from, which stays mounted behind
+  // it (see "parked"), so clearing the focus shows that view exactly as it was left.
+  const focusView = focusShown && focus ? (
+    <GraphErrorBoundary key="focus" onError={handleFocusFailure}>
+      <Suspense fallback={<section className="graph-shell" aria-label="Focus view"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading focus view</span></div></section>}>
+        <FocusView3D
+          focus={focus}
+          visualProjection={effectiveVisualProjection}
+          visualBands={projectionOverlay.bands}
+          selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+          onSelect={handleSelect}
+          onHover={setHovered}
+          onFocus={(request) => void openFocus(request)}
+          onClear={clearFocus}
+          onRefresh={() => void openFocus(focus.request, true)}
+          refreshing={focus.status === "loading" && focus.result !== null}
+          onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+        />
+      </Suspense>
+    </GraphErrorBoundary>
+  ) : null;
 
   const profileName = profiles.find((profile) => profile.id === selectedProfileId)?.name ?? "No connection";
   // A hidden query bar can still be narrowing the graph, by a filter or by an executed query
@@ -1746,21 +1849,28 @@ export function App() {
           />
           <div className={`design-preview ${selectionPanelOpen && selectedItem ? "selection-open" : ""}`}>
             <div className="design-preview-heading"><h2>Preview</h2><span>{settings.workspace}</span></div>
-            <GraphCanvas
-              snapshot={visibleSnapshot}
-              graphView="data"
-              onSelect={handleSelect}
-              onHover={setHovered}
-              visualProjection={effectiveVisualProjection}
-              visualLayoutMode={projectionOverlay.layout.mode}
-              visualLayoutStyle={projectionOverlay.layout.style}
-              onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
-              onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
-              visualContainers={projectionOverlay.containers}
-              visualBands={projectionOverlay.bands}
-              {...refreshProps}
-            />
-            {selectedItem && <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} />}
+            <div className="graph-stage">
+              <div className={`graph-stage-layer${focusView ? " parked" : ""}`} inert={focusView !== null} aria-hidden={focusView !== null || undefined}>
+                <GraphCanvas
+                  snapshot={visibleSnapshot}
+                  graphView="data"
+                  onSelect={handleSelect}
+                  onHover={setHovered}
+                  visualProjection={effectiveVisualProjection}
+                  visualLayoutMode={projectionOverlay.layout.mode}
+                  visualLayoutStyle={projectionOverlay.layout.style}
+                  onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
+                  onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
+                  visualContainers={projectionOverlay.containers}
+                  visualBands={projectionOverlay.bands}
+                  {...refreshProps}
+                  onFocusRecord={onFocusRecord}
+                  parked={focusView !== null}
+                />
+              </div>
+              {focusView && <div className="graph-stage-layer">{focusView}</div>}
+            </div>
+            {selectedItem && <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} focus={selectionFocus} />}
           </div>
         </div>
       ) : (
@@ -1941,25 +2051,9 @@ export function App() {
                 </section>
               )}
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
-                {focusShown && focus ? (
-                  <GraphErrorBoundary key="focus" onError={handleFocusFailure}>
-                  <Suspense fallback={<section className="graph-shell" aria-label="Focus view"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading focus view</span></div></section>}>
-                    <FocusView3D
-                      focus={focus}
-                      visualProjection={effectiveVisualProjection}
-                      visualBands={projectionOverlay.bands}
-                      selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
-                      onSelect={handleSelect}
-                      onHover={setHovered}
-                      onFocus={(request) => void openFocus(request)}
-                      onClear={clearFocus}
-                      onRefresh={() => void openFocus(focus.request, true)}
-                      refreshing={focus.status === "loading" && focus.result !== null}
-                      onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
-                    />
-                  </Suspense>
-                  </GraphErrorBoundary>
-                ) : renderDimension === "3d" ? (
+                <div className="graph-stage">
+                  <div className={`graph-stage-layer${focusView ? " parked" : ""}`} inert={focusView !== null} aria-hidden={focusView !== null || undefined}>
+                {renderDimension === "3d" ? (
                   <GraphErrorBoundary key="graph-3d" onError={handle3dFailure}>
                   <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
                     <Graph3DCanvas
@@ -1970,12 +2064,14 @@ export function App() {
                       visualProjection={effectiveVisualProjection}
                       visualLayoutMode={projectionOverlay.layout.mode}
                       visualContainers={projectionOverlay.containers}
-              visualBands={projectionOverlay.bands}
-              {...refreshProps}
+                      visualBands={projectionOverlay.bands}
+                      {...refreshProps}
                       onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                       onDimensionChange={changeRenderDimension}
-                      selection={selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
-                      onFocusRecord={selectionFocusProps.onFocus}
+                      // Behind the focus view the scene keeps the selection it was left with.
+                      selection={focusView && focus ? focus.returnSelection : selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null}
+                      onFocusRecord={onFocusRecord}
+                      parked={focusView !== null}
                     />
                   </Suspense>
                   </GraphErrorBoundary>
@@ -1991,12 +2087,16 @@ export function App() {
                   onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
-              visualBands={projectionOverlay.bands}
-              {...refreshProps}
+                  visualBands={projectionOverlay.bands}
+                  {...refreshProps}
                   onDimensionChange={changeRenderDimension}
-                  onFocusRecord={selectionFocusProps.onFocus}
+                  onFocusRecord={onFocusRecord}
+                  parked={focusView !== null}
                 />
                 )}
+                  </div>
+                  {focusView && <div className="graph-stage-layer">{focusView}</div>}
+                </div>
                 <QueryInsightPanels
                   explainVisible={graphView === "data" && explainVisible}
                   profileVisible={graphView === "data" && profileVisible}
@@ -2013,7 +2113,7 @@ export function App() {
             <EventStreamPanel auditStatus={securityAuditStatus} events={events} />
           )}
         </div>
-        <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} {...selectionFocusProps} />
+        <SelectionPanel selected={selectedItem} projection={effectiveVisualProjection} open={selectionPanelOpen} onOpenChange={setSelectionPanelOpen} focus={selectionFocus} />
       </div>
       )}
       {toast && (

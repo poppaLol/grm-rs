@@ -88,6 +88,7 @@ export default function FocusView3D({
 }: FocusView3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const legendRef = useRef<HTMLUListElement | null>(null);
   const graphRef = useRef<Graph | null>(null);
   const sceneRef = useRef<{ group: THREE.Group; dispose: () => void } | null>(null);
   const outlineRef = useRef<THREE.LineSegments | null>(null);
@@ -251,7 +252,8 @@ export default function FocusView3D({
     const placed = fitCamera(points, VIEW_DIRECTIONS[angleRef.current], camera.fov, width / height, {
       top: Math.min(0.35, (toolbarBottom + 12) / height),
       right: Math.min(0.2, 20 / width),
-      bottom: Math.min(0.25, 44 / height),
+      // The legend wraps onto more lines in a narrow pane.
+      bottom: Math.min(0.25, Math.max(44, (legendRef.current?.offsetHeight ?? 0) + 22) / height),
       left: Math.min(0.2, 20 / width)
     });
     if (placed) {
@@ -379,7 +381,7 @@ export default function FocusView3D({
           {focus.status === "failed" && <p className="warning focus-stale" role="alert">Could not fetch this focus again: {focus.error}. Showing the last result.</p>}
         </div>
       )}
-      <ul className="focus-legend" aria-label="Status colours and line arrows">
+      <ul className="focus-legend" ref={legendRef} aria-label="Status colours and line arrows">
         {FOCUS_STATUSES.map((status) => (
           <li key={status.key}><span className="focus-swatch" style={{ background: status.color }} />{status.label}</li>
         ))}
