@@ -5,6 +5,7 @@ mod cli_output;
 mod command_input;
 mod durability;
 mod format_migration;
+mod name_intern;
 #[cfg(feature = "neo4j")]
 mod neo4j;
 mod ops;

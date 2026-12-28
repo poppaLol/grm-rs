@@ -1,4 +1,5 @@
-//! Fault injection for tests of the workspace lock and workspace creation.
+//! Fault injection for tests of the workspace lock and workspace creation, and
+//! a count for tests of query name interning.
 //!
 //! Not part of the API: nothing outside tests calls these. Each injected fault
 //! is keyed by the workspace path it applies to, so tests running in parallel
@@ -35,6 +36,13 @@ pub fn fail_workspace_create_after(workspace: &Path, stop: FormatMigrationStop) 
 pub fn clear_workspace_faults(workspace: &Path) {
     guard(&LOCK_ERRORS).retain(|(path, _)| path != workspace);
     guard(&CREATE_STOPS).retain(|(path, _)| path != workspace);
+}
+
+/// How many distinct schema names this process has made `'static` copies of
+/// for run-time queries (issue #233). It never falls, and it is shared by
+/// every session in the process.
+pub fn interned_query_name_count() -> usize {
+    super::name_intern::interned_name_count()
 }
 
 fn guard<T>(faults: &Mutex<T>) -> MutexGuard<'_, T> {

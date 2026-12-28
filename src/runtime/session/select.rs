@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     SessionState, SortDirection, anchor_evaluates_root_filter, apply_offset_limit,
-    compare_optional_values, leak_labels, leak_string, matches_predicates, require_eq_predicate,
+    compare_optional_values, intern_labels, intern_name, matches_predicates, require_eq_predicate,
     session_predicate, session_sort_direction, session_traversal_direction,
     stored_node_from_kernel, stored_rel_from_kernel, typed_filters, typed_id_value_to_i64,
 };
@@ -275,13 +275,15 @@ impl SessionState {
         // does go into the anchor. Every filter is applied to the paths.
         let mut matches = vec![MatchClause::Node(NodeMatch {
             var: root_var,
-            labels: leak_labels(&root_model.label),
+            labels: intern_labels(&root_model.label),
             id_filter,
             property_filters: root_filters
                 .iter()
                 .filter(|(_, op, value)| anchor_evaluates_root_filter(*op, value))
                 .map(|(key, op, value)| PropertyFilter {
-                    key: leak_string(key.clone()),
+                    // `key` is a declared field: `typed_filters` refuses any
+                    // other name.
+                    key: intern_name(key),
                     op: *op,
                     value: value.clone(),
                 })
@@ -330,10 +332,10 @@ impl SessionState {
 
             let rel_var = vars.fresh();
             let end_var = vars.fresh();
-            let end_labels = leak_labels(&end_model.label);
+            let end_labels = intern_labels(&end_model.label);
             matches.push(MatchClause::Hop(HopMatch {
                 start: current_var,
-                rel_type: Some(leak_string(rel_model.rel_type.clone())),
+                rel_type: Some(intern_name(&rel_model.rel_type)),
                 rel_var,
                 dir: direction,
                 end: end_var,
