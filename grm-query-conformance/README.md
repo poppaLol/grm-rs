@@ -64,6 +64,56 @@ Rows are compared by `key`. An ordered query is held to its order, except
 that rows the `order` cannot tell apart may come back in any order. An
 unordered query is compared as a set. `src/compare.rs` has the details.
 
+## Select
+
+`select` is the typed request that returns rows of several columns (ADR 0017
+step 1). It has the same kit beside the find one, under `src/select/`: a
+neutral query form (`query.rs`), an independent evaluator (`evaluator.rs`), a
+generated corpus of about 850 cases (`corpus.rs`), a judge (`compare.rs`) and
+a checked-in answers file, `expected/select_answers.json`.
+`tests/select_evaluator_rules.rs` checks the evaluator against answers worked
+out by hand, and `tests/select_conformance.rs` runs the corpus.
+
+The rules the select evaluator encodes:
+
+Order of operations: enumerate every path, filter whole paths (the root's
+filters and every step's edge and end filters), stable sort the paths,
+project each to a row, drop repeated rows when `distinct` is set, then offset,
+then limit.
+
+- One row per path. Nothing is deduplicated unless `distinct` is set.
+- A field a record does not hold is a null cell.
+- Nulls sort last ascending and first descending, as a find sorts records
+  that lack the order field.
+- The root is `root`; step *n* has the edge `edge<n>` and the end `end<n>`;
+  `edge` and `end` are the last step. A position may also have an alias,
+  which may not be a default name or be used twice.
+- A column or an order term names a declared field, the record's id (`id` or
+  the model's id field), or for an edge `from` and `to`. A declared field
+  wins over those names.
+- An order term is a column of the result or a field of any position. With
+  `distinct` it must be fixed by the row: a column, or a field of a position
+  whose whole node or edge is a column.
+- The filter rules, `both` and self-loops are the find evaluator's.
+
+Rows are compared as a bag, not a set: a row a select returns three times
+must come back three times. An id means nothing outside its backend, so an id
+cell is compared as the `key` of the record it identifies, and ids are taken
+to ascend in the order the graph lists its records, which is the order they
+are created in.
+
+The engine suites are `select` (engine against evaluator), `select-pages`
+(pages laid end to end are the unpaged result) and `select-find` (a distinct
+select of one whole node or edge returns the records the find returns).
+
+**The other surfaces do not run select cases yet**, because the service, the
+CLI, the gateway, MCP and Python cannot send a select. That is decided in one
+place: `SELECT_ON_SURFACES` in `src/surface.rs`. Select cases are in their own
+corpus and their own answers file, which no surface suite reads, so nothing
+needs a known-failure entry or a not-expressible entry meanwhile. When a
+surface gains select, set the switch to `true` and have its suite run
+`select_cases_for_surfaces`.
+
 ## Add a case
 
 Cases are generated, not listed. In `corpus()` in `src/corpus.rs`, push a
@@ -74,6 +124,10 @@ expected files and review the diff:
 GRM_CONFORMANCE_UPDATE=1 cargo test -p grm-query-conformance
 git diff --stat grm-query-conformance/expected
 ```
+
+Select cases are added the same way, in `select_corpus()` in
+`src/select/corpus.rs`; the same command refreshes
+`expected/select_answers.json`.
 
 A case id is a hash of the query, so adding cases does not rename the others.
 Existing lines in `expected/answers.json` should change only when the graph or
@@ -174,5 +228,6 @@ fixed checks are taken off the list.
 
 Check ids are `<suite>/<case id>`. The engine's suites are `conformance` and
 the property suites `pages`, `limit-prefix`, `filter-narrows`, `root-of-edge`,
-`mirror`, `partition` and `profile-rows`; the surface suites are in the table
+`mirror`, `partition` and `profile-rows`, and for select `select`,
+`select-pages` and `select-find`; the surface suites are in the table
 above. `SUITES` in `src/known.rs` is the whole list.

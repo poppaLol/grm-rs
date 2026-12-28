@@ -67,7 +67,7 @@ fn type_error<T>(message: impl Into<String>) -> Result<T, Outcome> {
     Err(Outcome::TypeError(message.into()))
 }
 
-fn connects(link: &EdgeModel, start: &str, end: &str, dir: Dir) -> bool {
+pub(crate) fn connects(link: &EdgeModel, start: &str, end: &str, dir: Dir) -> bool {
     let forward = link.from == start && link.to == end;
     let backward = link.to == start && link.from == end;
     match dir {
@@ -233,7 +233,7 @@ fn evaluate_inner(graph: &Graph, query: &Query) -> Result<Answer, Outcome> {
     Ok(Answer { groups, keys })
 }
 
-fn check_filters(filters: &[Filter], fields: &[Field]) -> Result<(), Outcome> {
+pub(crate) fn check_filters(filters: &[Filter], fields: &[Field]) -> Result<(), Outcome> {
     for filter in filters {
         let Some(field) = fields.iter().find(|field| field.name == filter.field) else {
             return type_error(format!("unknown field {}", filter.field));
@@ -258,7 +258,7 @@ fn check_filters(filters: &[Filter], fields: &[Field]) -> Result<(), Outcome> {
 }
 
 /// Every filter must hold. A missing field fails every operator.
-fn matches(props: &BTreeMap<&'static str, Val>, filters: &[Filter]) -> bool {
+pub(crate) fn matches(props: &BTreeMap<&'static str, Val>, filters: &[Filter]) -> bool {
     filters.iter().all(|filter| {
         let Some(stored) = props.get(filter.field.as_str()) else {
             return false;

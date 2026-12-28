@@ -1,0 +1,25 @@
+//! `select`: a traversal that returns rows of several columns (ADR 0017
+//! step 1).
+//!
+//! A select has its own neutral query form, its own reference evaluator and
+//! its own corpus, beside those of `node.find`. The evaluator shares the
+//! value comparison and the filter rules with the find evaluator of this
+//! crate, and no code with the engine.
+//!
+//! - [`query`]: a select in a neutral structured form.
+//! - [`evaluator`]: the independent reference evaluator.
+//! - [`corpus`]: the generated select corpus.
+//! - [`compare`]: how returned rows are judged against the evaluator.
+//! - [`answers`]: the checked-in expected answers,
+//!   `expected/select_answers.json`.
+//!
+//! The engine is reached through [`crate::engine::Engine::select`]. The other
+//! surfaces do not run select cases yet: see
+//! [`crate::surface::select_cases_for_surfaces`], the one place that decides
+//! it.
+
+pub mod answers;
+pub mod compare;
+pub mod corpus;
+pub mod evaluator;
+pub mod query;
