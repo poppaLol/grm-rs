@@ -604,9 +604,21 @@ export function GraphCanvas({
       // made again when the window itself is resized: the whole page is being reshaped then.
       // A panel opening or its edge being dragged is not that; the records stay put.
       let windowResized = false;
-      const onWindowResize = () => { windowResized = true; };
+      let forgetWindowResize: number | undefined;
+      const onWindowResize = () => {
+        windowResized = true;
+        // A window resize that leaves this canvas the size it was is not held against the next
+        // panel that opens.
+        window.clearTimeout(forgetWindowResize);
+        forgetWindowResize = window.setTimeout(() => {
+          if (element?.dataset.size !== "settling") windowResized = false;
+        }, RESIZE_RELAYOUT_DELAY_MS * 3);
+      };
       window.addEventListener("resize", onWindowResize);
-      removeWindowResize = () => window.removeEventListener("resize", onWindowResize);
+      removeWindowResize = () => {
+        window.removeEventListener("resize", onWindowResize);
+        window.clearTimeout(forgetWindowResize);
+      };
       const remade = () => plain && layoutMode === "force" && windowResized;
       const element = graph.container();
       const markSettled = () => {
