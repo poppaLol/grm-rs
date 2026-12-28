@@ -17,9 +17,37 @@ use serde_json::{Map, Value, json};
 
 use crate::engine::engine_value;
 use crate::evaluator::Outcome;
+use crate::graph::Graph;
 use crate::query::{Filter, Op, Query, Ret};
+use crate::select::corpus::{SelectCase, select_corpus};
 use crate::value::Val;
 use crate::{inexpressible, known};
+
+/// SELECT ON THE OTHER SURFACES: THE ONE SWITCH.
+///
+/// `select` exists in the engine and in the runtime's typed request only
+/// (ADR 0017 step 1). The service, the CLI, the gateway, MCP and Python have
+/// no way to send one yet, so their suites must not run select cases, and
+/// must not list each one as a known failure either.
+///
+/// When the surfaces gain `select`, set this to `true` and have each surface
+/// suite run [`select_cases_for_surfaces`]. Nothing else skips select cases:
+/// they live in their own corpus ([`crate::select::corpus::select_corpus`])
+/// and their own answers file (`expected/select_answers.json`), which no
+/// surface suite reads today.
+pub const SELECT_ON_SURFACES: bool = false;
+
+/// The select cases a surface suite runs: none while
+/// [`SELECT_ON_SURFACES`] is `false`, the whole select corpus once it is
+/// `true`. A surface suite takes its select cases from here and from nowhere
+/// else.
+pub fn select_cases_for_surfaces(graph: &Graph) -> Vec<SelectCase> {
+    if SELECT_ON_SURFACES {
+        select_corpus(graph)
+    } else {
+        Vec::new()
+    }
+}
 
 /// Why a surface cannot write a query. The text is the `reason` of a group
 /// in `not_expressible.json`.

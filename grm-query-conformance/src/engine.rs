@@ -2,21 +2,26 @@
 //! `node.find` path of `SessionState`.
 //!
 //! Nothing here decides an answer. It loads the reference graph through the
-//! typed API, turns a neutral query into a `NodeFindRequest`, and maps the
-//! rows that come back to their `key`.
+//! typed API, turns a neutral query into a `NodeFindRequest` or a
+//! `SelectRequest`, and maps what comes back to a backend-neutral form: a
+//! record to its `key`, an id to the `key` of the record it identifies, a
+//! value to its typed form.
 
 use std::collections::BTreeMap;
 
 use grm_rs::{
     DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, NodeFindRequest, OrderDirection, OrderSpec, PredicateOp, PrimitiveKind,
-    ProfileRequest, PropertyPredicate, QueryRequest, SessionFindResult, SessionState,
-    TraversalDirection, TraversalReturn, TraversalStepRequest, typed_json_object,
+    ProfileRequest, PropertyPredicate, QueryRequest, SelectCell, SelectColumn, SelectOrderBy,
+    SelectRequest, SessionFindResult, SessionState, TraversalDirection, TraversalReturn,
+    TraversalStepRequest, typed_json_object,
 };
 use serde_json::Value;
 
 use crate::graph::{Field, Graph, KEY};
 use crate::query::{Dir, Filter, Op, Query, Ret};
+use crate::select::compare::Returned;
+use crate::select::query::{Cell, OrderBy, SelectQuery};
 use crate::value::{Kind, Val};
 
 /// One returned row. `from` and `to` are the endpoint keys of an edge row.
@@ -29,7 +34,9 @@ pub struct Row {
 
 pub struct Engine {
     session: SessionState,
+    graph: Graph,
     node_keys: BTreeMap<i64, String>,
+    edge_keys: BTreeMap<i64, String>,
 }
 
 pub fn engine_value(value: &Val) -> Value {
@@ -139,6 +146,168 @@ pub fn node_find_request(query: &Query) -> NodeFindRequest {
     }
 }
 
+/// The typed select request for a neutral select.
+pub fn select_request(query: &SelectQuery) -> SelectRequest {
+    SelectRequest {
+        model: query.root.clone(),
+        alias: query.root_alias.clone(),
+        id: None,
+        predicates: predicates(&query.root_filters),
+        steps: query
+            .steps
+            .iter()
+            .map(|step| grm_rs::SelectStep {
+                direction: match step.dir {
+                    Dir::Out => TraversalDirection::Out,
+                    Dir::In => TraversalDirection::In,
+                    Dir::Both => TraversalDirection::Both,
+                },
+                edge_model: step.link.clone(),
+                end_model: step.end.clone(),
+                edge_alias: step.edge_alias.clone(),
+                end_alias: step.end_alias.clone(),
+                edge_predicates: predicates(&step.edge_filters),
+                end_predicates: predicates(&step.end_filters),
+            })
+            .collect(),
+        columns: query
+            .columns
+            .iter()
+            .map(|column| SelectColumn {
+                var: column.var.clone(),
+                field: column.field.clone(),
+                name: column.name.clone(),
+            })
+            .collect(),
+        order: query
+            .order
+            .iter()
+            .map(|term| grm_rs::SelectOrder {
+                by: match &term.by {
+                    OrderBy::Column(name) => SelectOrderBy::Column(name.clone()),
+                    OrderBy::Field { var, field } => SelectOrderBy::Field {
+                        var: var.clone(),
+                        field: field.clone(),
+                    },
+                },
+                direction: if term.desc {
+                    OrderDirection::Desc
+                } else {
+                    OrderDirection::Asc
+                },
+            })
+            .collect(),
+        distinct: query.distinct,
+        limit: query.limit,
+        offset: query.offset,
+    }
+}
+
+/// A value cell in the neutral typed form. The JSON says which kind it is:
+/// a string, a boolean, a whole or a fractional number, or a tagged object.
+pub fn neutral_value(value: &Value) -> Result<Val, String> {
+    let unreadable = || format!("{value} is not a typed value");
+    Ok(match value {
+        Value::String(text) => Val::String(text.clone()),
+        Value::Bool(flag) => Val::Bool(*flag),
+        Value::Number(number) if number.is_f64() => {
+            Val::Float(number.as_f64().ok_or_else(unreadable)?)
+        }
+        Value::Number(number) => Val::Int(number.as_i64().ok_or_else(unreadable)?),
+        Value::Object(_) => {
+            let payload = grm_rs::typed_value_payload(value)
+                .ok_or_else(unreadable)?
+                .to_string();
+            match grm_rs::typed_value_kind(value).ok_or_else(unreadable)? {
+                "bytes" => Val::Bytes(payload),
+                "decimal" => Val::Decimal(payload),
+                "date" => Val::Date(payload),
+                "datetime" => Val::DateTime(payload),
+                "duration" => Val::Duration(payload),
+                "uuid" => Val::Uuid(payload),
+                _ => return Err(unreadable()),
+            }
+        }
+        Value::Null | Value::Array(_) => return Err(unreadable()),
+    })
+}
+
+/// Whose id an id column holds.
+#[derive(Clone, Copy)]
+enum IdOf {
+    Node,
+    Edge,
+}
+
+/// For each column of a select, whether it holds ids and of what. A backend
+/// id means nothing outside its backend, so an id cell is compared as the
+/// `key` of the record it identifies; this says which map to look it up in.
+///
+/// It reads only names: a column holds an id when its field is not a
+/// declared field of the position's model and is `id`, the model's id field,
+/// or `from` or `to`. A query the engine refuses never gets this far.
+fn id_columns(graph: &Graph, query: &SelectQuery) -> Vec<Option<IdOf>> {
+    // Each name of each position, with whether it is an edge and its model.
+    let mut names: Vec<(String, bool, String)> =
+        vec![("root".to_string(), false, query.root.clone())];
+    if let Some(alias) = &query.root_alias {
+        names.push((alias.clone(), false, query.root.clone()));
+    }
+    let mut current = query.root.clone();
+    for (index, step) in query.steps.iter().enumerate() {
+        let link = step.link.clone().or_else(|| {
+            graph
+                .edge_models
+                .iter()
+                .find(|link| {
+                    (link.from == current && link.to == step.end)
+                        || (link.to == current && link.from == step.end)
+                })
+                .map(|link| link.name.to_string())
+        });
+        let last = index + 1 == query.steps.len();
+        let mut edge_names = vec![Some(format!("edge{}", index + 1)), step.edge_alias.clone()];
+        let mut end_names = vec![Some(format!("end{}", index + 1)), step.end_alias.clone()];
+        if last {
+            edge_names.push(Some("edge".to_string()));
+            end_names.push(Some("end".to_string()));
+        }
+        for name in edge_names.into_iter().flatten() {
+            names.push((name, true, link.clone().unwrap_or_default()));
+        }
+        for name in end_names.into_iter().flatten() {
+            names.push((name, false, step.end.clone()));
+        }
+        current = step.end.clone();
+    }
+
+    query
+        .columns
+        .iter()
+        .map(|column| {
+            let field = column.field.as_deref()?;
+            let (_, is_edge, model) = names.iter().find(|(name, _, _)| *name == column.var)?;
+            let (declared, id_field) = if *is_edge {
+                let model = graph.edge_model(model)?;
+                (&model.fields, model.id_field)
+            } else {
+                let model = graph.node_model(model)?;
+                (&model.fields, model.id_field)
+            };
+            if declared.iter().any(|known| known.name == field) {
+                return None;
+            }
+            match field {
+                "from" | "to" if *is_edge => Some(IdOf::Node),
+                _ if field == "id" || field == id_field => {
+                    Some(if *is_edge { IdOf::Edge } else { IdOf::Node })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn key_of(props: &BTreeMap<String, Value>) -> String {
     props
         .get(KEY)
@@ -185,8 +354,9 @@ impl Engine {
             node_ids.insert(node.key, created.id);
             node_keys.insert(created.id, node.key.to_string());
         }
+        let mut edge_keys = BTreeMap::new();
         for edge in &graph.edges {
-            session
+            let created = session
                 .edge_create(EdgeCreateRequest {
                     model: edge.model.to_string(),
                     from: node_ids[edge.from],
@@ -195,8 +365,60 @@ impl Engine {
                 })
                 .await
                 .unwrap_or_else(|err| panic!("create edge {}: {err}", edge.key));
+            edge_keys.insert(created.id, edge.key.to_string());
         }
-        Self { session, node_keys }
+        Self {
+            session,
+            graph: graph.clone(),
+            node_keys,
+            edge_keys,
+        }
+    }
+
+    /// Run a select. `Err` carries the engine's error text.
+    pub async fn select(&self, query: &SelectQuery) -> Result<Returned, String> {
+        let response = self
+            .session
+            .select(select_request(query))
+            .await
+            .map_err(|err| err.to_string())?;
+        let ids = id_columns(&self.graph, query);
+        let rows = response
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(index, cell)| match cell {
+                        SelectCell::Node(node) => Ok(Cell::Node(key_of(&node.props))),
+                        SelectCell::Edge(edge) => Ok(Cell::Edge(key_of(&edge.props))),
+                        SelectCell::Null => Ok(Cell::Null),
+                        SelectCell::Value(value) => match ids.get(index).copied().flatten() {
+                            None => neutral_value(value).map(Cell::Value),
+                            Some(kind) => {
+                                let keys = match kind {
+                                    IdOf::Node => &self.node_keys,
+                                    IdOf::Edge => &self.edge_keys,
+                                };
+                                value
+                                    .as_i64()
+                                    .and_then(|id| keys.get(&id))
+                                    .map(|key| Cell::Id(key.clone()))
+                                    .ok_or_else(|| format!("{value} is not a known id"))
+                            }
+                        },
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Returned {
+            columns: response
+                .columns
+                .into_iter()
+                .map(|column| column.name)
+                .collect(),
+            rows,
+        })
     }
 
     /// Run a query. `Err` carries the engine's error text.

@@ -11,6 +11,8 @@
 //! - [`surface`]: the corpus written for the other surfaces, and the
 //!   bookkeeping of a suite that runs it there.
 //! - [`service`]: a throwaway workspace service holding the reference graph.
+//! - [`select`]: the same kit for `select`, the typed request that returns
+//!   rows of several columns.
 
 pub mod answers;
 pub mod compare;
@@ -21,6 +23,7 @@ pub mod graph;
 pub mod inexpressible;
 pub mod known;
 pub mod query;
+pub mod select;
 pub mod service;
 pub mod surface;
 pub mod value;

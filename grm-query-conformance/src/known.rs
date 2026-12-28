@@ -23,8 +23,11 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 29] = [
+pub const SUITES: [(&str, &str); 32] = [
     ("conformance", ENGINE),
+    ("select", ENGINE),
+    ("select-pages", ENGINE),
+    ("select-find", ENGINE),
     ("pages", ENGINE),
     ("limit-prefix", ENGINE),
     ("filter-narrows", ENGINE),
