@@ -2,7 +2,7 @@
 
 Status: Proposed (draft for the owner's review)
 
-Date: 2026-12-27
+Date: 2026-12-27, revised 2026-12-28 after the first implementation of step 1
 
 ## Context
 
@@ -106,16 +106,45 @@ lands.
 | 3. Conditions | "Or" and "not" in filters, with brackets, in place of a flat list joined by "and". | Exclusions and alternatives in one query. |
 | 4. Paths | A column can be the matched path: its nodes and edges in order. | Graph-shaped output from the live service. |
 
-A result is a list of named columns and a list of rows. A cell is a node, an
-edge, a typed scalar value, a path, or null. A query that returns one node or
-one edge per row, as every query does today, keeps today's result shape, so
-existing clients are unaffected.
+The new capability is a separate typed request, `select`, named for what it
+returns. Its result is always a list of named columns and a list of rows, even
+when there is one column. A cell is a node, an edge, a typed scalar value, a
+path, or null. `node.find` and `edge.find` keep their request and their result
+shape exactly as they are, so existing clients are unaffected. A request is
+never one shape or the other depending on what it asks for.
+
+How step 1 behaves:
+
+- **One row per matched path, not made distinct.** Two paths that produce the
+  same cells produce two rows, as Cypher's `RETURN` does. The request has a
+  `distinct` switch that drops repeated rows. This differs from a traversing
+  find, which returns each end record once.
+- **Positions have names.** The root is `root`. The edge and end node of step
+  *n* are `edge`*n* and `end`*n*, and `edge` and `end` mean the last step, as
+  they do in a find's filters. The caller may give any position its own alias,
+  and the default names keep working beside it.
+- **Filters apply at every position,** on the root and on the edge and end
+  node of each step.
+- **Ids and endpoints are columns too.** A column or an order term may name a
+  record's id, and for an edge `from` and `to`, the ids of the nodes it joins.
+  If a model declares a field called `from` or `to`, the declared field is the
+  one returned.
+- **Ordering.** Rows are ordered by a column or by a field of any position,
+  returned or not. With `distinct`, every order term must be fixed by the
+  row's own cells: a column, or a field of a position whose whole record is a
+  column. Otherwise two paths that collapse into one row could disagree about
+  where it sorts.
+- **Nulls sort last ascending and first descending.** That is what a find
+  already does for records that lack the order field, and what Cypher does.
 
 Rules that hold across the steps:
 
 - **Missing values.** A field that is absent is null. A comparison with null
   does not match. Aggregates skip nulls, and `count` of a column counts the
   rows where it is not null.
+- **Grouping.** Two rows are in the same group when `distinct` would treat
+  their grouping cells as the same row. There is one rule for "the same", not
+  two.
 - **Typed values** (ADR 0013). An `int` sum that overflows is an error, never
   a wrapped number. A `decimal` sum is exact. Durations sum. `min` and `max`
   on dates, datetimes and bytes use the existing ordering. A sum over a field
@@ -125,7 +154,10 @@ Rules that hold across the steps:
   aggregate over a model needs the same permission as reading that model.
 - **Bounds.** A query still returns a bounded number of rows. An aggregate
   reads every matched row to produce a few, so the limit on returned rows does
-  not bound its work; see the open questions.
+  not bound its work. An aggregate is therefore bounded by a cap on the rows
+  it may scan and by a time limit. Reaching either fails the query with an
+  error that says which bound was reached. A total over part of the data is
+  never returned as if it were complete.
 
 ### 3. A read-only text language that is a subset of Cypher and GQL
 
@@ -182,19 +214,21 @@ that accepts text is left open below.
 
 `node.find` and `edge.find` remain, as shorthand, and map onto the same typed
 query as before. They gain nothing new from this ADR: rows, aggregation and
-conditions are written in the query language or through the typed API. Nothing
-is retired.
+conditions are written through the typed `select` request, or in the query
+language if it is built. Nothing is retired.
 
 The text that MCP's `grm_query` accepts today is CLI command text, and the
 Python `Neo4jSession.execute_query` passes Cypher straight to Neo4j. Neither
 is the portable language of this ADR, and both keep working as they do.
 
-### 6. Both backends
+### 6. Backends
 
-Each step is implemented for the in-memory engine and in the translation to
-Cypher for the Neo4j backend, and tested in the existing Neo4j CI job. The
-conformance corpus is the reference for what a query means; where Neo4j
-disagrees with it, that is recorded as a difference, not hidden.
+Each step is implemented for the in-memory engine, which is what the service
+runs. The conformance corpus is the reference for what a query means.
+
+A step does not wait for the Neo4j backend. Until the translation to Cypher is
+written for a step, a `select` against Neo4j fails with an error that says the
+backend does not support it. It never returns a partial or approximate answer.
 
 ## Consequences
 
@@ -221,8 +255,8 @@ Positive:
 Negative:
 
 - It is a large piece of work: a change to the engine's result type, the
-  service protocol, four clients, the Neo4j translation, the corpus and its
-  evaluator, before any query text is parsed.
+  service protocol, four clients, the corpus and its evaluator, before any
+  query text is parsed.
 - GRM takes on a parser and a documented subset to maintain, and a promise
   that what it accepts means what Cypher means. Each construct added later
   carries that promise.
@@ -254,33 +288,30 @@ Negative:
 
 ## Open questions
 
-1. **How is an aggregate's work bounded?** A cap on rows scanned, a time
-   limit, or both, and what the caller is told when it is reached. A wrong
-   total must never be returned as if it were complete.
-2. **Should the service ever accept query text?** Parsing in the core serves
+1. **Should the service ever accept query text?** Parsing in the core serves
    every first-party client. A client in another language builds the typed
    request, which section 1 says is the right way for a program in any case.
    A service call that parsed text would put an interpreter on the service
    boundary. Proposed: no, and not only for the first version.
-3. **Is the text language needed at all, and when?** Steps 1 to 4 of section 2
+2. **Is the text language needed at all, and when?** Steps 1 to 4 of section 2
    deliver every capability through the typed API. The text language is the
    last piece and the only one that adds an interpreter. It can be decided
    again once the typed steps are in use: if agents and people manage well
    with typed calls and `node.find`, it need not be built.
-4. **What do the surfaces call it?** A CLI command, an MCP tool and a Python
-   method are needed, and `grm_query` and `execute_query` are already taken by
-   older meanings. Proposed: decide the names before step 1 ships, so the
-   typed form and the text form share them.
-5. **How is "means the same as Cypher" checked?** The conformance corpus
+3. **What do the other surfaces call it?** The typed request is `select`. The
+   CLI command, the MCP tool and the Python method still need names, and
+   `grm_query` and `execute_query` are already taken by older meanings.
+   Proposed: `select` everywhere, decided before those surfaces ship.
+4. **How is "means the same as Cypher" checked?** The conformance corpus
    checks GRM against its own evaluator. Whether the openCypher test suite can
    be used for the accepted subset has not been looked at.
-6. **May Neo4j lag?** Section 6 says each step lands on both backends. The
-   owner said on 2026-12-25 to act as if no one uses the Neo4j connection. If
-   keeping it level slows the in-memory work, should a step be allowed to
-   ship with Neo4j reporting "not supported"?
-7. **How are nulls ordered,** and does that match what `node.find` does today
-   for records that lack the order field? Cypher puts nulls last in ascending
-   order. Not yet checked against the current behaviour.
-8. **Does `count(*)` over a model with no filter use the existing summary
+5. **What are the aggregate bounds set to,** and can a deployment change them?
+   Section 2 settles that there is a cap on rows scanned and a time limit. The
+   numbers are not chosen.
+6. **Does `count(*)` over a model with no filter use the existing summary
    counts,** or scan? A detail, but it is the first query most people will
    try.
+
+Settled since the first draft: how an aggregate's work is bounded (section 2),
+the name of the typed request (section 2), whether a step waits for Neo4j
+(section 6), and how nulls are ordered (section 2).
