@@ -13,8 +13,8 @@ use grm_rs::{
     DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, NodeFindRequest, OrderDirection, OrderSpec, PredicateOp, PrimitiveKind,
     ProfileRequest, PropertyPredicate, QueryRequest, SelectCell, SelectColumn, SelectOrderBy,
-    SelectRequest, SessionFindResult, SessionState, TraversalDirection, TraversalReturn,
-    TraversalStepRequest, typed_json_object,
+    SelectRequest, SelectResponse, SessionFindResult, SessionState, TraversalDirection,
+    TraversalReturn, TraversalStepRequest, typed_json_object,
 };
 use serde_json::Value;
 
@@ -316,6 +316,57 @@ fn key_of(props: &BTreeMap<String, Value>) -> String {
         .to_string()
 }
 
+/// A select's response in the neutral form: a record as its `key`, an id as
+/// the `key` of the record it identifies, a value in its typed form.
+///
+/// `node_keys` and `edge_keys` map the backend's ids to keys. They belong to
+/// whoever loaded the graph: the engine here, or a surface's own harness.
+pub fn returned_rows(
+    graph: &Graph,
+    query: &SelectQuery,
+    response: SelectResponse,
+    node_keys: &BTreeMap<i64, String>,
+    edge_keys: &BTreeMap<i64, String>,
+) -> Result<Returned, String> {
+    let ids = id_columns(graph, query);
+    let rows = response
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(index, cell)| match cell {
+                    SelectCell::Node(node) => Ok(Cell::Node(key_of(&node.props))),
+                    SelectCell::Edge(edge) => Ok(Cell::Edge(key_of(&edge.props))),
+                    SelectCell::Null => Ok(Cell::Null),
+                    SelectCell::Value(value) => match ids.get(index).copied().flatten() {
+                        None => neutral_value(value).map(Cell::Value),
+                        Some(kind) => {
+                            let keys = match kind {
+                                IdOf::Node => node_keys,
+                                IdOf::Edge => edge_keys,
+                            };
+                            value
+                                .as_i64()
+                                .and_then(|id| keys.get(&id))
+                                .map(|key| Cell::Id(key.clone()))
+                                .ok_or_else(|| format!("{value} is not a known id"))
+                        }
+                    },
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Returned {
+        columns: response
+            .columns
+            .into_iter()
+            .map(|column| column.name)
+            .collect(),
+        rows,
+    })
+}
+
 impl Engine {
     /// A fresh in-memory session holding the reference graph.
     pub async fn load(graph: &Graph) -> Self {
@@ -382,43 +433,13 @@ impl Engine {
             .select(select_request(query))
             .await
             .map_err(|err| err.to_string())?;
-        let ids = id_columns(&self.graph, query);
-        let rows = response
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .map(|(index, cell)| match cell {
-                        SelectCell::Node(node) => Ok(Cell::Node(key_of(&node.props))),
-                        SelectCell::Edge(edge) => Ok(Cell::Edge(key_of(&edge.props))),
-                        SelectCell::Null => Ok(Cell::Null),
-                        SelectCell::Value(value) => match ids.get(index).copied().flatten() {
-                            None => neutral_value(value).map(Cell::Value),
-                            Some(kind) => {
-                                let keys = match kind {
-                                    IdOf::Node => &self.node_keys,
-                                    IdOf::Edge => &self.edge_keys,
-                                };
-                                value
-                                    .as_i64()
-                                    .and_then(|id| keys.get(&id))
-                                    .map(|key| Cell::Id(key.clone()))
-                                    .ok_or_else(|| format!("{value} is not a known id"))
-                            }
-                        },
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Returned {
-            columns: response
-                .columns
-                .into_iter()
-                .map(|column| column.name)
-                .collect(),
-            rows,
-        })
+        returned_rows(
+            &self.graph,
+            query,
+            response,
+            &self.node_keys,
+            &self.edge_keys,
+        )
     }
 
     /// Run a query. `Err` carries the engine's error text.

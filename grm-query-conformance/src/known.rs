@@ -23,7 +23,7 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 32] = [
+pub const SUITES: [(&str, &str); 33] = [
     ("conformance", ENGINE),
     ("select", ENGINE),
     ("select-pages", ENGINE),
@@ -38,6 +38,7 @@ pub const SUITES: [(&str, &str); 32] = [
     ("grpc", "grpc-service"),
     ("grpc-explain", "grpc-service"),
     ("grpc-profile", "grpc-service"),
+    ("grpc-select", "grpc-service"),
     ("cli-service", "cli-service"),
     ("cli-service-explain", "cli-service"),
     ("cli-service-profile", "cli-service"),

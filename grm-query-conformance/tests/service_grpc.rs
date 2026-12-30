@@ -1,15 +1,20 @@
 //! Step 5a: every corpus query through the gRPC workspace service, as a
 //! typed protobuf request, against the reference evaluator. Explain and
-//! profile go the same way.
+//! profile go the same way, and so does every case of the select corpus.
 
 use grm_query_conformance::compare::judge;
 use grm_query_conformance::corpus::corpus;
-use grm_query_conformance::engine::node_find_request;
+use grm_query_conformance::engine::{node_find_request, returned_rows, select_request};
 use grm_query_conformance::evaluator::evaluate;
 use grm_query_conformance::graph::{KEY, reference_graph};
 use grm_query_conformance::query::Ret;
+use grm_query_conformance::select::compare::judge_select;
+use grm_query_conformance::select::corpus::select_corpus;
+use grm_query_conformance::select::evaluator::evaluate_select;
 use grm_query_conformance::service::ServiceHarness;
-use grm_query_conformance::surface::{SurfaceRun, finish, judge_explain, judge_profile};
+use grm_query_conformance::surface::{
+    SurfaceRun, finish, judge_explain, judge_profile, select_cases_for_surface,
+};
 use grm_rs::{ExplainRequest, ProfileRequest, QueryRequest};
 use serde_json::Value;
 
@@ -74,4 +79,45 @@ async fn grpc_service_matches_the_reference_evaluator() {
     client.close().await.expect("close the client");
     service.stop().await;
     finish([find, explain, profile]);
+}
+
+/// Every case of the select corpus through the service: a typed protobuf
+/// `SelectRequest` sent by the Rust client, and the typed rows it returns,
+/// against the select evaluator.
+#[tokio::test]
+async fn grpc_service_select_matches_the_reference_evaluator() {
+    let graph = reference_graph();
+    let service = ServiceHarness::start(&graph).await;
+    let mut client = service.client().await;
+
+    let cases = select_cases_for_surface(&graph, "grpc-service");
+    assert_eq!(
+        cases.len(),
+        select_corpus(&graph).len(),
+        "the service runs the whole select corpus"
+    );
+    let mut select = SurfaceRun::new("grpc-select");
+    for case in cases {
+        let query = &case.query;
+        let expected = evaluate_select(&graph, query);
+        let returned = match client.select(select_request(query)).await {
+            Ok(response) => returned_rows(
+                &graph,
+                query,
+                response,
+                &service.node_keys,
+                &service.edge_keys,
+            ),
+            Err(err) => Err(err.to_string()),
+        };
+        select.record(
+            &case.id,
+            &case.description,
+            judge_select(query, &expected, &returned),
+        );
+    }
+
+    client.close().await.expect("close the client");
+    service.stop().await;
+    finish([select]);
 }
