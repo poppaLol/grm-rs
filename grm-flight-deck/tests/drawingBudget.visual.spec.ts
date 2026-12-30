@@ -2,6 +2,7 @@ import { expect, type Page, test } from "@playwright/test";
 import type { Core } from "cytoscape";
 import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
 import { DRAWING_BUDGET_2D, DRAWING_BUDGET_3D, drawingBudget, modelCounts, suggestedLimit } from "../src/drawingBudget";
+import { emptyVisualProjectionOverlay, VISUAL_OVERLAY_STORAGE_KEY, visualProjectionOverlayKey } from "../src/projectionOverlay";
 import { fixtureSnapshot } from "../src/fixtures";
 import {
   collectUnexpectedBrowserErrors,
@@ -17,11 +18,13 @@ import { boundedModelCounts, boundedSnapshot, largeModelCounts, largeWorkspace, 
 
 // A workspace far over either budget: about the size that locked the tab before there was one.
 const BIG = 5000;
-// Laying out a snapshot near the 2D budget holds the page for about a second where the budget
-// was measured, and longer on a slower runner.
-const DRAW_TIMEOUT_MS = 60_000;
-// A few hundred records in 3D, drawn in software, settle in several seconds where the usual
-// 3D tests' forty settle in four, so they get longer than LAYOUT_TIMEOUT_MS.
+// The force layout holds the page for about twelve seconds at the 2D budget in the two-core
+// container, and longer on a slower runner. Tests that draw that many records and are not
+// about the force layout start from a stored grid layout instead, which takes a second or
+// two; the limit is still a generous one, because the wait is on the graph and not on a clock.
+const DRAW_TIMEOUT_MS = 90_000;
+// Hundreds of records in 3D, drawn in software, settle in several seconds where the usual 3D
+// tests' forty settle in four, so they get longer than LAYOUT_TIMEOUT_MS.
 const DRAW_3D_TIMEOUT_MS = 90_000;
 const NUMBER = new Intl.NumberFormat("en");
 
@@ -31,22 +34,33 @@ type Dimension = "2d" | "3d";
  * Opens the app on a stored profile for a generated workspace of `records` records, served as
  * the gateway would serve it, and connects. Returns the workspace and the limits the snapshot
  * endpoint was asked for, which grows as the app asks again.
+ *
+ * `layout: "grid"` stores the Design tab's layout style for the workspace before the app
+ * starts, as choosing it there would, so the 2D view lays the records out in a grid.
  */
-async function connectTo(page: Page, options: { records: number; limit: number; dimension?: Dimension }) {
+async function connectTo(page: Page, options: { records: number; limit: number; dimension?: Dimension; layout?: "grid" }) {
   const full = largeWorkspace(options.records);
   const limits = await serveLargeWorkspace(page, full);
-  await page.addInitScript(([storeKey, store, dimensionKey, dimension]) => {
+  const profile = storedServiceProfile(full.workspace, options.limit);
+  const overlay = options.layout
+    ? JSON.stringify({
+        [visualProjectionOverlayKey(profile.selectedProfileId, full.workspace)]:
+          { ...emptyVisualProjectionOverlay(profile.selectedProfileId, full.workspace), layout: { style: options.layout } }
+      })
+    : null;
+  await page.addInitScript(([storeKey, store, dimensionKey, dimension, overlayKey, storedOverlay]) => {
     // Only the first load is seeded: what the app stores afterwards is what a reload finds.
     if (localStorage.getItem(storeKey) === null) {
       localStorage.setItem(storeKey, store);
       localStorage.setItem(dimensionKey, dimension);
+      if (storedOverlay !== null) localStorage.setItem(overlayKey, storedOverlay);
     }
     const tasks: { start: number; duration: number }[] = [];
     (window as unknown as { __longTasks: typeof tasks }).__longTasks = tasks;
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) tasks.push({ start: entry.startTime, duration: entry.duration });
     }).observe({ type: "longtask", buffered: true });
-  }, [STORE_STORAGE_KEY, JSON.stringify(storedServiceProfile(full.workspace, options.limit)), RENDER_DIMENSION_STORAGE_KEY, options.dimension ?? "2d"] as const);
+  }, [STORE_STORAGE_KEY, JSON.stringify(profile), RENDER_DIMENSION_STORAGE_KEY, options.dimension ?? "2d", VISUAL_OVERLAY_STORAGE_KEY, overlay] as const);
   await page.goto("/");
   await connect(page);
   return { full, limits };
@@ -190,7 +204,7 @@ test.describe("flight-deck drawing budget", () => {
 
   test("Draw anyway draws, and is remembered for the connection only", async ({ page }) => {
     const records = DRAWING_BUDGET_2D + 40;
-    await connectTo(page, { records, limit: records });
+    await connectTo(page, { records, limit: records, layout: "grid" });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-records", String(records));
@@ -228,7 +242,7 @@ test.describe("flight-deck drawing budget", () => {
   });
 
   test("lowering the limit reloads under the budget and draws, and leaves the stored profile alone", async ({ page }) => {
-    const { full, limits } = await connectTo(page, { records: BIG, limit: BIG });
+    const { full, limits } = await connectTo(page, { records: BIG, limit: BIG, layout: "grid" });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     const limitForm = panel.getByRole("form", { name: "Load fewer records" });
@@ -297,7 +311,7 @@ test.describe("flight-deck drawing budget", () => {
   });
 
   test("a snapshot exactly at the budget is drawn", async ({ page }) => {
-    await connectTo(page, { records: DRAWING_BUDGET_2D, limit: DRAWING_BUDGET_2D });
+    await connectTo(page, { records: DRAWING_BUDGET_2D, limit: DRAWING_BUDGET_2D, layout: "grid" });
     await drawn2d(page, DRAWING_BUDGET_2D);
     await expect(budgetPanel(page)).toHaveCount(0);
   });
@@ -337,19 +351,27 @@ test.describe("flight-deck drawing budget", () => {
     test.skip(DRAWING_BUDGET_2D === DRAWING_BUDGET_3D, "the two views share one budget");
     const [smaller, larger] = DRAWING_BUDGET_2D < DRAWING_BUDGET_3D ? (["2d", "3d"] as const) : (["3d", "2d"] as const);
     const records = Math.min(drawingBudget(larger), drawingBudget(smaller) + 60);
-    await connectTo(page, { records, limit: records, dimension: smaller });
+    await connectTo(page, { records, limit: records, dimension: smaller, layout: "grid" });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-budget", String(drawingBudget(smaller)));
+    // The choice says the other view has room, and only then.
+    await expect(panel.locator(".drawing-budget-other")).toHaveText(
+      `The ${larger.toUpperCase()} view draws up to ${NUMBER.format(drawingBudget(larger))}, so it can show these. Switch with the ${larger.toUpperCase()} button above.`
+    );
 
     await panel.getByRole("group", { name: "View dimension" }).getByRole("button", { name: larger.toUpperCase() }).click();
-    if (larger === "3d") await drawn3d(page, records);
+    // The 3D scene holding every record is the whole of the point here. Its layout is not
+    // waited for: settling a thousand records drawn in software takes most of a minute.
+    if (larger === "3d") await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-node-count", String(records), { timeout: DRAW_3D_TIMEOUT_MS });
     else await drawn2d(page, records);
     await expect(panel).toHaveCount(0);
 
+    // A scene this size drawn in software holds the page for seconds at a time, so the page
+    // is given as long to answer the switch back as it was to draw.
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: smaller.toUpperCase() }).click();
-    await expect(panel).toBeVisible();
-    await expect(anyCanvas(page)).toHaveCount(0);
+    await expect(panel).toBeVisible({ timeout: DRAW_3D_TIMEOUT_MS });
+    await expect(anyCanvas(page)).toHaveCount(0, { timeout: DRAW_3D_TIMEOUT_MS });
   });
 
   test("switching layout, view and tab keeps the guard, and so does leaving the focus view", async ({ page }) => {

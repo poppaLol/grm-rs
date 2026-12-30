@@ -6,12 +6,16 @@
 import type { FlightDeckNode } from "./types";
 
 /**
- * The most records the 2D view draws without asking. Set by measurement (see the README,
- * "Drawing Budget"): the force layout, which is the default, works out every pair of records
- * on the main thread before anything is drawn, and holds it for about a second at this size
- * and for four times as long at twice it.
+ * The most records the 2D view draws without asking. Chosen by the owner, not by the
+ * measurement alone (see the README, "Drawing Budget"). The force layout, which is the
+ * default, works out every pair of records on the main thread before anything is drawn; in
+ * the two-core test container that takes a second at 300 records and about twelve at this
+ * size. The container is far slower than the machines the app is used on, where workspaces of
+ * 678 and 895 records are drawn in 2D every day without complaint, so the budget sits above
+ * those and still stops a workspace of 4,400. The cost is quadratic (twice the records, four
+ * times the wait), so it should not go much higher.
  */
-export const DRAWING_BUDGET_2D: number = 300;
+export const DRAWING_BUDGET_2D: number = 1000;
 
 /**
  * The most records the 3D view draws without asking. Its layout runs a little each frame
