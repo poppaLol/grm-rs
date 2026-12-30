@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::batch::{SessionBatchOp, SessionBatchParams, SessionBatchResponse};
 use super::parser::QueryTerm;
+use super::select::{SelectRequest, SelectResponse};
 use super::value_typing::split_filter_key;
 use crate::{
     CompareOp, DurableOperation, GrmError, Result, RuntimeField, RuntimeNodeModel, RuntimeRelModel,
@@ -22,6 +23,9 @@ pub enum RuntimeRequest {
     Profile(ProfileRequest),
     Batch(BatchRequest),
     Admin(AdminRequest),
+    /// A typed select: a traversal that returns rows of columns. A read, like
+    /// a find; see [`crate::runtime::select`].
+    Select(SelectRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +38,7 @@ pub enum RuntimeResponse {
     Profile(Value),
     Batch(RuntimeBatchResponse),
     Summary(RuntimeSummaryResponse),
+    Select(SelectResponse),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

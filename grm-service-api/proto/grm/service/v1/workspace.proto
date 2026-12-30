@@ -104,6 +104,7 @@ message RuntimeRequest {
     LoadRequest load = 19;
     ExportRequest export = 20;
     ImportRequest import = 21;
+    SelectRequest select = 22;
   }
 }
 
@@ -126,5 +127,8 @@ message RuntimeResponse {
     BatchResponse apply_batch = 15;
     IndexListResponse index_list = 16;
     SummaryResponse summary = 17;
+    // 18 to 21 are left for the responses of save, load, export and import,
+    // so a response keeps the number of its request.
+    SelectResponse select = 22;
   }
 }

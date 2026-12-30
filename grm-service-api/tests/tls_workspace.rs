@@ -469,6 +469,210 @@ async fn trusted_but_unmapped_mtls_certificate_fails_application_authentication(
     server.await.unwrap().unwrap();
 }
 
+/// The typed `select` on the secured path: the principal a client
+/// certificate maps to may select what it may read and nothing else, and a
+/// certificate that maps to no principal may select nothing.
+#[tokio::test]
+async fn mapped_mtls_certificate_selects_only_what_its_principal_may_read() {
+    use grm_rs::{DefineEdgeRequest, EdgeCreateRequest, SelectColumn, SelectRequest, SelectStep};
+    use grm_service_api::{
+        GrpcWorkspaceClientError, Permission, PermissionAssignment, PermissionScope,
+        PermissionTableConfig, PermissionTablePolicy, ResourceSelector, SecurityAction,
+    };
+
+    let fixture = MtlsFixture::new();
+    let principal = test_principal();
+    let authenticator = mapped_authenticator(vec![mapping(
+        fixture.client.fingerprint.clone(),
+        principal.clone(),
+    )]);
+    let grant = |action, resource| Permission { action, resource };
+    let policy = PermissionTablePolicy::new(PermissionTableConfig {
+        version: "mtls-select-v1".into(),
+        assignments: vec![
+            PermissionAssignment {
+                principal: principal.clone(),
+                scope: PermissionScope::Service,
+                permissions: vec![grant(
+                    SecurityAction::WorkspaceCreate,
+                    ResourceSelector::Service,
+                )],
+            },
+            PermissionAssignment {
+                principal: principal.clone(),
+                scope: PermissionScope::Workspace("mtls-select".into()),
+                permissions: vec![
+                    grant(SecurityAction::SchemaDefine, ResourceSelector::AnyNodeModel),
+                    grant(SecurityAction::SchemaDefine, ResourceSelector::AnyEdgeModel),
+                    grant(SecurityAction::NodeCreate, ResourceSelector::AnyNodeModel),
+                    grant(SecurityAction::EdgeCreate, ResourceSelector::AnyEdgeModel),
+                    grant(SecurityAction::WorkspaceClose, ResourceSelector::Workspace),
+                    // Reads: users, the links between them, and traversal.
+                    // Not posts.
+                    grant(
+                        SecurityAction::NodeRead,
+                        ResourceSelector::NodeModel("User".into()),
+                    ),
+                    grant(SecurityAction::EdgeRead, ResourceSelector::AnyEdgeModel),
+                    grant(SecurityAction::Traverse, ResourceSelector::OperationFamily),
+                ],
+            },
+        ],
+    })
+    .unwrap();
+    let security = ServiceSecurityConfig::secured()
+        .with_authenticator(Arc::new(authenticator))
+        .with_policy(Arc::new(policy));
+    let (endpoint, shutdown, server) = fixture.start(security).await;
+
+    let client_tls = GrpcClientTlsOptions::new(&fixture.server_ca_cert)
+        .with_domain_name("localhost")
+        .with_identity(&fixture.client.cert, &fixture.client.key);
+    let mut client = GrpcWorkspaceClient::connect_with_format_and_tls(
+        &endpoint,
+        "mtls-select",
+        GrpcWorkspaceMode::Create,
+        DurabilityFormat::Binary,
+        Some(client_tls),
+    )
+    .await
+    .unwrap();
+
+    let string_field = |name: &str| FieldSpec {
+        name: name.into(),
+        value_type: FieldValueType::String,
+        required: true,
+    };
+    for (name, id_field, field) in [("User", "userId", "name"), ("Post", "postId", "title")] {
+        client
+            .define_node(DefineNodeRequest {
+                name: name.into(),
+                id_field: id_field.into(),
+                fields: vec![string_field(field)],
+            })
+            .await
+            .unwrap();
+    }
+    for (name, to_model) in [("Follows", "User"), ("Authored", "Post")] {
+        client
+            .define_edge(DefineEdgeRequest {
+                name: name.into(),
+                from_model: "User".into(),
+                to_model: to_model.into(),
+                id_field: format!("{}Id", name.to_lowercase()),
+                fields: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    for (model, field, value) in [
+        ("User", "name", "Ada"),
+        ("User", "name", "Grace"),
+        ("Post", "title", "Secret"),
+    ] {
+        let mut props = BTreeMap::new();
+        props.insert(field.to_string(), serde_json::json!(value));
+        let node = client
+            .create_node(NodeCreateRequest {
+                model: model.into(),
+                props,
+            })
+            .await
+            .unwrap();
+        ids.push(node.id);
+    }
+    for (model, to) in [("Follows", ids[1]), ("Authored", ids[2])] {
+        client
+            .create_edge(EdgeCreateRequest {
+                model: model.into(),
+                from: ids[0],
+                to,
+                props: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let follows = SelectRequest {
+        model: "User".into(),
+        steps: vec![SelectStep::out("Follows", "User")],
+        columns: vec![
+            SelectColumn::field("root", "name"),
+            SelectColumn::field("end", "name"),
+        ],
+        ..Default::default()
+    };
+    let rows = client.select(follows.clone()).await.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]
+            .iter()
+            .map(|cell| cell.as_value().unwrap().clone())
+            .collect::<Vec<_>>(),
+        [serde_json::json!("Ada"), serde_json::json!("Grace")]
+    );
+
+    // The same principal may not read posts, so it may not select them.
+    let denied = client
+        .select(SelectRequest {
+            model: "User".into(),
+            steps: vec![SelectStep::out("Authored", "Post")],
+            columns: vec![SelectColumn::field("end", "title")],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    let GrpcWorkspaceClientError::Status(denied) = denied else {
+        panic!("expected a service status, got {denied}");
+    };
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert_public_error_is_redacted(
+        &denied,
+        &fixture.client.fingerprint,
+        &principal,
+        &fixture.client.cert,
+        &fixture.client.key,
+    );
+    assert!(!denied.message().contains("Secret"));
+
+    // A certificate the client CA signed but no principal is mapped to
+    // selects nothing, even with a live handle.
+    let select_proto = |request: SelectRequest| {
+        let request: grm_service_api::SelectRequest = request.try_into().unwrap();
+        proto::WorkspaceRuntimeRequest {
+            handle: Some(client.handle().clone()),
+            request: Some(proto::RuntimeRequest {
+                request: Some(proto::runtime_request::Request::Select(
+                    request.try_into().unwrap(),
+                )),
+            }),
+            idempotency_key: String::new(),
+        }
+    };
+    let unmapped = mtls_client(&endpoint, &fixture, &fixture.rotation)
+        .await
+        .execute_workspace(select_proto(follows.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(unmapped.code(), Code::Unauthenticated);
+    // The mapped certificate, sending the same message, is answered.
+    let answered = mtls_client(&endpoint, &fixture, &fixture.client)
+        .await
+        .execute_workspace(select_proto(follows))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        answered.response.unwrap().response.unwrap(),
+        proto::runtime_response::Response::Select(response) if response.rows.len() == 1
+    ));
+
+    client.close().await.unwrap();
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn overlapping_mtls_fingerprints_can_map_to_one_principal() {
     let fixture = MtlsFixture::new();

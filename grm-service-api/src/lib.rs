@@ -34,6 +34,11 @@ pub use audit_store::{
     SecurityAuditStoreOpenState, SecurityAuditStoreRecovery,
 };
 
+mod select;
+pub use select::{
+    SelectColumn, SelectOrder, SelectOrderBy, SelectRequest, SelectStep, select_response_from_proto,
+};
+
 #[allow(warnings)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/grm.service.v1.rs"));
@@ -782,6 +787,38 @@ impl GrpcWorkspaceClient {
             return Err(GrpcWorkspaceClientError::UnexpectedResponse("FindEdges"));
         };
         runtime_edge_find_from_proto(response)
+    }
+
+    /// Run a typed select and return its rows.
+    ///
+    /// `grm_rs::SelectRequest` documents what a select means. The request is
+    /// sent as a typed protobuf message; the service is given no query text.
+    /// A select needs the read access a find over the same root and steps
+    /// needs.
+    ///
+    /// Against a service that predates select the call fails with
+    /// `GrmError::NotSupported`.
+    pub async fn select(
+        &mut self,
+        request: grm_rs::SelectRequest,
+    ) -> GrpcWorkspaceClientResult<grm_rs::SelectResponse> {
+        let response = match self
+            .execute_service_request(ServiceRequest::Select(request.try_into()?))
+            .await
+        {
+            Err(GrpcWorkspaceClientError::Status(status))
+                if select::select_unknown_to_service(&status) =>
+            {
+                return Err(GrpcWorkspaceClientError::Runtime(
+                    grm_rs::GrmError::NotSupported(select::SELECT_UNKNOWN_TO_SERVICE),
+                ));
+            }
+            response => response?,
+        };
+        let Some(proto::runtime_response::Response::Select(response)) = response.response else {
+            return Err(GrpcWorkspaceClientError::UnexpectedResponse("Select"));
+        };
+        select_response_from_proto(response)
     }
 
     pub async fn explain(
@@ -4806,6 +4843,7 @@ struct WorkspaceOperationSummary {
     edges_read: usize,
     edges_updated: usize,
     edges_deleted: usize,
+    rows_read: usize,
 }
 
 impl WorkspaceOperationSummary {
@@ -4896,6 +4934,11 @@ impl WorkspaceOperationSummary {
                 edges_read: summary.edge_count as usize,
                 ..Self::default()
             },
+            grm_rs::RuntimeResponse::Select(selected) => Self {
+                operation: "select",
+                rows_read: selected.rows.len(),
+                ..Self::default()
+            },
         }
     }
 
@@ -4917,6 +4960,7 @@ impl WorkspaceOperationSummary {
             ("edges_read", self.edges_read),
             ("edges_updated", self.edges_updated),
             ("edges_deleted", self.edges_deleted),
+            ("rows_read", self.rows_read),
         ] {
             if count > 0 {
                 write!(log, " {name}={count}").expect("writing to a string cannot fail");
@@ -5259,7 +5303,14 @@ fn validate_secured_operation_scope(request: &ServiceRequest) -> Result<(), Secu
         ServiceRequest::Profile(request) => query_traversals(&request.query.query),
         _ => None,
     };
-    if traversals.is_some_and(|steps| steps.iter().any(|step| step.edge_model.is_none())) {
+    // A select's steps are held to the rule a find's are.
+    let select_steps = match request {
+        ServiceRequest::Select(request) => request.steps.as_slice(),
+        _ => &[],
+    };
+    if traversals.is_some_and(|steps| steps.iter().any(|step| step.edge_model.is_none()))
+        || select_steps.iter().any(|step| step.edge_model.is_none())
+    {
         return Err(SecurityScopeError::ImplicitTraversalEdge);
     }
     Ok(())
@@ -5410,6 +5461,7 @@ fn security_operations(request: &ServiceRequest, workspace: &str) -> Vec<Securit
             SecurityResourceKind::WorkspaceArtifact,
             None,
         )],
+        ServiceRequest::Select(request) => select_security_operations(request, workspace),
     }
 }
 
@@ -5480,6 +5532,48 @@ fn node_find_security_operations(
     workspace: &str,
     force_traverse: bool,
 ) -> Vec<SecurityOperation> {
+    traversal_read_security_operations(
+        root_model,
+        traversals
+            .iter()
+            .map(|step| (step.edge_model.as_deref(), step.end_model.as_str())),
+        workspace,
+        force_traverse,
+    )
+}
+
+/// What a select must be allowed to do: exactly what a find over the same
+/// root and the same steps must be.
+///
+/// A select reads the root model and, for each step, the step's link and the
+/// model at its end. Those are the only models a select can name. A column,
+/// an order term and a filter each name a position of that traversal (by its
+/// default name or its alias) and never a model, so the models they read are
+/// the ones classified here, and a name that matches no position is refused
+/// by the runtime before anything is read.
+fn select_security_operations(request: &SelectRequest, workspace: &str) -> Vec<SecurityOperation> {
+    traversal_read_security_operations(
+        &request.model,
+        request
+            .steps
+            .iter()
+            .map(|step| (step.edge_model.as_deref(), step.end_model.as_str())),
+        workspace,
+        false,
+    )
+}
+
+/// The read permissions of a traversal: the root model, then for each step
+/// (its link, the model at its end) the link and that model. A find and a
+/// select are both classified here, so neither can read what the other could
+/// not.
+fn traversal_read_security_operations<'a>(
+    root_model: &str,
+    steps: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    workspace: &str,
+    force_traverse: bool,
+) -> Vec<SecurityOperation> {
+    let steps = steps.into_iter().collect::<Vec<_>>();
     let resource = |kind, model: Option<&str>| SecurityResource {
         workspace: workspace.to_owned(),
         kind,
@@ -5489,23 +5583,20 @@ fn node_find_security_operations(
         action: SecurityAction::NodeRead,
         resource: resource(SecurityResourceKind::NodeModel, Some(root_model)),
     }];
-    if force_traverse || !traversals.is_empty() {
+    if force_traverse || !steps.is_empty() {
         operations.push(SecurityOperation {
             action: SecurityAction::Traverse,
             resource: resource(SecurityResourceKind::OperationFamily, None),
         });
     }
-    for traversal in traversals {
+    for (edge_model, end_model) in steps {
         operations.push(SecurityOperation {
             action: SecurityAction::EdgeRead,
-            resource: resource(
-                SecurityResourceKind::EdgeModel,
-                traversal.edge_model.as_deref(),
-            ),
+            resource: resource(SecurityResourceKind::EdgeModel, edge_model),
         });
         operations.push(SecurityOperation {
             action: SecurityAction::NodeRead,
-            resource: resource(SecurityResourceKind::NodeModel, Some(&traversal.end_model)),
+            resource: resource(SecurityResourceKind::NodeModel, Some(end_model)),
         });
     }
     operations
@@ -5766,6 +5857,7 @@ impl TryFrom<proto::RuntimeRequest> for ServiceRequest {
             ProtoRequest::Load(request) => Ok(Self::Load(request.try_into()?)),
             ProtoRequest::Export(request) => Ok(Self::Export(request.try_into()?)),
             ProtoRequest::Import(request) => Ok(Self::Import(request.try_into()?)),
+            ProtoRequest::Select(request) => Ok(Self::Select(request.try_into()?)),
         }
     }
 }
@@ -5801,6 +5893,7 @@ pub enum ServiceRequest {
     Import(ImportRequest),
     IndexList(IndexListRequest),
     Summary(SummaryRequest),
+    Select(SelectRequest),
 }
 
 impl ServiceRequest {
@@ -5858,6 +5951,7 @@ impl TryFrom<ServiceRequest> for grm_rs::RuntimeRequest {
             ServiceRequest::ApplyBatch(request) => Self::Batch(request.try_into()?),
             ServiceRequest::IndexList(_) => Self::Admin(grm_rs::AdminRequest::IndexList),
             ServiceRequest::Summary(_) => Self::Admin(grm_rs::AdminRequest::Summary),
+            ServiceRequest::Select(request) => Self::Select(request.try_into()?),
             ServiceRequest::Save(_)
             | ServiceRequest::Load(_)
             | ServiceRequest::Export(_)
@@ -8089,6 +8183,7 @@ fn proto_runtime_request_from_service_request(
         ServiceRequest::Profile(request) => ProtoRequest::Profile(request.try_into()?),
         ServiceRequest::ApplyBatch(request) => ProtoRequest::ApplyBatch(request.try_into()?),
         ServiceRequest::Summary(_) => ProtoRequest::Summary(proto::SummaryRequest {}),
+        ServiceRequest::Select(request) => ProtoRequest::Select(request.try_into()?),
         ServiceRequest::Query(_)
         | ServiceRequest::Save(_)
         | ServiceRequest::Load(_)
@@ -8096,7 +8191,7 @@ fn proto_runtime_request_from_service_request(
         | ServiceRequest::Import(_)
         | ServiceRequest::IndexList(_) => {
             return Err(grm_rs::GrmError::NotSupported(
-                "GrpcWorkspaceClient ergonomic helpers currently support schema/CRUD/find/explain/profile/batch/summary through ExecuteWorkspace",
+                "GrpcWorkspaceClient ergonomic helpers currently support schema/CRUD/find/select/explain/profile/batch/summary through ExecuteWorkspace",
             ));
         }
     })
@@ -8208,6 +8303,9 @@ fn proto_runtime_response(
         }
         grm_rs::RuntimeResponse::Summary(summary) => {
             ProtoResponse::Summary(proto_summary_response(summary)?)
+        }
+        grm_rs::RuntimeResponse::Select(selected) => {
+            ProtoResponse::Select(select::proto_select_response(selected)?)
         }
     };
 
