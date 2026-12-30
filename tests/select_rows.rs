@@ -971,3 +971,261 @@ async fn existing_finds_answer_as_before() {
         [6, 7, 8]
     );
 }
+
+/// What `distinct` means, written the slow way: keep a row unless it equals
+/// one already kept. Any distinct select must return exactly this over the
+/// rows of the same select without `distinct`.
+fn first_of_each(rows: &[Vec<SelectCell>]) -> Vec<Vec<SelectCell>> {
+    let mut kept: Vec<Vec<SelectCell>> = Vec::new();
+    for row in rows {
+        if !kept.contains(row) {
+            kept.push(row.clone());
+        }
+    }
+    kept
+}
+
+#[tokio::test]
+async fn distinct_tells_values_apart_exactly_as_it_did_before_it_hashed() {
+    // The writer accepts a decimal only in its one canonical form (`1.50`
+    // is refused) and stores a datetime in UTC, so two stored values of
+    // those types that are the same number or the same instant are also the
+    // same JSON. The three datetimes below are one instant.
+    let samples = [
+        "f=0.0",
+        "f=-0.0",
+        "f=1.0",
+        "n=1",
+        "n=0",
+        "amt=1.5",
+        "amt=2.5",
+        "at=2026-10-09T10:00:00Z",
+        "at=2026-10-09T10:00:00+00:00",
+        "at=2026-10-09T12:00:00+02:00",
+        "",
+        "",
+        "f=1.0 n=1",
+    ];
+    // Sample nodes 1 to 13, then Bag nodes 14 and 15, each linked to every
+    // sample, so every sample is on two paths.
+    let mut script = String::from(
+        "\
+model.define Sample sampleId n:int:optional f:float:optional amt:decimal:optional at:datetime:optional
+model.define Bag bagId name:string:required
+link.define HOLDS Bag Sample holdsId
+",
+    );
+    for sample in samples {
+        script.push_str(&format!("node.create Sample {sample}\n"));
+    }
+    script.push_str("node.create Bag name=first\nnode.create Bag name=second\n");
+    for bag in [14, 15] {
+        for sample in 1..=samples.len() {
+            script.push_str(&format!("edge.create HOLDS from={bag} to={sample}\n"));
+        }
+    }
+    let session = session_from(&script).await;
+    let field = |name: &str| SelectColumn::field("end", name).named(name);
+    let over = |columns: Vec<SelectColumn>, distinct| SelectRequest {
+        model: "Bag".into(),
+        steps: vec![SelectStep::out("HOLDS", "Sample")],
+        columns,
+        distinct,
+        ..Default::default()
+    };
+
+    // Every choice of columns answers as the slow definition does, in the
+    // same order.
+    for columns in [
+        vec![field("f")],
+        vec![field("n")],
+        vec![field("amt")],
+        vec![field("at")],
+        vec![field("f"), field("n")],
+        vec![field("n"), field("f")],
+        vec![field("f"), field("n"), field("amt"), field("at")],
+        vec![SelectColumn::var("end")],
+        vec![SelectColumn::var("edge")],
+        vec![SelectColumn::var("root"), field("f")],
+        vec![SelectColumn::field("end", "id")],
+    ] {
+        let every_path = session.select(over(columns.clone(), false)).await.unwrap();
+        let distinct = session.select(over(columns.clone(), true)).await.unwrap();
+        assert_eq!(every_path.rows.len(), 2 * samples.len());
+        assert_eq!(
+            distinct.rows,
+            first_of_each(&every_path.rows),
+            "{columns:?}"
+        );
+        // Equal cells need not be identical (a node is equal by id), so the
+        // kept row is also checked to be the first one, cell for cell.
+        assert_eq!(
+            serde_json::to_string(&distinct.rows).unwrap(),
+            serde_json::to_string(&first_of_each(&every_path.rows)).unwrap(),
+            "{columns:?}"
+        );
+    }
+
+    // And these are the answers, so a change to the equality itself shows.
+    let distinct_of = async |name: &str| {
+        let result = session.select(over(vec![field(name)], true)).await.unwrap();
+        result
+            .rows
+            .iter()
+            .map(|row| match &row[0] {
+                SelectCell::Value(value) => value.to_string(),
+                SelectCell::Null => "null".to_string(),
+                other => panic!("a field is a value or null, not {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // The two zeros are one value, and the first found is the one returned.
+    assert_eq!(distinct_of("f").await, ["0.0", "1.0", "null"]);
+    assert_eq!(distinct_of("n").await, ["null", "1", "0"]);
+    assert_eq!(
+        distinct_of("amt").await,
+        [
+            "null",
+            r#"{"$grm_type":"decimal","value":"1.5"}"#,
+            r#"{"$grm_type":"decimal","value":"2.5"}"#,
+        ]
+    );
+    assert_eq!(
+        distinct_of("at").await,
+        [
+            "null",
+            r#"{"$grm_type":"datetime","value":"2026-10-09T10:00:00Z"}"#
+        ]
+    );
+}
+
+/// Three layers of `width` nodes, every node linked to every node of the
+/// next layer: `width` cubed paths from layer A to layer C. Each node's `k`
+/// is its place in its layer.
+async fn layers(width: usize) -> SessionState {
+    let field = |name: &str| grm_rs::FieldSpec {
+        name: name.to_string(),
+        value_type: grm_rs::FieldValueType::Int,
+        required: false,
+    };
+    let mut session = SessionState::new();
+    for model in ["A", "B", "C"] {
+        session
+            .define_node(grm_rs::DefineNodeRequest {
+                name: model.into(),
+                id_field: format!("{}Id", model.to_lowercase()),
+                fields: vec![field("k")],
+            })
+            .unwrap();
+    }
+    for (name, from, to) in [("AB", "A", "B"), ("BC", "B", "C")] {
+        session
+            .define_edge(grm_rs::DefineEdgeRequest {
+                name: name.into(),
+                from_model: from.into(),
+                to_model: to.into(),
+                id_field: format!("{}Id", name.to_lowercase()),
+                fields: vec![field("w")],
+            })
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    for model in ["A", "B", "C"] {
+        let mut layer = Vec::new();
+        for k in 0..width {
+            let node = session
+                .node_create(grm_rs::NodeCreateRequest {
+                    model: model.into(),
+                    props: [("k".to_string(), json!(k))].into(),
+                })
+                .await
+                .unwrap();
+            layer.push(node.id);
+        }
+        ids.push(layer);
+    }
+    for (link, layer) in ["AB", "BC"].into_iter().enumerate() {
+        for &from in &ids[link] {
+            for &to in &ids[link + 1] {
+                session
+                    .edge_create(grm_rs::EdgeCreateRequest {
+                        model: layer.into(),
+                        from,
+                        to,
+                        props: Default::default(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    session
+}
+
+fn through_the_layers() -> SelectRequest {
+    SelectRequest {
+        model: "A".into(),
+        steps: vec![SelectStep::out("AB", "B"), SelectStep::out("BC", "C")],
+        ..Default::default()
+    }
+}
+
+/// A distinct select over 216,000 paths, of which no two give the same row.
+/// Comparing each row with every kept row would be more than twenty thousand
+/// million comparisons, minutes of work, where the same select without
+/// `distinct` takes a second or two. The bound is in terms of that plain
+/// select on the same machine, so a slow runner moves both sides. When this
+/// was written the plain select took 1.7 seconds and the distinct one 1.9.
+#[tokio::test]
+async fn distinct_over_a_large_result_costs_about_what_the_select_costs() {
+    let session = layers(60).await;
+    let every_cell = vec![
+        SelectColumn::field("root", "k").named("a"),
+        SelectColumn::field("end1", "k").named("b"),
+        SelectColumn::field("end2", "k").named("c"),
+    ];
+
+    let started = std::time::Instant::now();
+    let plain = session
+        .select(SelectRequest {
+            columns: every_cell.clone(),
+            ..through_the_layers()
+        })
+        .await
+        .unwrap();
+    let plain_took = started.elapsed();
+    assert_eq!(plain.rows.len(), 216_000);
+
+    let started = std::time::Instant::now();
+    let all_different = session
+        .select(SelectRequest {
+            columns: every_cell,
+            distinct: true,
+            ..through_the_layers()
+        })
+        .await
+        .unwrap();
+    let distinct_took = started.elapsed();
+    // No two paths agree on all three, so nothing is dropped.
+    assert_eq!(all_different.rows, plain.rows);
+
+    let many_repeats = session
+        .select(SelectRequest {
+            columns: vec![
+                SelectColumn::field("root", "k").named("a"),
+                SelectColumn::field("end2", "k").named("c"),
+            ],
+            distinct: true,
+            ..through_the_layers()
+        })
+        .await
+        .unwrap();
+    assert_eq!(many_repeats.rows.len(), 3_600);
+
+    let allowed = plain_took * 3 + std::time::Duration::from_secs(5);
+    assert!(
+        distinct_took < allowed,
+        "the distinct select took {distinct_took:?}; the same select without distinct took \
+         {plain_took:?}"
+    );
+}
