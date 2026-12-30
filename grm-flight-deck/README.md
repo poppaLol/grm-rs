@@ -906,7 +906,7 @@ The line under the Layout control is `data-testid="layout-note"`, with
 `data-reason` (`cheap` or `force-chosen`) and `data-records`.
 
 The cheap layout has its own spec, `tests/cheapLayout.visual.spec.ts`: 1,000
-records opening by model with the main thread held for less than three seconds
+records opening by model with the main thread held for less than five seconds
 (the force layout takes over eleven), the line and its count, choosing force
 (on 400 records, where it takes two seconds), 299 and 300 records, a stored
 layout, a stored force choice, a filter under the threshold, Refresh, the
