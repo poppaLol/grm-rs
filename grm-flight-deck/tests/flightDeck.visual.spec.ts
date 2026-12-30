@@ -2830,25 +2830,45 @@ test.describe("flight-deck focus from every view", () => {
     return await page.locator(".hover-preview").count() === 1 && await page.locator(".hover-preview").textContent() === record.hover;
   }
 
+  // The 3D scene with nothing in it moving. Records that can be dragged are moved again by the
+  // force layout for a few seconds after any press on one, long after the first layout settled,
+  // and the canvas says so in data-simulation ("running", then "resting"). A press that sets them
+  // moving shows there within a frame, and waiting for the camera lets several frames pass first.
+  async function sceneAtRest3d(page: Page) {
+    const canvas = page.getByTestId("graph-3d");
+    await cameraAtRest(canvas);
+    await expect(canvas).toHaveAttribute("data-simulation", "resting", { timeout: LAYOUT_TIMEOUT_MS });
+  }
+
   // The first of the given records that the pointer can be put on, with the pointer left on it.
   async function pointAtFirst3d(page: Page, records: Record3d[]): Promise<Record3d> {
-    await cameraAtRest(page.getByTestId("graph-3d"));
+    await sceneAtRest3d(page);
     for (const record of records) {
       if (await pointerIsOn3d(page, record)) return record;
     }
     throw new Error("no record of the 3D scene could be put under the pointer");
   }
 
-  // Puts the pointer on one record, reading afresh where it is drawn until the scene agrees.
-  async function pointAt3d(page: Page, id: string): Promise<Record3d> {
-    let found: Record3d | undefined;
-    await expect(async () => {
-      await cameraAtRest(page.getByTestId("graph-3d"));
-      const record = (await recordsOnScreen3d(page)).find((entry) => entry.id === id)!;
-      expect(await pointerIsOn3d(page, record)).toBe(true);
-      found = record;
-    }).toPass({ timeout: LAYOUT_TIMEOUT_MS });
-    return found!;
+  // Selects a record with one click and leaves the pointer on it, with the scene at rest: the
+  // record nearest the middle for which that can be done. The click flies the camera to the
+  // record, which is then seen along another line, and another record may now stand in front
+  // of it for good; where records can be dragged, the click also sets them drifting for a few
+  // seconds. So the scene is asked again, once nothing moves, whether the pointer is on the
+  // selected record where it is now drawn, and the next record is tried if it is not.
+  async function selectUnderPointer3d(page: Page): Promise<Record3d> {
+    const canvas = page.getByTestId("graph-3d");
+    await sceneAtRest3d(page);
+    const drawn = async (id: string) => (await recordsOnScreen3d(page)).find((entry) => entry.id === id)!;
+    for (const { id } of await recordsOnScreen3d(page)) {
+      const record = await drawn(id);
+      if (!await pointerIsOn3d(page, record)) continue;
+      await page.mouse.click(record.x, record.y);
+      await expect(canvas).toHaveAttribute("data-selected-node", id);
+      await sceneAtRest3d(page);
+      const selected = await drawn(id);
+      if (await pointerIsOn3d(page, selected)) return selected;
+    }
+    throw new Error("no record of the 3D scene stays under the pointer once it is selected");
   }
 
   // Selects a record with one click, lets the camera fly to it, then focuses on it with a
@@ -2858,18 +2878,13 @@ test.describe("flight-deck focus from every view", () => {
   async function roundTrip3d(page: Page, leave: (typeof LEAVE)[number], tolerance: number, whileFocused?: () => Promise<void>) {
     const canvas = page.getByTestId("graph-3d");
     await layoutSettled3d(page);
-    await cameraAtRest(canvas);
-    // The record nearest the middle that nothing stands in front of.
-    const nearest = await pointAtFirst3d(page, await recordsOnScreen3d(page));
-    await page.mouse.click(nearest.x, nearest.y);
-    await expect(canvas).toHaveAttribute("data-selected-node", nearest.id);
+    // The camera has flown to the record, nothing is moving, and the pointer is on it as the
+    // scene sees it: the double-click below lands on it.
+    const selected = await selectUnderPointer3d(page);
     await mark3d(page);
     const before = await state3d(page);
-    expect(before.selected).toBe(nearest.id);
+    expect(before.selected).toBe(selected.id);
     expect(before.ring).toBe(true);
-    // The camera has flown to it, and it may have drifted: the pointer goes back on it, as the
-    // scene sees it, before the double-click.
-    const selected = await pointAt3d(page, nearest.id);
     const heading = fixtureSnapshot.nodes.find((node) => node.id === selected.record)!.label;
     await expect(selectionPanel(page).getByRole("heading", { name: heading })).toBeVisible();
 
