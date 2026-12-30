@@ -743,7 +743,15 @@ The 3D tests do not sleep for fixed times. They wait for the canvas to report
 for the camera to stop moving, and for a frame that has resolved what is under
 the pointer; see `layoutSettled3d`, `cameraAtRest` and `pointerResolved` in
 `tests/flightDeckHelpers.ts`, which every spec imports. Use those in new 3D
-tests instead of `waitForTimeout`. The 3D tests also
+tests instead of `waitForTimeout`. Records that can be dragged are moved again
+by the force layout for about four seconds after any press on one, long after
+the layout first settled; the canvas reports that in `data-simulation`
+(`running`, then `resting`), and `sceneAtRest3d` in the browser spec waits for
+the camera and for that. A click also flies the camera to the record, after
+which another record can stand in front of it for good: a test that goes on to
+point at a selected record must ask the scene whether the pointer is on it (the
+`.hover-preview` status line), and choose another record when it is not, as
+`selectUnderPointer3d` does. The 3D tests also
 have a 120s limit instead of the 30s default: the force layout alone runs for
 four seconds of wall time on every rebuild.
 
