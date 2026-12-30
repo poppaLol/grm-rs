@@ -8,6 +8,7 @@ import {
   drawn2d,
   focusAtRest,
   graphCanvas,
+  laidOutAgain2d,
   LAYOUT_TIMEOUT_MS,
   longestTaskSince,
   pageErrors,
@@ -32,6 +33,18 @@ const connect = connectService;
 /** What stands in place of the graph when a snapshot is over the budget. */
 function budgetPanel(page: Page) {
   return page.getByRole("region", { name: "Too many records to draw" });
+}
+
+/**
+ * Refreshes a snapshot that is not drawn, and waits for the refresh to be over: the gateway has
+ * been asked once more, and the Refresh button, disabled while the answer is awaited, can be
+ * pressed again. The "Snapshot refreshed" notice is not waited on: it goes away by itself.
+ */
+async function refreshed(page: Page, limits: number[], refresh: () => Promise<unknown>) {
+  const asked = limits.length;
+  await refresh();
+  await expect.poll(() => limits.length).toBe(asked + 1);
+  await expect(page.getByRole("button", { name: "Refresh snapshot" })).toBeEnabled();
 }
 
 /** Any graph canvas at all: the 2D graph, the 3D graph or the focus view. */
@@ -147,7 +160,7 @@ test.describe("flight-deck drawing budget", () => {
 
   test("Draw anyway draws, and is remembered for the connection only", async ({ page }) => {
     const records = DRAWING_BUDGET_2D + 40;
-    await connectTo(page, { records, limit: records });
+    const { limits } = await connectTo(page, { records, limit: records });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-records", String(records));
@@ -163,8 +176,10 @@ test.describe("flight-deck drawing budget", () => {
     expect(await page.evaluate(() => JSON.stringify(Object.entries(localStorage).sort()))).toBe(valuesBefore);
 
     // The same connection draws again without asking: a refresh, here.
-    await page.getByRole("button", { name: "Refresh snapshot" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Snapshot refreshed" })).toBeVisible();
+    // The wait is on the graph having been laid out again, not on the "Snapshot refreshed"
+    // notice: that goes away by itself, and may do so while the page is busy drawing.
+    await laidOutAgain2d(page, () => page.getByRole("button", { name: "Refresh snapshot" }).click());
+    expect(limits).toEqual([records, records]);
     await drawn2d(page, records);
     await expect(panel).toHaveCount(0);
 
@@ -199,7 +214,7 @@ test.describe("flight-deck drawing budget", () => {
     await expect(limitForm.getByLabel("Records per model")).toHaveValue(String(offered));
 
     await limitForm.getByRole("button", { name: "Reload" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Snapshot refreshed" })).toBeVisible();
+    await expect.poll(() => limits.length).toBe(2);
     await drawn2d(page, loaded);
     await expect(panel).toHaveCount(0);
     expect(limits).toEqual([BIG, offered]);
@@ -264,8 +279,7 @@ test.describe("flight-deck drawing budget", () => {
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
 
-    await panel.getByRole("button", { name: "Refresh snapshot" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Snapshot refreshed" })).toBeVisible();
+    await refreshed(page, limits, () => panel.getByRole("button", { name: "Refresh snapshot" }).click());
     expect(limits).toEqual([BIG, BIG]);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-records", String(BIG));
@@ -278,9 +292,8 @@ test.describe("flight-deck drawing budget", () => {
     await expect(panel.locator(".drawing-budget-summary")).toContainText("The 3D view draws up to");
     await expect(anyCanvas(page)).toHaveCount(0);
 
-    await panel.getByRole("button", { name: "Refresh snapshot" }).click();
-    await expect.poll(() => limits.length).toBe(3);
-    await expect(panel.getByRole("button", { name: "Refresh snapshot" })).toBeEnabled();
+    await refreshed(page, limits, () => panel.getByRole("button", { name: "Refresh snapshot" }).click());
+    expect(limits).toHaveLength(3);
     await expect(panel).toBeVisible();
     await expect(anyCanvas(page)).toHaveCount(0);
 
@@ -415,12 +428,11 @@ test.describe("flight-deck drawing budget", () => {
     // Whether that draws is the budget's business, as for any snapshot.
     if (loaded > DRAWING_BUDGET_2D) {
       await expect(budgetPanel(page)).toHaveAttribute("data-limit", "150");
-      await budgetPanel(page).getByRole("button", { name: "Refresh snapshot" }).click();
+      await refreshed(page, limits, () => budgetPanel(page).getByRole("button", { name: "Refresh snapshot" }).click());
     } else {
       await drawn2d(page, loaded);
-      await page.getByRole("button", { name: "Refresh snapshot" }).click();
+      await laidOutAgain2d(page, () => page.getByRole("button", { name: "Refresh snapshot" }).click());
     }
-    await expect(page.getByRole("status").filter({ hasText: "Snapshot refreshed" })).toBeVisible();
     expect(limits).toEqual([150, 150]);
     expect(await storedLimits(page)).toEqual([150]);
 

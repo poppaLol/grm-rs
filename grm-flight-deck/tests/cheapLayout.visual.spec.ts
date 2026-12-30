@@ -14,7 +14,8 @@ import {
   LAYOUT_TIMEOUT_MS,
   longestTaskSince,
   markNow,
-  pageErrors
+  pageErrors,
+  TEST_3D_TIMEOUT_MS
 } from "./flightDeckHelpers";
 import { largeModelCounts } from "./largeFixture";
 
@@ -197,7 +198,7 @@ test.describe("flight-deck cheap layout", () => {
     expect(await storedStyle(page)).toBe("force");
   });
 
-  test("Refresh and the switch from 3D to 2D open by model again", async ({ page }) => {
+  test("Refresh opens by model again", async ({ page }) => {
     await connectToLargeWorkspace(page, { records: LARGE, limit: LARGE });
     await openedCheap(page, LARGE);
 
@@ -205,16 +206,25 @@ test.describe("flight-deck cheap layout", () => {
     await laidOutAgain2d(page, () => page.getByRole("button", { name: "Refresh snapshot" }).click());
     await openedCheap(page, LARGE);
     expect(await longestTaskSince(page)).toBeLessThan(HELD_LIMIT_MS);
+    expect(await storedStyle(page)).toBeNull();
+  });
 
-    // To 3D and back. The 3D scene holding the records is all that is waited for: its own
-    // layout, drawn in software, is not what this is about.
-    const dimension = page.getByRole("group", { name: "View dimension" });
-    await dimension.getByRole("button", { name: "3D" }).click();
-    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-node-count", String(LARGE), { timeout: DRAW_TIMEOUT_MS });
+  test("the switch from 3D to 2D opens by model again", async ({ page }) => {
+    // The 3D scene is drawn in software here, and holds the page for seconds at a time while
+    // it settles, so this uses no more records than the threshold asks for, and has the 3D
+    // tests' time limit.
+    test.setTimeout(TEST_3D_TIMEOUT_MS + DRAW_TIMEOUT_MS);
+    await connectToLargeWorkspace(page, { records: MODEST, limit: MODEST });
+    await openedCheap(page, MODEST);
+
+    // The 3D scene holding the records is all that is waited for: its own layout is not what
+    // this is about.
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "3D" }).click();
+    await expect(page.getByTestId("graph-3d")).toHaveAttribute("data-node-count", String(MODEST), { timeout: DRAW_TIMEOUT_MS });
     await expect(graph2d(page)).toHaveCount(0);
-    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
+    await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click({ timeout: DRAW_TIMEOUT_MS });
     await expect(graph2d(page)).toBeVisible({ timeout: DRAW_TIMEOUT_MS });
-    await openedCheap(page, LARGE);
+    await openedCheap(page, MODEST);
     expect(await storedStyle(page)).toBeNull();
   });
 
