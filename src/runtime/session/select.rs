@@ -5,7 +5,9 @@
 //! typed comparison a find uses, sort the paths, project each to a row, drop
 //! repeated rows when `distinct` is set, then offset, then limit.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use serde_json::Value;
 
@@ -219,6 +221,7 @@ impl SessionState {
         }
 
         let mut rows = Vec::with_capacity(paths.len());
+        let mut seen = request.distinct.then(SeenRows::new);
         for path in &paths {
             let row = plan
                 .graph_query
@@ -226,10 +229,9 @@ impl SessionState {
                 .into_iter()
                 .map(select_cell)
                 .collect::<Vec<_>>();
-            // Repeated rows are few in practice and cells have no total
-            // order to hash or sort by, so the first of each is found by
-            // comparing with the rows already kept.
-            if request.distinct && rows.contains(&row) {
+            if let Some(seen) = &mut seen
+                && !seen.is_first(&row, &rows)
+            {
                 continue;
             }
             rows.push(row);
@@ -528,5 +530,362 @@ fn select_cell(cell: RowCell) -> SelectCell {
         RowCell::Rel(rel) => SelectCell::Edge(stored_rel_from_kernel(&rel)),
         RowCell::Scalar(value) => SelectCell::Value(value),
         RowCell::Null => SelectCell::Null,
+    }
+}
+
+/// The rows a distinct select has kept so far, found by hash.
+///
+/// What makes two rows the same row is decided only by the equality of
+/// [`SelectCell`]. The hash narrows the search to the kept rows that could be
+/// equal, and each of those is then compared with that equality. The one
+/// thing the hash must guarantee is that equal rows hash alike, which
+/// [`hash_cell`] does by hashing no more than the equality looks at.
+///
+/// The hasher is seeded per select, so a caller cannot prepare values that
+/// all land in one bucket.
+struct SeenRows {
+    hasher: RandomState,
+    /// Hash of a row to the indexes, in the kept rows, of the rows with it.
+    by_hash: HashMap<u64, Vec<usize>>,
+}
+
+impl SeenRows {
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            by_hash: HashMap::new(),
+        }
+    }
+
+    /// Whether `row` equals none of `kept`. A first row is remembered as the
+    /// next kept row, so the caller must push it onto `kept`.
+    fn is_first(&mut self, row: &[SelectCell], kept: &[Vec<SelectCell>]) -> bool {
+        let mut hasher = self.hasher.build_hasher();
+        row.len().hash(&mut hasher);
+        for cell in row {
+            hash_cell(cell, &self.hasher, &mut hasher);
+        }
+        let same_hash = self.by_hash.entry(hasher.finish()).or_default();
+        if same_hash.iter().any(|&index| kept[index] == row) {
+            return false;
+        }
+        same_hash.push(kept.len());
+        true
+    }
+}
+
+/// Hash what the equality of [`SelectCell`] compares: the id of a node or an
+/// edge, and the whole of a value.
+fn hash_cell(cell: &SelectCell, build: &RandomState, hasher: &mut impl Hasher) {
+    match cell {
+        SelectCell::Node(node) => {
+            0u8.hash(hasher);
+            node.id.hash(hasher);
+        }
+        SelectCell::Edge(edge) => {
+            1u8.hash(hasher);
+            edge.id.hash(hasher);
+        }
+        SelectCell::Value(value) => {
+            2u8.hash(hasher);
+            hash_value(value, build, hasher);
+        }
+        SelectCell::Null => 3u8.hash(hasher),
+    }
+}
+
+/// Hash a JSON value so that two values `serde_json` calls equal hash alike.
+///
+/// A number is hashed by `serde_json`'s own hash, which agrees with its
+/// equality: `0.0` and `-0.0` are equal and hash alike, and an integer and a
+/// float are never equal. The entries of an object are combined without
+/// regard to their order, because the equality of two objects does not look
+/// at it.
+fn hash_value(value: &Value, build: &RandomState, hasher: &mut impl Hasher) {
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(value) => {
+            1u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Number(number) => {
+            2u8.hash(hasher);
+            number.hash(hasher);
+        }
+        Value::String(text) => {
+            3u8.hash(hasher);
+            text.hash(hasher);
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_value(item, build, hasher);
+            }
+        }
+        Value::Object(entries) => {
+            5u8.hash(hasher);
+            entries.len().hash(hasher);
+            let mut combined = 0u64;
+            for (key, value) in entries {
+                let mut entry = build.build_hasher();
+                key.hash(&mut entry);
+                hash_value(value, build, &mut entry);
+                combined = combined.wrapping_add(entry.finish());
+            }
+            combined.hash(hasher);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::{StoredNode, StoredRel};
+
+    /// Drop repeated rows the way a distinct select does.
+    fn distinct_by_hash(rows: &[Vec<SelectCell>]) -> Vec<Vec<SelectCell>> {
+        let mut seen = SeenRows::new();
+        let mut kept = Vec::new();
+        for row in rows {
+            if seen.is_first(row, &kept) {
+                kept.push(row.clone());
+            }
+        }
+        kept
+    }
+
+    /// What distinct did before it hashed: compare each row with every row
+    /// already kept. This is the definition the hashed version must match.
+    fn distinct_by_comparison(rows: &[Vec<SelectCell>]) -> Vec<Vec<SelectCell>> {
+        let mut kept: Vec<Vec<SelectCell>> = Vec::new();
+        for row in rows {
+            if !kept.contains(row) {
+                kept.push(row.clone());
+            }
+        }
+        kept
+    }
+
+    /// Rows compared cell for cell including the props of nodes and edges,
+    /// which the equality of a cell leaves out: the kept row must be the
+    /// first of its kind, not just one equal to it.
+    fn exactly(rows: &[Vec<SelectCell>]) -> Vec<String> {
+        rows.iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect()
+    }
+
+    fn node(id: i64, name: &str) -> SelectCell {
+        SelectCell::Node(StoredNode {
+            id,
+            labels: vec!["Thing".into()],
+            props: [("name".to_string(), json!(name))].into(),
+        })
+    }
+
+    fn edge(id: i64, from: i64, to: i64, note: &str) -> SelectCell {
+        SelectCell::Edge(StoredRel {
+            id,
+            rel_type: "LINK".into(),
+            from,
+            to,
+            props: [("note".to_string(), json!(note))].into(),
+        })
+    }
+
+    fn value(value: Value) -> SelectCell {
+        SelectCell::Value(value)
+    }
+
+    /// Cells chosen so that every pair is a case where "the same" could be
+    /// argued either way.
+    fn edge_case_cells() -> Vec<SelectCell> {
+        let reordered: Value =
+            serde_json::from_str(r#"{"value":"1.50","$grm_type":"decimal"}"#).unwrap();
+        vec![
+            SelectCell::Null,
+            // A JSON null inside a value cell is not the null cell.
+            value(Value::Null),
+            value(json!(0.0)),
+            value(json!(-0.0)),
+            value(json!(0)),
+            value(json!(1)),
+            value(json!(1.0)),
+            value(json!(-1)),
+            value(json!(u64::MAX)),
+            value(json!(i64::MIN)),
+            value(json!(1e300)),
+            value(json!(0.1 + 0.2)),
+            value(json!(0.3)),
+            value(json!(true)),
+            value(json!(false)),
+            value(json!("")),
+            value(json!("1")),
+            value(json!("true")),
+            value(json!("a")),
+            value(json!("A")),
+            // Decimals of the same number and a different scale.
+            value(json!({"$grm_type": "decimal", "value": "1.5"})),
+            value(json!({"$grm_type": "decimal", "value": "1.50"})),
+            value(reordered),
+            // The same instant written with two offsets.
+            value(json!({"$grm_type": "datetime", "value": "2026-10-09T10:00:00Z"})),
+            value(json!({"$grm_type": "datetime", "value": "2026-10-09T10:00:00+00:00"})),
+            value(json!({"$grm_type": "datetime", "value": "2026-10-09T12:00:00+02:00"})),
+            // The same text under two types.
+            value(json!({"$grm_type": "date", "value": "2026-10-09"})),
+            value(json!({"$grm_type": "uuid", "value": "2026-10-09"})),
+            value(json!([1, 2])),
+            value(json!([2, 1])),
+            value(json!([1, 2.0])),
+            value(json!([])),
+            value(json!({})),
+            // A node and an edge are the same by id alone, and a node is
+            // never the same as an edge.
+            node(1, "one"),
+            node(1, "one, renamed"),
+            node(2, "one"),
+            edge(1, 1, 2, "first"),
+            edge(1, 5, 6, "first, moved"),
+            edge(2, 1, 2, "first"),
+        ]
+    }
+
+    #[test]
+    fn equal_cells_hash_alike() {
+        let cells = edge_case_cells();
+        let build = RandomState::new();
+        let hash = |cell: &SelectCell| {
+            let mut hasher = build.build_hasher();
+            hash_cell(cell, &build, &mut hasher);
+            hasher.finish()
+        };
+        let mut equal_pairs = 0;
+        for left in &cells {
+            for right in &cells {
+                if left == right {
+                    equal_pairs += 1;
+                    assert_eq!(hash(left), hash(right), "{left:?} and {right:?}");
+                }
+            }
+        }
+        // Every cell equals itself, and these are the pairs that are equal
+        // without being identical: the two zeros, the decimal whose keys are
+        // in another order, the two nodes with id 1 and the two edges with
+        // id 1, each counted in both directions.
+        assert_eq!(equal_pairs, cells.len() + 2 * 4);
+    }
+
+    #[test]
+    fn the_equality_distinct_uses_is_the_one_it_always_used() {
+        let equal = |left: Value, right: Value| value(left) == value(right);
+        // Zero is zero whatever its sign.
+        assert!(equal(json!(0.0), json!(-0.0)));
+        // An integer and a float are different values even when they are the
+        // same number, and so are decimals of different scale and one instant
+        // written with two offsets. The comparison is of the stored JSON.
+        assert!(!equal(json!(1), json!(1.0)));
+        assert!(!equal(json!(0), json!(0.0)));
+        assert!(!equal(
+            json!({"$grm_type": "decimal", "value": "1.5"}),
+            json!({"$grm_type": "decimal", "value": "1.50"})
+        ));
+        assert!(!equal(
+            json!({"$grm_type": "datetime", "value": "2026-10-09T10:00:00Z"}),
+            json!({"$grm_type": "datetime", "value": "2026-10-09T12:00:00+02:00"})
+        ));
+        assert!(SelectCell::Null == SelectCell::Null);
+        assert!(SelectCell::Null != value(Value::Null));
+        assert!(node(1, "one") == node(1, "one, renamed"));
+        assert!(node(1, "one") != edge(1, 1, 2, "first"));
+    }
+
+    #[test]
+    fn hashing_keeps_the_rows_that_comparing_kept() {
+        let cells = edge_case_cells();
+
+        // Every cell alone, twice over, so each has a repeat.
+        let mut rows: Vec<Vec<SelectCell>> = cells.iter().map(|cell| vec![cell.clone()]).collect();
+        rows.extend(cells.iter().rev().map(|cell| vec![cell.clone()]));
+        // Every pair of cells, so equality is tested at both positions and a
+        // row is not confused with the row of its cells swapped.
+        for left in &cells {
+            for right in &cells {
+                rows.push(vec![left.clone(), right.clone()]);
+            }
+        }
+        // Rows of different lengths, and the row with no cells.
+        rows.push(vec![]);
+        rows.push(vec![]);
+        rows.push(vec![SelectCell::Null, SelectCell::Null, SelectCell::Null]);
+
+        let hashed = distinct_by_hash(&rows);
+        let compared = distinct_by_comparison(&rows);
+        assert_eq!(exactly(&hashed), exactly(&compared));
+        assert!(hashed.len() < rows.len());
+
+        // The first of two equal rows is the one kept.
+        let renamed = distinct_by_hash(&[vec![node(1, "one")], vec![node(1, "one, renamed")]]);
+        assert_eq!(exactly(&renamed), exactly(&[vec![node(1, "one")]]));
+        let zeros = distinct_by_hash(&[vec![value(json!(-0.0))], vec![value(json!(0.0))]]);
+        assert_eq!(exactly(&zeros), exactly(&[vec![value(json!(-0.0))]]));
+    }
+
+    #[test]
+    fn hashing_keeps_the_rows_that_comparing_kept_over_many_mixed_rows() {
+        let cells = edge_case_cells();
+        // A fixed pseudo-random sequence: the test is the same every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let rows: Vec<Vec<SelectCell>> = (0..4_000)
+            .map(|_| (0..2).map(|_| cells[next(cells.len())].clone()).collect())
+            .collect();
+        let hashed = distinct_by_hash(&rows);
+        assert_eq!(exactly(&hashed), exactly(&distinct_by_comparison(&rows)));
+        assert!(hashed.len() > 100 && hashed.len() < rows.len());
+    }
+
+    /// 200,000 rows of which 100,000 are different. Comparing each row with
+    /// every kept row is ten thousand million row comparisons: 31 seconds in
+    /// an optimised build on the machine this was written on, and longer in
+    /// the unoptimised build tests run in. Hashing took 0.13 seconds
+    /// unoptimised. The bound sits between the two with a wide margin on
+    /// both sides, so a slow runner does not fail it and the quadratic
+    /// version cannot pass it.
+    #[test]
+    fn distinct_over_a_large_result_is_linear() {
+        const ROWS: usize = 200_000;
+        const DIFFERENT: usize = 100_000;
+        let rows: Vec<Vec<SelectCell>> = (0..ROWS)
+            .map(|index| {
+                let key = index % DIFFERENT;
+                vec![
+                    value(json!(format!("project-{}", key % 1_000))),
+                    value(json!(key / 1_000)),
+                    SelectCell::Null,
+                ]
+            })
+            .collect();
+
+        let started = Instant::now();
+        let kept = distinct_by_hash(&rows);
+        let elapsed = started.elapsed();
+
+        assert_eq!(kept.len(), DIFFERENT);
+        assert_eq!(exactly(&kept), exactly(&rows[..DIFFERENT]));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "distinct over {ROWS} rows took {elapsed:?}"
+        );
     }
 }

@@ -26,6 +26,15 @@ where.
   this answers a select with `INVALID_ARGUMENT`; the Rust client reports that
   as not supported.
 
+### Changed
+
+- **`distinct` in a select takes time in proportion to the rows.** It found
+  repeated rows by comparing each row with every row already kept, which for
+  200,000 rows of which half are different took about half a minute. It now
+  finds them by hash. The rows returned and their order are unchanged, and
+  so is what makes two rows the same: a node or an edge by id, a value by
+  its stored form, null equal to null.
+
 ## 0.4.0
 
 The previous release was Python package 0.3.0 (tag `grm-python-v0.3.0`). The
