@@ -177,6 +177,40 @@ fn emit_rows_from_bindings(tx: &InMemoryTx, bindings: Vec<Binding>) -> Vec<Query
     rows
 }
 
+/// A filter on a root node of a bounded path match.
+pub type RootFilter<'a> = &'a (dyn Fn(&StoredNode) -> bool + Send + Sync);
+
+/// A filter on one step of a bounded path match: the step counting from 0,
+/// the relationship it followed and the node it reached.
+pub type StepFilter<'a> = &'a (dyn Fn(usize, &StoredRel, &StoredNode) -> bool + Send + Sync);
+
+/// What bounds [`InMemoryTx::execute_graph_paths_bounded`].
+#[derive(Clone, Copy, Default)]
+pub struct PathBounds<'a> {
+    /// The most paths that may reach any one step of the traversal: the
+    /// roots, the paths that reach the end of the first hop, and so on to
+    /// the complete paths. One more than this at any step ends the match
+    /// with [`BoundedPaths::TooMany`]. `None` is no bound.
+    pub max_paths: Option<usize>,
+    /// Stop once this many complete paths are found. They are the first
+    /// paths the unbounded match would return. `None` finds every path.
+    pub enough: Option<usize>,
+    /// Keep only the roots this admits.
+    pub admit_root: Option<RootFilter<'a>>,
+    /// Keep only the steps this admits.
+    pub admit_step: Option<StepFilter<'a>>,
+}
+
+/// The outcome of [`InMemoryTx::execute_graph_paths_bounded`].
+#[derive(Debug)]
+pub enum BoundedPaths {
+    /// Every matched path, or the first `enough` of them.
+    Matched(QueryResult),
+    /// More than `max_paths` paths reached `step`: 0 for the roots, `n` for
+    /// the end of the `n`th hop. No paths are returned.
+    TooMany { step: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub root: i64,
@@ -894,6 +928,100 @@ impl InMemoryTx {
         let bindings = Self::traverse_hops(self, bindings, &ctx).await?;
         let rows = emit_rows_from_bindings(self, bindings);
         Ok(QueryResult { rows })
+    }
+
+    /// Match paths as [`InMemoryTx::execute_graph_paths`] does, in the same
+    /// order, within the bounds and filters of `bounds`.
+    ///
+    /// The paths are found depth first: one root's paths are completed
+    /// before the next root is started. That is the order
+    /// `execute_graph_paths` returns, but nothing is held beyond the complete
+    /// paths found so far and one node's neighbours per step, so the memory
+    /// used is bounded by `max_paths` and not by the size of the traversal.
+    ///
+    /// A filter is applied where the path reaches the record it reads, so a
+    /// path that fails one is dropped there and is neither extended nor
+    /// counted.
+    pub async fn execute_graph_paths_bounded(
+        &mut self,
+        q: &GraphQuery,
+        bounds: PathBounds<'_>,
+    ) -> Result<BoundedPaths> {
+        let ctx = ExecCtx::build(q)?;
+        let over = |count: usize| bounds.max_paths.is_some_and(|max| count > max);
+        let enough = |found: usize| bounds.enough.is_some_and(|enough| found >= enough);
+
+        let mut found = Vec::new();
+        if enough(0) {
+            return Ok(BoundedPaths::Matched(QueryResult { rows: vec![] }));
+        }
+
+        let mut roots = Self::seed_roots(self, &ctx.root_nm);
+        if let Some(admit_root) = bounds.admit_root {
+            roots.retain(|binding| {
+                self.visible_node(binding.root)
+                    .is_some_and(|node| admit_root(&node))
+            });
+        }
+        // How many paths have reached each step: the roots, then the paths
+        // that got as far as each hop's end.
+        let mut reached = vec![0usize; ctx.hops.len() + 1];
+        // A match that finds every path will follow every path it comes to,
+        // so a path is counted when it is found and too many are refused
+        // before any of them is followed. A match that may stop early counts
+        // a path only when it starts to follow it, so it is not refused for
+        // paths it never needed.
+        let stops_early = bounds.enough.is_some();
+        if !stops_early {
+            reached[0] = roots.len();
+            if over(reached[0]) {
+                return Ok(BoundedPaths::TooMany { step: 0 });
+            }
+        }
+
+        // One iterator per step of the path being extended. The last one
+        // yields complete paths.
+        let mut pending = vec![roots.into_iter()];
+        'paths: while let Some(step) = pending.len().checked_sub(1) {
+            let Some(binding) = pending[step].next() else {
+                pending.pop();
+                continue;
+            };
+            if stops_early {
+                reached[step] += 1;
+                if over(reached[step]) {
+                    return Ok(BoundedPaths::TooMany { step });
+                }
+            }
+            let Some(hop) = ctx.hops.get(step) else {
+                found.push(binding);
+                if enough(found.len()) {
+                    break 'paths;
+                }
+                continue;
+            };
+            let rel_type = hop.rel_type.map(|t| t as &str);
+            let mut pairs = match hop.dir {
+                Direction::Out => self.outgoing(binding.cur, rel_type).await?,
+                Direction::In => self.incoming(binding.cur, rel_type).await?,
+                Direction::Both => self.both(binding.cur, rel_type).await?,
+            };
+            if let Some(admit_step) = bounds.admit_step {
+                pairs.retain(|(rel, end)| admit_step(step, rel, end));
+            }
+            let next = Self::traverse_single_hop_pure(hop, &binding, pairs);
+            if !stops_early {
+                reached[step + 1] += next.len();
+                if over(reached[step + 1]) {
+                    return Ok(BoundedPaths::TooMany { step: step + 1 });
+                }
+            }
+            pending.push(next.into_iter());
+        }
+
+        Ok(BoundedPaths::Matched(QueryResult {
+            rows: emit_rows_from_bindings(self, found),
+        }))
     }
 
     /// Execute a [`Return::Row`](crate::dsl::Return::Row) query and return

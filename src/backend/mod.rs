@@ -15,7 +15,7 @@ pub use cypher::{CypherQuery, graph_query_to_cypher};
 pub use graph::*;
 pub use graphpersistence::GraphPersistence;
 pub use graphstore::GraphStore;
-pub use inmemory::InMemoryBackend;
+pub use inmemory::{BoundedPaths, InMemoryBackend, PathBounds, RootFilter, StepFilter};
 #[cfg(feature = "neo4j")]
 pub use neo4j::{Neo4jBackend, Neo4jConfig, Neo4jTx};
 pub use persisted::PersistedGraphStore;

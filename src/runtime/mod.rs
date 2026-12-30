@@ -78,8 +78,8 @@ pub use select::{
     SelectRequest, SelectResponse, SelectStep,
 };
 pub use session::{
-    CliSession, SessionCompactSummary, SessionFindResult, SessionState, write_link_show,
-    write_model_show,
+    CliSession, DEFAULT_MAX_SELECT_PATHS, SessionCompactSummary, SessionFindResult, SessionState,
+    write_link_show, write_model_show,
 };
 pub use storage_layout::StorageFormat;
 pub use value::{

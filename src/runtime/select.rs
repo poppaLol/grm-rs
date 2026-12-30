@@ -40,11 +40,39 @@
 //! two paths that produce the same cells produce two rows. Direction `both`
 //! follows a self-loop once.
 //!
-//! The order of operations is: match every path, filter whole paths, sort
-//! the paths, project each path to a row, drop repeated rows when `distinct`
-//! is set (keeping the first), then apply `offset`, then `limit`. With no
-//! `order` the rows come back in match order, which a caller should not rely
-//! on.
+//! The order of operations is: match every path that passes the filters,
+//! sort the paths, project each path to a row, drop repeated rows when
+//! `distinct` is set (keeping the first), then apply `offset`, then `limit`.
+//! With no `order` the rows come back in match order, which a caller should
+//! not rely on.
+//!
+//! # Bounds
+//!
+//! `offset` and `limit` bound the rows returned, not the work: every path is
+//! matched before the rows are sorted or made distinct. So the paths a select
+//! may match are bounded, by `max_select_paths` of the session
+//! ([`SessionState::set_max_select_paths`](crate::SessionState::set_max_select_paths),
+//! [`DEFAULT_MAX_SELECT_PATHS`](crate::DEFAULT_MAX_SELECT_PATHS) to begin
+//! with).
+//!
+//! The bound holds at every step of the traversal: no more than that many
+//! roots may match, no more than that many paths may reach the end of the
+//! first step, and so on to the complete paths. A filter is applied at the
+//! step that reaches the record it reads, and a path it drops is not
+//! counted. A select that goes over the bound at any step fails with
+//! [`GrmError::LimitExceeded`](crate::GrmError::LimitExceeded), which names
+//! the bound, its value and the step. It never returns the rows of the paths
+//! it had matched so far: part of a result is not the result (ADR 0017).
+//! Matching stops at the first path over the bound, so the bound limits the
+//! memory a select takes as well as its time.
+//!
+//! A select with a `limit`, no `order` and no `distinct` returns the first
+//! rows in match order, so it stops matching once it has `offset + limit`
+//! paths and is counted only for the paths it followed. Such a select can
+//! look at the start of a traversal far larger than the bound. With an
+//! `order` or `distinct` every path is needed and the limit does not help.
+//!
+//! There is no time limit. A find is not bounded by any of this.
 //!
 //! # Cells
 //!

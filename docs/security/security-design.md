@@ -626,6 +626,11 @@ model. Repeated mutations of the same model do not produce repeated permission
 checks or audit entries; these entries describe required permissions rather
 than mutation counts. The separate secured batch operation limit defaults to
 128 and can be changed with `ServiceSecurityConfig::with_max_batch_operations`.
+A select is bounded by the paths it may match, 100,000 in every profile,
+changed with `ServiceSecurityConfig::with_max_select_paths` or the service
+binary's `GRM_SERVICE_MAX_SELECT_PATHS`; a select over it is answered
+`ResourceExhausted` and audited as a runtime failure with the reason
+`LimitExceeded`.
 Audit classification bounds still reject excessive distinct permissions with
 `InvalidArgument`; audit events that exceed the sink's byte budget return
 `ResourceExhausted` with a size-limit message. Oversized authorization or

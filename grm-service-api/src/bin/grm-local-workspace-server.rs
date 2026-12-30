@@ -17,6 +17,7 @@ const GRM_SERVICE_SECURITY_CONFIG_ENV: &str = "GRM_SERVICE_SECURITY_CONFIG";
 const GRM_SERVICE_AUDIT_MAX_EVENTS_ENV: &str = "GRM_SERVICE_AUDIT_MAX_EVENTS";
 const GRM_SERVICE_AUDIT_MAX_BYTES_ENV: &str = "GRM_SERVICE_AUDIT_MAX_BYTES";
 const GRM_SERVICE_AUDIT_MAX_AGE_DAYS_ENV: &str = "GRM_SERVICE_AUDIT_MAX_AGE_DAYS";
+const GRM_SERVICE_MAX_SELECT_PATHS_ENV: &str = "GRM_SERVICE_MAX_SELECT_PATHS";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,11 +28,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let workspace_root = prepare_workspace_root(args.next().map(PathBuf::from))?;
 
-    let security = service_security_config_from_env(|key| env::var_os(key))?
-        .with_durable_audit_retention(
-            &workspace_root,
-            audit_retention_from_env(|key| env::var_os(key))?,
-        )?;
+    let mut security = service_security_config_from_env(|key| env::var_os(key))?;
+    if let Some(max_select_paths) = max_select_paths_from_env(|key| env::var_os(key))? {
+        security = security.with_max_select_paths(max_select_paths);
+    }
+    println!(
+        "a select may match at most {} paths ({GRM_SERVICE_MAX_SELECT_PATHS_ENV})",
+        security.max_select_paths()
+    );
+    let security = security.with_durable_audit_retention(
+        &workspace_root,
+        audit_retention_from_env(|key| env::var_os(key))?,
+    )?;
     security.validate_bind_addr(addr)?;
     // Taken after the durable audit store is selected so reloads are audited there.
     let reloader = security.policy_reloader();
@@ -161,6 +169,32 @@ fn audit_retention_from_env(
         retention.max_age = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
     }
     Ok(retention)
+}
+
+/// The most paths one select may match, when the operator has set it. Unset
+/// keeps the default. An invalid value stops the service rather than running
+/// with a bound the operator did not ask for.
+fn max_select_paths_from_env(
+    getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> io::Result<Option<usize>> {
+    getenv(GRM_SERVICE_MAX_SELECT_PATHS_ENV)
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{GRM_SERVICE_MAX_SELECT_PATHS_ENV} must be a whole number from 1 \
+                             to {}",
+                            usize::MAX
+                        ),
+                    )
+                })
+        })
+        .transpose()
 }
 
 fn prepare_workspace_root(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
@@ -383,6 +417,30 @@ mod tests {
                 (key == GRM_SERVICE_AUDIT_MAX_EVENTS_ENV).then_some(invalid.into())
             })
             .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn the_select_path_bound_comes_from_the_environment_and_rejects_invalid_values() {
+        assert_eq!(max_select_paths_from_env(|_| None).unwrap(), None);
+        // Unset, the service keeps the runtime's default.
+        assert_eq!(
+            service_security_config_from_env(|_| None)
+                .unwrap()
+                .max_select_paths(),
+            grm_rs::DEFAULT_MAX_SELECT_PATHS
+        );
+
+        let set = |value: &'static str| {
+            max_select_paths_from_env(move |key| {
+                (key == GRM_SERVICE_MAX_SELECT_PATHS_ENV).then_some(value.into())
+            })
+        };
+        assert_eq!(set("250000").unwrap(), Some(250_000));
+        assert_eq!(set(" 1 ").unwrap(), Some(1));
+        for invalid in ["0", "-1", "lots", "", "1.5"] {
+            let error = set(invalid).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
         }
     }

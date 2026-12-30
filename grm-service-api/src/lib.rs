@@ -1024,6 +1024,9 @@ pub struct InProcessWorkspaceService {
     local_workspace_root: Option<PathBuf>,
     // Starts every handle this service run issues. Chosen with the first handle.
     handle_run_id: Option<String>,
+    // The most paths a select may match, applied to every request. `None`
+    // leaves each workspace session at the runtime's default.
+    max_select_paths: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1042,6 +1045,13 @@ impl InProcessWorkspaceService {
             local_workspace_root: Some(root.into()),
             ..Self::default()
         }
+    }
+
+    /// Set the most paths a select may match in any workspace of this
+    /// service. Until this is called a select is bounded by
+    /// [`grm_rs::DEFAULT_MAX_SELECT_PATHS`].
+    pub fn set_max_select_paths(&mut self, max_select_paths: usize) {
+        self.max_select_paths = Some(max_select_paths);
     }
 
     pub fn set_local_workspace_root(&mut self, root: impl Into<PathBuf>) {
@@ -1260,7 +1270,13 @@ impl InProcessWorkspaceService {
                 replayed: true,
             });
         }
+        let max_select_paths = self.max_select_paths;
         let workspace = self.workspace_mut(&handle)?;
+        // Set on every request: a workspace's session is replaced when it is
+        // reloaded, and the service's value may have changed since it opened.
+        if let Some(max_select_paths) = max_select_paths {
+            workspace.state_mut().set_max_select_paths(max_select_paths);
+        }
         let outcome = match workspace.execute_runtime(runtime_request).await {
             Ok(outcome) => outcome,
             Err(error) if workspace.has_failed_save() => {
@@ -2887,6 +2903,7 @@ pub struct ServiceSecurityConfig {
     policy_state: SharedSecurityPolicyState,
     reload_source: Option<PathBuf>,
     max_batch_operations: usize,
+    max_select_paths: usize,
     audit_sink: Arc<dyn SecurityAuditSink>,
 }
 
@@ -2906,6 +2923,7 @@ impl ServiceSecurityConfig {
             ),
             reload_source: None,
             max_batch_operations: usize::MAX,
+            max_select_paths: grm_rs::DEFAULT_MAX_SELECT_PATHS,
             audit_sink: Arc::new(BoundedSecurityAuditSink::default_local()),
         }
     }
@@ -2925,6 +2943,7 @@ impl ServiceSecurityConfig {
             ),
             reload_source: None,
             max_batch_operations: usize::MAX,
+            max_select_paths: grm_rs::DEFAULT_MAX_SELECT_PATHS,
             audit_sink: Arc::new(BoundedSecurityAuditSink::default_local()),
         }
     }
@@ -2938,6 +2957,7 @@ impl ServiceSecurityConfig {
             ),
             reload_source: None,
             max_batch_operations: 128,
+            max_select_paths: grm_rs::DEFAULT_MAX_SELECT_PATHS,
             audit_sink: Arc::new(BoundedSecurityAuditSink::default_local()),
         }
     }
@@ -2979,6 +2999,20 @@ impl ServiceSecurityConfig {
     pub fn with_max_batch_operations(mut self, max_batch_operations: usize) -> Self {
         self.max_batch_operations = max_batch_operations;
         self
+    }
+
+    /// Set the most paths one select may match. Every profile starts with
+    /// [`grm_rs::DEFAULT_MAX_SELECT_PATHS`]. A select that goes over it is
+    /// answered `RESOURCE_EXHAUSTED` and returns no rows. Finds are not
+    /// bounded by it.
+    pub fn with_max_select_paths(mut self, max_select_paths: usize) -> Self {
+        self.max_select_paths = max_select_paths;
+        self
+    }
+
+    /// The most paths one select may match.
+    pub fn max_select_paths(&self) -> usize {
+        self.max_select_paths
     }
 
     pub fn with_audit_sink(mut self, audit_sink: Arc<dyn SecurityAuditSink>) -> Self {
@@ -4031,13 +4065,14 @@ fn audit_runtime_success(service: &GrpcWorkspaceService, request: &SecurityAudit
 fn audit_runtime_failure(
     service: &GrpcWorkspaceService,
     request: &SecurityAuditRequest,
+    reason: SecurityAuditReason,
     durability: SecurityAuditDurabilityOutcome,
 ) {
     let mut event = service.audit_event(
         request,
         SecurityAuditStage::Runtime,
         SecurityAuditDecision::Error,
-        SecurityAuditReason::RuntimeFailed,
+        reason,
     );
     event.runtime_outcome = SecurityAuditRuntimeOutcome::Failed;
     event.durability_outcome = durability;
@@ -4415,7 +4450,12 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         let response = match self.inner.lock().await.open_workspace(request) {
             Ok(response) => response,
             Err(error) => {
-                audit_runtime_failure(self, &audit, SecurityAuditDurabilityOutcome::NotCommitted);
+                audit_runtime_failure(
+                    self,
+                    &audit,
+                    SecurityAuditReason::RuntimeFailed,
+                    SecurityAuditDurabilityOutcome::NotCommitted,
+                );
                 return Err(workspace_status(error));
             }
         };
@@ -4540,6 +4580,7 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
             },
         )?;
         audit_admission_allow(self, &audit).map_err(security_status)?;
+        service.set_max_select_paths(self.security.max_select_paths);
         let response = match service.execute_runtime(request).await {
             Ok(response) => response,
             Err(error) => {
@@ -4554,7 +4595,15 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
                 {
                     eprintln!("workspace '{workspace}': {detail}");
                 }
-                audit_runtime_failure(self, &audit, durability);
+                // A request refused for the work it would take is recorded
+                // as that, not as a failure of the runtime.
+                let reason = match &error {
+                    WorkspaceServiceError::Runtime(grm_rs::GrmError::LimitExceeded(_)) => {
+                        SecurityAuditReason::LimitExceeded
+                    }
+                    _ => SecurityAuditReason::RuntimeFailed,
+                };
+                audit_runtime_failure(self, &audit, reason, durability);
                 return Err(workspace_status(error));
             }
         };
@@ -4668,7 +4717,12 @@ impl proto::grm_service_server::GrmService for GrpcWorkspaceService {
         let response = match service.close_workspace(request) {
             Ok(response) => response,
             Err(error) => {
-                audit_runtime_failure(self, &audit, SecurityAuditDurabilityOutcome::NotCommitted);
+                audit_runtime_failure(
+                    self,
+                    &audit,
+                    SecurityAuditReason::RuntimeFailed,
+                    SecurityAuditDurabilityOutcome::NotCommitted,
+                );
                 return Err(workspace_status(error));
             }
         };
@@ -5676,6 +5730,8 @@ fn workspace_status(error: WorkspaceServiceError) -> Status {
 fn proto_status(error: grm_rs::GrmError) -> Status {
     match error {
         grm_rs::GrmError::NotSupported(message) => Status::unimplemented(message),
+        // The code the batch operation limit answers with.
+        error @ grm_rs::GrmError::LimitExceeded(_) => Status::resource_exhausted(error.to_string()),
         // The runtime's messages name server file paths, which the public
         // contract does not expose; the service log keeps the detail.
         error @ grm_rs::GrmError::WorkspaceInUse(_) => {
