@@ -6,16 +6,15 @@
 import type { FlightDeckNode } from "./types";
 
 /**
- * The most records the 2D view draws without asking. Chosen by the owner, not by the
- * measurement alone (see the README, "Drawing Budget"). The force layout, which is the
- * default, works out every pair of records on the main thread before anything is drawn; in
- * the two-core test container that takes a second at 300 records and about twelve at this
- * size. The container is far slower than the machines the app is used on, where workspaces of
- * 678 and 895 records are drawn in 2D every day without complaint, so the budget sits above
- * those and still stops a workspace of 4,400. The cost is quadratic (twice the records, four
- * times the wait), so it should not go much higher.
+ * The most records the 2D view draws without asking. Set by measurement (see the README,
+ * "Drawing Budget"). A snapshot this large opens in the "By model" layout, not the force layout
+ * (src/cheapLayout.ts), and in the two-core test container that holds the main thread for one
+ * second at this size. What limits it now is Cytoscape itself: building 5,000 records and
+ * 8,600 links and drawing them the first time, and after that about 55 ms for each frame while
+ * the graph is panned or zoomed, where 1,000 records take 20 ms. Twice this size opens in
+ * under two seconds but moves at a few frames a second.
  */
-export const DRAWING_BUDGET_2D: number = 1000;
+export const DRAWING_BUDGET_2D: number = 5000;
 
 /**
  * The most records the 3D view draws without asking. Its layout runs a little each frame
