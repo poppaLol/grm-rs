@@ -521,6 +521,8 @@ and returns to `Connect` after disconnection without removing the profile.
 Connection state is session-local, not a persistent service health guarantee.
 Data force layouts use the canvas aspect ratio; Schema starts in a label-aware
 grid. Each view retains its own layout choice while switching between tabs.
+From 300 records the Data view opens in the By model layout instead of the
+force layout; see [Cheap Layout](#cheap-layout).
 
 Selection details collapse completely, leaving a reopen icon in the graph
 toolbar rather than an empty rail. The panel's left edge is a separator: drag
@@ -537,8 +539,8 @@ hidden bars, not part of a profile or workspace. Below 980px the panel stacks
 under the graph at full width and has no edge to drag. The 2D graph follows the
 edge as it moves, framed below its toolbar whatever height the toolbar has at
 that width. A new canvas size moves no record in a layout that places records
-by their links and groups (force, groups, circle, container map, ordered
-bands): only the framing changes, so opening the selection panel beside a
+by their links and groups (force, by model, groups, circle, container map,
+ordered bands): only the framing changes, so opening the selection panel beside a
 force layout leaves the records being looked at where they are. A layout
 arranged to the shape of the canvas (grid, hierarchy) is laid out again once
 the edge stops. A force layout, spread to the proportions of the canvas it was
@@ -583,7 +585,7 @@ without asking first.
 
 | View | Budget | Constant (`src/drawingBudget.ts`) |
 | --- | --- | --- |
-| 2D | 1,000 records | `DRAWING_BUDGET_2D` |
+| 2D | 5,000 records | `DRAWING_BUDGET_2D` |
 | 3D | 1,500 records | `DRAWING_BUDGET_3D` |
 
 A snapshot at or under the budget is drawn exactly as before. Over it, nothing
@@ -603,7 +605,7 @@ records of each model, and three ways on:
   disconnect, connect again, change profile or reload the page, and it is never
   written to browser storage.
 
-When the other view has room for the snapshot (the 3D budget is the larger), the
+When the other view has room for the snapshot (the 2D budget is the larger), the
 region says so, and the 2D/3D switch in its corner draws it there.
 
 The budget counts the records about to be drawn: the loaded snapshot after the
@@ -614,9 +616,13 @@ tab, the Design tab's preview, and on leaving the focus view), because it is
 made in one place from the records and the view. The focus view is exempt: it
 has its own record cap. So is the Schema tab, which draws models, not records.
 
-Links are not counted. Measured with half, the same, twice and four times the
-links of a real workspace, the time follows the records: more links than about
-1.7 for each record cost nothing more, and fewer make the layout quicker.
+Links are not counted. Measured in the force layout with half, the same, twice
+and four times the links of a real workspace, the time follows the records:
+more links than about 1.7 for each record cost nothing more, and fewer make the
+layout quicker.
+
+A snapshot drawn after "Draw anyway" is laid out as any large snapshot is: by
+model, unless another layout was chosen (see [Cheap Layout](#cheap-layout)).
 
 ### How the budgets were set
 
@@ -624,8 +630,57 @@ links of a real workspace, the time follows the records: more links than about
 sizes (`tests/largeFixture.ts`, 1.72 links for each record, as a real project
 memory has) and reports the longest single stretch for which the main thread
 was held (the longest "long task") from Connect until the layout has settled
-and been drawn. In the Playwright container on two cores of an Apple M-series
-machine, 2D, the default force layout:
+and been drawn, and in 2D how long a frame takes while the drawn graph is
+panned and zoomed. All figures here are from the Playwright container on two
+cores of an Apple M-series machine. The owner's own machine is at most about
+twice as fast.
+
+The 2D view opens a snapshot of this size in the By model layout (see
+[Cheap Layout](#cheap-layout)):
+
+| Records | Links | Main thread held for | All blocking | A frame of pan or zoom |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1,720 | 0.24 s | 0.24 s | 19 ms |
+| 2,000 | 3,440 | 0.49 s | 0.54 s | 29 ms |
+| 3,000 | 5,160 | 0.69 s | 0.81 s | 51 ms |
+| 5,000 | 8,600 | 0.97 s | 1.28 s | 56 ms |
+| 8,000 | 13,760 | 1.44 s | 2.02 s | 83 ms |
+| 12,000 | 20,640 | 2.18 s | 3.38 s | 258 ms |
+
+The layout itself is no part of that: placing 5,000 records by model takes a
+few milliseconds. The time is Cytoscape's: building its elements (0.7 s at
+5,000 records), the first drawing, and then every frame. So the 2D budget is
+5,000 records, where opening holds the page for one second and the graph still
+moves at about 18 frames a second in a container with no GPU. Twice that many
+open in under two seconds, but a frame then takes a tenth of a second or more.
+5,000 also covers the real workspace of 4,437 records and 7,642 links that the
+budget was first made to stop.
+
+The other 2D layouts were measured at 5,000 records, each stored for the
+workspace before the app started (`MEASURE_LAYOUT`, `MEASURE_OVERLAY`):
+
+| Layout at 5,000 records | Main thread held for | All blocking | A frame of pan or zoom |
+| --- | ---: | ---: | ---: |
+| By model | 0.97 s | 1.28 s | 56 ms |
+| Grid | 0.98 s | 1.30 s | 55 ms |
+| Circle | 1.01 s | 1.31 s | 94 ms |
+| Groups | 1.08 s | 1.41 s | 55 ms |
+| Hierarchy | 1.30 s | 1.61 s | 53 ms |
+| Container map (one rule, Ticket holds Commit) | 1.69 s | 2.48 s | 243 ms |
+| Ordered bands (Ticket by status) | 0.11 s | 0.07 s | 17 ms |
+
+The container map is the slowest: it opens in under two seconds, but its
+regions make each frame cost a quarter of a second at this size. Ordered bands
+draw only the banded model's records and what they hold, so they are quick.
+
+Before this was measured, a layout that moved every record also ran a search
+for the selected record once for each record moved (the selection reticule
+follows it). That grew with the square of the records and held the page for
+2.3 s of the 3.3 s that 5,000 records then took. The reticule now waits for
+the layout to stop.
+
+The force layout is why there was a budget of 1,000 before. Opening straight
+into it (which no longer happens from 300 records) was measured as:
 
 | Records | Links | Main thread held for |
 | ---: | ---: | ---: |
@@ -644,17 +699,8 @@ machine, 2D, the default force layout:
 | 5,000 | 8,600 | 280.7 s |
 
 The force layout works out every pair of records, so twice the records take
-four times as long. The other 2D layouts are quicker, but the view opens in
-the force layout, so the budget is set by it.
-
-By these figures the largest size held for about a second is 300 records. The
-2D budget is not that: it is 1,000, chosen by the owner. The container is far
-slower than the machines the app is used on, where workspaces of 678 and 895
-records are drawn in 2D every day without complaint, and a budget of 300 would
-stop them. 1,000 keeps those drawing as they always have and still stops a
-workspace of 4,400 records. Because the cost is quadratic the budget should not
-go much higher: 1,500 records take more than twice as long as 1,000, and 2,000
-four times.
+four times as long: 11.6 s for each million pairs, that is for the square of
+the records in thousands.
 
 The 3D budget could not be set this way. The container has no GPU and draws
 WebGL in software, where every frame holds the main thread (1.0 s at 250
@@ -665,6 +711,95 @@ with a GPU it is the drawing that sets the limit, and that was not measured.
 The 3D budget is the figure between a real workspace that draws well (895
 records, 1,422 links) and one that locked the tab (4,437 records, 7,642 links).
 Measure on the hardware in use before raising either constant.
+
+## Cheap Layout
+
+The force layout (Cytoscape's `cose`) runs all at once on the main thread, and
+nothing can interrupt it: the page is held until it ends. By the table above
+that is a second at 300 records and over ten at 1,000. So from
+`CHEAP_LAYOUT_THRESHOLD` records (300, in `src/cheapLayout.ts`), a 2D view that
+would have opened in the force layout opens in **By model** instead, and one
+line under the Layout control says so:
+
+> Opened in By model because there are 1,000 records. Force layout may take
+> over a minute.
+
+**By model** stands the records of each model (or of each group, where the
+projection groups models) in a block of their own, in the order they were
+loaded, and sets the blocks out in rows, the largest first. It was chosen over
+the layouts the app already had because those do not read well at this size:
+the gateway returns records in id order, not by model, so Grid is a field of
+mixed colours, and Groups (concentric rings by model) draws rings of specks.
+All of them cost the same, because none of the time is the layout's. By model
+is in the Layout control and the Design tab's Layout style like any other, at
+any size.
+
+What is kept:
+
+- **Under 300 records** nothing changes: the view opens in the force layout,
+  and nothing is said. That goes for a filter or a query result that brings
+  the records under 300, whatever the size of the snapshot.
+- **A layout other than force**, stored for the workspace or chosen now, is
+  used as it is at any size. Layout choices are stored for each profile and
+  workspace in `grm-flight-deck.visual-overlays.v1` (`layout.style`), by the
+  Layout control and by the Design tab alike. The page choosing By model for
+  itself stores nothing.
+- **Force chosen now** is run, on any size, with no dialog. The line has
+  already given the wait, the notice at the foot of the graph repeats it while
+  the layout runs, and the line then reads "Force layout of 400 records. Each
+  run may take about 2 seconds." The choice lasts as "Draw anyway" does: until
+  you disconnect, connect again, change profile or reload the page. It covers
+  Refresh, the 2D/3D switch, the Design preview and both Layout controls, on
+  snapshots up to half as large again as the one it was made on
+  (`FORCE_CHOICE_GROWTH`); on a larger one the view opens by model and says so
+  again, because the wait would be more than twice the one accepted.
+- **Force stored earlier** (chosen in another session, so the stored style is
+  `force`) is *not* run on 300 records or more. The page cannot warn before a
+  layout it then cannot interrupt, and a choice made on some earlier day, on a
+  snapshot that may have been a tenth of the size, is not a request to hold
+  the page for minutes now. The view opens by model, the line reads "Force
+  layout, the stored choice, may take ...", and choosing Force in the control
+  runs it. The stored style is left as it is, so the same workspace under 300
+  records, or filtered under 300, is laid out by force as before.
+
+The same decision is made wherever a 2D layout is run, because it is made in
+one place (`layoutDecision`) from the records about to be drawn: connect,
+Refresh, the switch from 3D to 2D, the Design tab's preview, and "Draw anyway".
+Returning from the focus view runs no layout at all. The focus view, the Schema
+tab, the container map and ordered bands are not affected.
+
+### The estimate
+
+The line's estimate is for the test container, and the owner's machine is up
+to twice as fast, which is why it says "may take". Up to 900 records it is the
+quadratic above, 11.6 s for each million pairs. Above 900 it is 79 s for each
+million pairs, because that is what was measured when the force layout is
+chosen after another layout has been drawn, which is now the only way a large
+snapshot meets it (`MEASURE_FORCE=1`):
+
+| Records | Opened straight into force | Force chosen after By model |
+| ---: | ---: | ---: |
+| 300 | 1.1 s | 1.1 s |
+| 600 | 4.1 s | 4.1 s |
+| 900 | (9.4 s by the quadratic) | 8.9 s |
+| 950 | (10.5 s by the quadratic) | 68.9 s |
+| 1,000 | 11.6 s | 78.5 s |
+| 1,100 | (14.0 s by the quadratic) | 98.1 s |
+| 1,500 | 26.7 s | 177.5 s |
+
+The cause is not known. A profile shows the same four functions of the `cose`
+layout doing the same work about seven times more slowly, in the development
+and the production build alike; it does not happen at 900 records or fewer, or
+when the force layout was the first one the page ran (a later force run is
+then quick, even after another layout). It looks like the browser's JavaScript
+engine settling on slower code for that loop. It may be particular to this
+container, this Chromium or the generated workspace, so the wait on a real
+workspace could be several times shorter than the line says above 900 records.
+It has not been measured above 1,500 records this way.
+
+The wording rounds as far as the figure deserves: "about a second", whole
+seconds to ten, then the nearest five ("about 25 seconds"), "about a minute",
+"over a minute", then whole minutes.
 
 ### The default limit
 
@@ -763,9 +898,24 @@ window was resized), the focus view is framed again. Both report it with `data-s
 counts its camera fits in `data-fit-generation`. `sizeSettled`, `sizeAtRest`
 and `focusAtRest` in the helpers wait on those.
 
+A 2D graph names the layout it last ran to its end in `data-layout-mode`
+(`force`, `models`, `groups`, `hierarchy`, `circle`, `grid`, `map`, `bands`) and
+counts those runs in `data-layout-generation`, on the element with
+`data-testid="graph-2d"`; `laidOutAgain2d` in the helpers waits on the count.
+The line under the Layout control is `data-testid="layout-note"`, with
+`data-reason` (`cheap` or `force-chosen`) and `data-records`.
+
+The cheap layout has its own spec, `tests/cheapLayout.visual.spec.ts`: 1,000
+records opening by model with the main thread held for less than three seconds
+(the force layout takes over eleven), the line and its count, choosing force
+(on 400 records, where it takes two seconds), 299 and 300 records, a stored
+layout, a stored force choice, a filter under the threshold, Refresh, the
+switch from 3D to 2D, Draw anyway over the budget, the Design preview, the
+focus view and back, and the line at 1440px and 390px.
+
 The drawing budget has its own spec, `tests/drawingBudget.visual.spec.ts`,
 picked up by its name like any `*.visual.spec.ts`. It serves generated
-workspaces of up to 5,000 records through a stand-in for the gateway
+workspaces of up to 8,000 records through a stand-in for the gateway
 (`tests/largeFixture.ts`) and covers the choice shown over the budget and its
 per-model counts, the page staying responsive, Draw anyway, reloading with a
 lower limit, Refresh, the 2D/3D switch, every layout and tab, the focus view and
