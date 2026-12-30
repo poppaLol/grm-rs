@@ -11,7 +11,8 @@
     "preview": "vite preview --host 127.0.0.1 --port 8081",
     "test:unit": "node -e \"import('node:fs').then((fs) => fs.rmSync('.test-build/unit', { recursive: true, force: true }))\" && esbuild \"tests/*.test.ts\" --bundle --platform=node --format=esm --outdir=.test-build/unit --out-extension:.js=.mjs && node --test \".test-build/unit/*.test.mjs\"",
     "test:e2e": "playwright test",
-    "test:e2e:screenshots": "playwright test --project=chromium-system"
+    "test:e2e:screenshots": "playwright test --project=chromium-system",
+    "measure:drawing-budget": "playwright test --config playwright.measure.config.ts"
   },
   "dependencies": {
     "3d-force-graph": "^1.80.3",
