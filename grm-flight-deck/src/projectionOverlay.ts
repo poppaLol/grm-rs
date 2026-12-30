@@ -23,7 +23,7 @@ export type VisualLabelVisibility = "generated" | "hidden" | "self-loops" | "alw
 export type VisualContainerRender = "generated" | "region" | "card" | "lane" | "section";
 export type VisualContainerCollapse = "generated" | "expanded" | "collapsed";
 export type VisualLayoutMode = "edge-network" | "container-map" | "bands";
-export type VisualLayoutStyle = "generated" | "force" | "groups" | "hierarchy" | "circle" | "grid";
+export type VisualLayoutStyle = "generated" | "force" | "models" | "groups" | "hierarchy" | "circle" | "grid";
 
 export interface VisualProjectionNodeOverlay {
   label?: string;
@@ -245,7 +245,7 @@ function sanitizeLayoutOverlay(value: unknown): VisualProjectionLayoutOverlay {
   const overlay = value as VisualProjectionLayoutOverlay;
   return definedOverlayValues({
     mode: enumValue(overlay.mode, ["edge-network", "container-map", "bands"]),
-    style: enumValue(overlay.style, ["generated", "force", "groups", "hierarchy", "circle", "grid"])
+    style: enumValue(overlay.style, ["generated", "force", "models", "groups", "hierarchy", "circle", "grid"])
   });
 }
 

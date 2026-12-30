@@ -3,6 +3,9 @@
 
 import { expect, type Locator, type Page } from "@playwright/test";
 import type { Core } from "cytoscape";
+import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
+import { emptyVisualProjectionOverlay, VISUAL_OVERLAY_STORAGE_KEY, visualProjectionOverlayKey } from "../src/projectionOverlay";
+import { largeWorkspace, serveLargeWorkspace, storedServiceProfile } from "./largeFixture";
 
 export const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 
@@ -144,4 +147,96 @@ export async function renderedGraph(page: Page) {
       paintedPixels
     };
   });
+}
+
+// Drawing thousands of records takes a second or two here and longer on a slower runner; the
+// limit is a generous one, because the wait is on the graph and not on a clock.
+export const DRAW_TIMEOUT_MS = 90_000;
+
+/**
+ * Opens the app on a stored profile for a generated workspace of `records` records, served as
+ * the gateway would serve it, and connects. Returns the workspace and the limits the snapshot
+ * endpoint was asked for, which grows as the app asks again.
+ *
+ * `layout` stores the Design tab's layout style for the workspace before the app starts, as
+ * choosing it in an earlier session would have.
+ */
+export async function connectToLargeWorkspace(page: Page, options: { records: number; limit: number; dimension?: "2d" | "3d"; layout?: string }) {
+  const full = largeWorkspace(options.records);
+  const limits = await serveLargeWorkspace(page, full);
+  const profile = storedServiceProfile(full.workspace, options.limit);
+  const overlay = options.layout
+    ? JSON.stringify({
+        [visualProjectionOverlayKey(profile.selectedProfileId, full.workspace)]:
+          { ...emptyVisualProjectionOverlay(profile.selectedProfileId, full.workspace), layout: { style: options.layout } }
+      })
+    : null;
+  await page.addInitScript(([storeKey, store, dimensionKey, dimension, overlayKey, storedOverlay]) => {
+    // Only the first load is seeded: what the app stores afterwards is what a reload finds.
+    if (localStorage.getItem(storeKey) === null) {
+      localStorage.setItem(storeKey, store);
+      localStorage.setItem(dimensionKey, dimension);
+      if (storedOverlay !== null) localStorage.setItem(overlayKey, storedOverlay);
+    }
+    const tasks: { start: number; duration: number }[] = [];
+    (window as unknown as { __longTasks: typeof tasks }).__longTasks = tasks;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) tasks.push({ start: entry.startTime, duration: entry.duration });
+    }).observe({ type: "longtask", buffered: true });
+  }, [STORE_STORAGE_KEY, JSON.stringify(profile), RENDER_DIMENSION_STORAGE_KEY, options.dimension ?? "2d", VISUAL_OVERLAY_STORAGE_KEY, overlay] as const);
+  await page.goto("/");
+  await connectService(page);
+  return { full, limits };
+}
+
+/** Presses Connect and waits for the served snapshot, marking the moment for `longestTaskSince`. */
+export async function connectService(page: Page) {
+  await markNow(page);
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByText(/service snapshot:/i)).toBeVisible({ timeout: 15_000 });
+}
+
+/** Marks this moment: `longestTaskSince` reports on what the page did from here on. */
+export async function markNow(page: Page) {
+  // Long tasks are reported late, so earlier ones are told apart by when they began.
+  await page.evaluate(() => { (window as unknown as { __markedAt: number }).__markedAt = performance.now(); });
+}
+
+/**
+ * The longest single stretch, in milliseconds, for which the page's main thread was held since
+ * the last `markNow` (or `connectService`). For a page opened by `connectToLargeWorkspace`.
+ */
+export function longestTaskSince(page: Page): Promise<number> {
+  // Long tasks are reported a little after they end: two frames on, those just finished are in.
+  return page.evaluate(() => new Promise<number>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const state = window as unknown as { __longTasks: { start: number; duration: number }[]; __markedAt: number };
+    resolve(Math.max(0, ...state.__longTasks.filter((task) => task.start >= state.__markedAt).map((task) => task.duration)));
+  }))));
+}
+
+/** The 2D graph's own element: it carries data-layout-mode and data-layout-generation. */
+export function graph2d(page: Page): Locator {
+  return page.getByTestId("graph-2d");
+}
+
+/** Waits until the 2D graph has laid out and drawn exactly `records` records. */
+export async function drawn2d(page: Page, records: number) {
+  await page.waitForFunction((expected) => {
+    const element = document.querySelector(".graph-canvas") as (HTMLElement & { _cyreg?: { cy?: Core } }) | null;
+    const cy = element?._cyreg?.cy;
+    return Boolean(cy) && !cy!.destroyed() && !document.querySelector(".rendering-overlay") && cy!.nodes().length === expected;
+  }, records, { timeout: DRAW_TIMEOUT_MS });
+}
+
+/**
+ * Does something that lays the 2D graph out again, then waits for that layout to have been run
+ * to its end and drawn. The graph counts its finished layouts in data-layout-generation, so
+ * this cannot pass on the layout that was there before.
+ */
+export async function laidOutAgain2d(page: Page, change: () => Promise<unknown>) {
+  const canvas = graph2d(page);
+  const before = Number(await canvas.getAttribute("data-layout-generation") ?? 0);
+  await change();
+  await expect.poll(async () => Number(await canvas.getAttribute("data-layout-generation") ?? 0), { timeout: DRAW_TIMEOUT_MS }).toBeGreaterThan(before);
+  await expect(page.locator(".rendering-overlay")).toHaveCount(0, { timeout: DRAW_TIMEOUT_MS });
 }
