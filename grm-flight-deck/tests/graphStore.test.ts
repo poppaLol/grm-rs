@@ -201,10 +201,10 @@ const visualProjection: FlightDeckVisualProjection = {
   }
 };
 
-test("starts with a production-sized default model limit and clamps large requests", () => {
+test("starts with a default model limit of a few hundred and clamps large requests", () => {
   const store = createFlightDeckGraphStore(new MemoryStorage());
 
-  assert.equal(store.getState().settings.limit, 5000);
+  assert.equal(store.getState().settings.limit, 300);
   store.updateSettings({ limit: 150000 });
   assert.equal(store.getState().settings.limit, 25000);
 });
