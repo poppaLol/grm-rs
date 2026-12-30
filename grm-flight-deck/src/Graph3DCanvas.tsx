@@ -231,6 +231,12 @@ export default function Graph3DCanvas({
       .linkDirectionalParticleSpeed(0.006)
       .warmupTicks(40)
       .cooldownTime(4000)
+      // Records that can be dragged are moved again by the force layout for a few seconds after
+      // any press on one, well after the first layout settled: say when they are moving.
+      .onEngineTick(() => {
+        if (element.dataset.simulation !== "running") element.dataset.simulation = "running";
+      })
+      .onEngineStop(() => { element.dataset.simulation = "resting"; })
       .onNodeHover((node) => {
         element.style.cursor = node ? "pointer" : "";
         callbacksRef.current.onHover(node ? `${node.render.model}: ${node.render.label}` : null);
@@ -387,6 +393,7 @@ export default function Graph3DCanvas({
       graph.width(element.clientWidth).height(element.clientHeight);
     });
     resizeObserver.observe(element);
+    element.dataset.simulation = "resting";
     (element as HTMLElement & { __flightDeck3d?: Graph }).__flightDeck3d = graph;
 
     // Selection ring: an amber ring around the selected record, drawn over everything so it
@@ -513,6 +520,7 @@ export default function Graph3DCanvas({
     element.dataset.layout = "settling";
     let fitted = false;
     graph.onEngineStop(() => {
+      element.dataset.simulation = "resting";
       if (fitted) return;
       fitted = true;
       fitView(graph, boxPlan, 600, element, toolbarRef.current);
