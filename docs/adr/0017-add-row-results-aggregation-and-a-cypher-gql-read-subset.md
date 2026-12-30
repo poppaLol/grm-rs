@@ -2,7 +2,7 @@
 
 Status: Proposed (draft for the owner's review)
 
-Date: 2026-12-27, revised 2026-12-28 after the first implementation of step 1
+Date: 2026-12-27, revised 2026-12-28 and 2026-12-30 as step 1 was built
 
 ## Context
 
@@ -152,12 +152,32 @@ Rules that hold across the steps:
 - **Permissions are unchanged.** A read is classified from the typed query,
   per traversal step and per model, as it is today. A projection or an
   aggregate over a model needs the same permission as reading that model.
-- **Bounds.** A query still returns a bounded number of rows. An aggregate
-  reads every matched row to produce a few, so the limit on returned rows does
-  not bound its work. An aggregate is therefore bounded by a cap on the rows
-  it may scan and by a time limit. Reaching either fails the query with an
-  error that says which bound was reached. A total over part of the data is
-  never returned as if it were complete.
+- **Bounds.** The limit on returned rows does not bound a query's work. A
+  `select` matches, filters and sorts every path before the limit applies, and
+  an aggregate reads every matched row to produce a few. The work itself is
+  therefore bounded:
+  - **A `select` may match a bounded number of paths.** The bound holds at
+    every step of the traversal, so a wide middle step is caught as well as a
+    large result, and it is enforced while matching, so memory is bounded
+    along with time. The default is 100,000 paths. A session can set it in
+    code, and a service sets it for every request
+    (`GRM_SERVICE_MAX_SELECT_PATHS`).
+  - **Filters count.** A path that fails a filter is not counted, so
+    narrowing a request is always a way under the bound.
+  - **A limit with no order may stop early.** With a `limit` and neither an
+    order nor `distinct`, the first rows in match order are the answer, so
+    the match stops there and succeeds. With an order or `distinct` the whole
+    match is needed, and a request over the bound fails.
+  - **Reaching a bound fails the query.** The error names the bound, the step
+    that reached it and how to narrow the request; over the service it is
+    `RESOURCE_EXHAUSTED`. No rows are returned. Part of a result is never
+    returned as if it were the result, and a total over part of the data is
+    never returned as if it were complete.
+  - **An aggregate** is bounded the same way, by the paths it may scan.
+  - **A time limit** is intended and not yet built: nothing in the runtime or
+    the service carries a deadline today.
+  - **`node.find` is not bounded by this.** Giving it a cap would change what
+    existing callers get, and is a separate decision.
 
 ### 3. A read-only text language that is a subset of Cypher and GQL
 
@@ -249,6 +269,11 @@ Positive:
   the parsed query, never from text.
 - The Flight Deck gets what a query-first view needs: a result with named
   columns, and paths to draw.
+- Bounded reads point clients away from loading a whole workspace because it
+  is there. A client asks for what it means to show: a summary, one record
+  and its neighbours, or the rows of a question. The Flight Deck's drawing
+  budget is the same idea at the other end, and the two together are the
+  basis for a view that starts from a question and not from a snapshot.
 - Each step is useful alone. Stopping after step 2 still delivers totals
   through the typed API.
 
@@ -305,13 +330,15 @@ Negative:
 4. **How is "means the same as Cypher" checked?** The conformance corpus
    checks GRM against its own evaluator. Whether the openCypher test suite can
    be used for the accepted subset has not been looked at.
-5. **What are the aggregate bounds set to,** and can a deployment change them?
-   Section 2 settles that there is a cap on rows scanned and a time limit. The
-   numbers are not chosen.
+5. **Is 100,000 paths the right default, and should a time limit join it?**
+   The default was set by measurement on one machine, where memory was the
+   constraint at about 3.8 KB a path (375 MB at the bound). Sharing records
+   between matched paths would lower that and allow a higher bound. A time
+   limit needs a deadline carried through matching, sorting and projection.
 6. **Does `count(*)` over a model with no filter use the existing summary
    counts,** or scan? A detail, but it is the first query most people will
    try.
 
-Settled since the first draft: how an aggregate's work is bounded (section 2),
+Settled since the first draft: how a query's work is bounded (section 2),
 the name of the typed request (section 2), whether a step waits for Neo4j
 (section 6), and how nulls are ordered (section 2).
