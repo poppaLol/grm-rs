@@ -1,77 +1,33 @@
 import { expect, type Page, test } from "@playwright/test";
-import type { Core } from "cytoscape";
-import { RENDER_DIMENSION_STORAGE_KEY } from "../src/DimensionToggle";
 import { DRAWING_BUDGET_2D, DRAWING_BUDGET_3D, drawingBudget, modelCounts, suggestedLimit } from "../src/drawingBudget";
-import { emptyVisualProjectionOverlay, VISUAL_OVERLAY_STORAGE_KEY, visualProjectionOverlayKey } from "../src/projectionOverlay";
 import { fixtureSnapshot } from "../src/fixtures";
 import {
   collectUnexpectedBrowserErrors,
+  connectService,
+  connectToLargeWorkspace,
+  drawn2d,
   focusAtRest,
   graphCanvas,
   LAYOUT_TIMEOUT_MS,
+  longestTaskSince,
   pageErrors,
   renderedGraph,
   STORE_STORAGE_KEY,
   TEST_3D_TIMEOUT_MS
 } from "./flightDeckHelpers";
-import { boundedModelCounts, boundedSnapshot, largeModelCounts, largeWorkspace, serveLargeWorkspace, storedServiceProfile } from "./largeFixture";
+import { boundedModelCounts, boundedSnapshot, largeModelCounts } from "./largeFixture";
 
-// A workspace far over either budget: about the size that locked the tab before there was one.
-const BIG = 5000;
-// The force layout holds the page for about twelve seconds at the 2D budget in the two-core
-// container, and longer on a slower runner. Tests that draw that many records and are not
-// about the force layout start from a stored grid layout instead, which takes a second or
-// two; the limit is still a generous one, because the wait is on the graph and not on a clock.
-const DRAW_TIMEOUT_MS = 90_000;
+// A workspace far over either budget.
+const BIG = Math.max(DRAWING_BUDGET_2D, DRAWING_BUDGET_3D) + 3000;
 // Hundreds of records in 3D, drawn in software, settle in several seconds where the usual 3D
 // tests' forty settle in four, so they get longer than LAYOUT_TIMEOUT_MS.
 const DRAW_3D_TIMEOUT_MS = 90_000;
 const NUMBER = new Intl.NumberFormat("en");
 
-type Dimension = "2d" | "3d";
-
-/**
- * Opens the app on a stored profile for a generated workspace of `records` records, served as
- * the gateway would serve it, and connects. Returns the workspace and the limits the snapshot
- * endpoint was asked for, which grows as the app asks again.
- *
- * `layout: "grid"` stores the Design tab's layout style for the workspace before the app
- * starts, as choosing it there would, so the 2D view lays the records out in a grid.
- */
-async function connectTo(page: Page, options: { records: number; limit: number; dimension?: Dimension; layout?: "grid" }) {
-  const full = largeWorkspace(options.records);
-  const limits = await serveLargeWorkspace(page, full);
-  const profile = storedServiceProfile(full.workspace, options.limit);
-  const overlay = options.layout
-    ? JSON.stringify({
-        [visualProjectionOverlayKey(profile.selectedProfileId, full.workspace)]:
-          { ...emptyVisualProjectionOverlay(profile.selectedProfileId, full.workspace), layout: { style: options.layout } }
-      })
-    : null;
-  await page.addInitScript(([storeKey, store, dimensionKey, dimension, overlayKey, storedOverlay]) => {
-    // Only the first load is seeded: what the app stores afterwards is what a reload finds.
-    if (localStorage.getItem(storeKey) === null) {
-      localStorage.setItem(storeKey, store);
-      localStorage.setItem(dimensionKey, dimension);
-      if (storedOverlay !== null) localStorage.setItem(overlayKey, storedOverlay);
-    }
-    const tasks: { start: number; duration: number }[] = [];
-    (window as unknown as { __longTasks: typeof tasks }).__longTasks = tasks;
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) tasks.push({ start: entry.startTime, duration: entry.duration });
-    }).observe({ type: "longtask", buffered: true });
-  }, [STORE_STORAGE_KEY, JSON.stringify(profile), RENDER_DIMENSION_STORAGE_KEY, options.dimension ?? "2d", VISUAL_OVERLAY_STORAGE_KEY, overlay] as const);
-  await page.goto("/");
-  await connect(page);
-  return { full, limits };
-}
-
-async function connect(page: Page) {
-  // Long tasks are reported late, so those of loading the page are told apart by when they began.
-  await page.evaluate(() => { (window as unknown as { __connectAt: number }).__connectAt = performance.now(); });
-  await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(page.getByText(/service snapshot:/i)).toBeVisible({ timeout: 15_000 });
-}
+// A large snapshot opens in the "By model" layout, which is quick (tests/cheapLayout.visual.spec.ts),
+// so these tests draw thousands of records in whatever layout the view opens in.
+const connectTo = connectToLargeWorkspace;
+const connect = connectService;
 
 /** What stands in place of the graph when a snapshot is over the budget. */
 function budgetPanel(page: Page) {
@@ -81,15 +37,6 @@ function budgetPanel(page: Page) {
 /** Any graph canvas at all: the 2D graph, the 3D graph or the focus view. */
 function anyCanvas(page: Page) {
   return page.locator(".graph-canvas");
-}
-
-/** Waits until the 2D graph has laid out and drawn exactly `records` records. */
-async function drawn2d(page: Page, records: number) {
-  await page.waitForFunction((expected) => {
-    const element = document.querySelector(".graph-canvas") as (HTMLElement & { _cyreg?: { cy?: Core } }) | null;
-    const cy = element?._cyreg?.cy;
-    return Boolean(cy) && !cy!.destroyed() && !document.querySelector(".rendering-overlay") && cy!.nodes().length === expected;
-  }, records, { timeout: DRAW_TIMEOUT_MS });
 }
 
 /** Waits until the 3D graph holds exactly `records` records and its layout has settled. */
@@ -153,11 +100,7 @@ test.describe("flight-deck drawing budget", () => {
 
       // The stored limit was the one asked for, and nothing held the page for as long as a second.
       expect(limits).toEqual([BIG]);
-      // Long tasks are reported a little after they end: two frames on, those of connecting are in.
-      const longestTask = await page.evaluate(() => new Promise<number>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => {
-        const state = window as unknown as { __longTasks: { start: number; duration: number }[]; __connectAt: number };
-        resolve(Math.max(0, ...state.__longTasks.filter((task) => task.start >= state.__connectAt).map((task) => task.duration)));
-      }))));
+      const longestTask = await longestTaskSince(page);
       test.info().annotations.push({ type: "longest task after Connect", description: `${Math.round(longestTask)} ms` });
       expect(longestTask).toBeLessThan(1000);
       // The page answers at once: the Schema view, which draws models and not records, opens.
@@ -204,7 +147,7 @@ test.describe("flight-deck drawing budget", () => {
 
   test("Draw anyway draws, and is remembered for the connection only", async ({ page }) => {
     const records = DRAWING_BUDGET_2D + 40;
-    await connectTo(page, { records, limit: records, layout: "grid" });
+    await connectTo(page, { records, limit: records });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-records", String(records));
@@ -242,7 +185,7 @@ test.describe("flight-deck drawing budget", () => {
   });
 
   test("lowering the limit reloads under the budget and draws, and leaves the stored profile alone", async ({ page }) => {
-    const { full, limits } = await connectTo(page, { records: BIG, limit: BIG, layout: "grid" });
+    const { full, limits } = await connectTo(page, { records: BIG, limit: BIG });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     const limitForm = panel.getByRole("form", { name: "Load fewer records" });
@@ -311,7 +254,7 @@ test.describe("flight-deck drawing budget", () => {
   });
 
   test("a snapshot exactly at the budget is drawn", async ({ page }) => {
-    await connectTo(page, { records: DRAWING_BUDGET_2D, limit: DRAWING_BUDGET_2D, layout: "grid" });
+    await connectTo(page, { records: DRAWING_BUDGET_2D, limit: DRAWING_BUDGET_2D });
     await drawn2d(page, DRAWING_BUDGET_2D);
     await expect(budgetPanel(page)).toHaveCount(0);
   });
@@ -351,7 +294,7 @@ test.describe("flight-deck drawing budget", () => {
     test.skip(DRAWING_BUDGET_2D === DRAWING_BUDGET_3D, "the two views share one budget");
     const [smaller, larger] = DRAWING_BUDGET_2D < DRAWING_BUDGET_3D ? (["2d", "3d"] as const) : (["3d", "2d"] as const);
     const records = Math.min(drawingBudget(larger), drawingBudget(smaller) + 60);
-    await connectTo(page, { records, limit: records, dimension: smaller, layout: "grid" });
+    await connectTo(page, { records, limit: records, dimension: smaller });
     const panel = budgetPanel(page);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-budget", String(drawingBudget(smaller)));
