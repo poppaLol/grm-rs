@@ -583,7 +583,7 @@ without asking first.
 
 | View | Budget | Constant (`src/drawingBudget.ts`) |
 | --- | --- | --- |
-| 2D | 300 records | `DRAWING_BUDGET_2D` |
+| 2D | 1,000 records | `DRAWING_BUDGET_2D` |
 | 3D | 1,500 records | `DRAWING_BUDGET_3D` |
 
 A snapshot at or under the budget is drawn exactly as before. Over it, nothing
@@ -644,9 +644,17 @@ machine, 2D, the default force layout:
 | 5,000 | 8,600 | 280.7 s |
 
 The force layout works out every pair of records, so twice the records take
-four times as long. The 2D budget is the largest size held for about a second.
-The other 2D layouts are quicker, but the view opens in the force layout, so
-the budget is set by it.
+four times as long. The other 2D layouts are quicker, but the view opens in
+the force layout, so the budget is set by it.
+
+By these figures the largest size held for about a second is 300 records. The
+2D budget is not that: it is 1,000, chosen by the owner. The container is far
+slower than the machines the app is used on, where workspaces of 678 and 895
+records are drawn in 2D every day without complaint, and a budget of 300 would
+stop them. 1,000 keeps those drawing as they always have and still stops a
+workspace of 4,400 records. Because the cost is quadratic the budget should not
+go much higher: 1,500 records take more than twice as long as 1,000, and 2,000
+four times.
 
 The 3D budget could not be set this way. The container has no GPU and draws
 WebGL in software, where every frame holds the main thread (1.0 s at 250
