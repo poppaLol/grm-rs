@@ -7,6 +7,25 @@ Docker images and the Flight Deck. See [Versioning](#versioning) at the end.
 GRM is pre-1.0. A minor release (0.x.0) may change behaviour; this file says
 where.
 
+## Unreleased
+
+### Added
+
+- **`select` over the service and the Rust client.** `select` is the typed
+  request that returns rows of several named columns for a traversal, so
+  "each project's name with the minutes on the link that reaches it" is one
+  request (ADR 0017, step 1). The gRPC service takes it as
+  `RuntimeRequest.select` inside `ExecuteWorkspace`, and
+  `GrpcWorkspaceClient::select` sends it and returns typed rows. It needs the
+  permissions a find over the same models needs, and is audited as that read.
+  It is not yet available from the CLI, Python, MCP or the Flight Deck
+  gateway, and the Neo4j backend refuses it as not supported.
+- The protobuf contract gains the select messages and one new arm in each of
+  `RuntimeRequest` and `RuntimeResponse` (number 22). Nothing existing is
+  renumbered or changed, so older clients keep working. A service older than
+  this answers a select with `INVALID_ARGUMENT`; the Rust client reports that
+  as not supported.
+
 ## 0.4.0
 
 The previous release was Python package 0.3.0 (tag `grm-python-v0.3.0`). The
