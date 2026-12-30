@@ -1294,6 +1294,180 @@ async fn select_is_audited_as_the_read_it_is() {
 }
 
 // ---------------------------------------------------------------------------
+// The bound on the paths a select may match.
+
+/// A service whose selects may match at most `max_select_paths` paths, loaded
+/// with the small graph: two users, two posts and three `Authored` links.
+async fn bounded_client(
+    root: &std::path::Path,
+    max_select_paths: usize,
+    audit: &BoundedSecurityAuditSink,
+) -> (GrpcWorkspaceClient, Shutdown, ServerTask) {
+    let security = ServiceSecurityConfig::anonymous_local()
+        .with_max_select_paths(max_select_paths)
+        .with_audit_sink(Arc::new(audit.clone()));
+    assert_eq!(security.max_select_paths(), max_select_paths);
+    let (endpoint, shutdown, server) = start_service(Some(root), security).await;
+    let mut client = GrpcWorkspaceClient::connect(&endpoint, "select", GrpcWorkspaceMode::Create)
+        .await
+        .unwrap();
+    load_service(&mut client).await;
+    (client, shutdown, server)
+}
+
+fn last_request_events(
+    audit: &BoundedSecurityAuditSink,
+) -> Vec<grm_service_api::SecurityAuditEvent> {
+    let events = audit.retained_events();
+    let request_id = events.iter().map(|event| event.request_id).max().unwrap();
+    events
+        .into_iter()
+        .filter(|event| event.request_id == request_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn every_profile_starts_with_the_default_select_path_bound() {
+    for security in [
+        ServiceSecurityConfig::anonymous_local(),
+        ServiceSecurityConfig::docker_local_insecure(),
+        ServiceSecurityConfig::secured(),
+    ] {
+        assert_eq!(
+            security.max_select_paths(),
+            grm_rs::DEFAULT_MAX_SELECT_PATHS
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_select_at_the_services_bound_answers_as_the_engine_does() {
+    let root = tempfile::tempdir().unwrap();
+    let audit = BoundedSecurityAuditSink::default_local();
+    // The select matches exactly three paths.
+    let (mut client, shutdown, server) = bounded_client(root.path(), 3, &audit).await;
+
+    let mut engine = local_engine().await;
+    engine.set_max_select_paths(usize::MAX);
+    let expected = engine.select(authored_select()).await.unwrap();
+    assert_eq!(expected.rows.len(), 3);
+    assert_eq!(client.select(authored_select()).await.unwrap(), expected);
+
+    let events = last_request_events(&audit);
+    let runtime = events
+        .iter()
+        .find(|event| event.stage == SecurityAuditStage::Runtime)
+        .unwrap();
+    assert_eq!(
+        runtime.runtime_outcome,
+        SecurityAuditRuntimeOutcome::Succeeded
+    );
+
+    stop(shutdown, server).await;
+}
+
+#[tokio::test]
+async fn a_select_over_the_services_bound_is_refused_as_resource_exhausted_and_audited() {
+    let root = tempfile::tempdir().unwrap();
+    let audit = BoundedSecurityAuditSink::default_local();
+    // One fewer than the three paths the select matches.
+    let (mut client, shutdown, server) = bounded_client(root.path(), 2, &audit).await;
+
+    let refused = status(client.select(authored_select()).await.unwrap_err());
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused}");
+    assert_eq!(
+        refused.message(),
+        "limit exceeded: this select matches too many paths: more than 2 paths reach 'Post' at \
+         step 1, and max_select_paths is 2. No rows are returned, because part of a result is \
+         not the result. To narrow the select, give the root an id or a filter, or filter a \
+         step's edge or end; offset and limit do not reduce it, because every path is matched \
+         before the rows are sorted or made distinct. Otherwise raise max_select_paths."
+    );
+
+    // The refusal is on the audit record as the read it was, stopped in the
+    // runtime by a limit, and nothing follows it.
+    let events = last_request_events(&audit);
+    assert_eq!(
+        events.iter().map(|event| event.stage).collect::<Vec<_>>(),
+        vec![
+            SecurityAuditStage::Attempt,
+            SecurityAuditStage::Authentication,
+            SecurityAuditStage::Authorization,
+            SecurityAuditStage::Admission,
+            SecurityAuditStage::Runtime,
+        ]
+    );
+    let runtime = events.last().unwrap();
+    assert_eq!(runtime.decision, SecurityAuditDecision::Error);
+    assert_eq!(
+        runtime.reason,
+        grm_service_api::SecurityAuditReason::LimitExceeded
+    );
+    assert_eq!(runtime.runtime_outcome, SecurityAuditRuntimeOutcome::Failed);
+    assert!(
+        runtime
+            .operations
+            .iter()
+            .any(|operation| operation.action == SecurityAction::NodeRead
+                && operation.model.as_deref() == Some("Post"))
+    );
+    // No audit record holds a value from the graph.
+    let text = format!("{:?}", audit.retained_events());
+    assert!(!text.contains("Ada") && !text.contains("Engines"));
+
+    // The bound is the service's on every request: the same select narrowed
+    // to two paths is answered, and so is one that stops at its limit.
+    let ada = SelectRequest {
+        predicates: vec![PropertyPredicate {
+            field: "name".into(),
+            op: PredicateOp::Eq,
+            value: json!("Ada"),
+        }],
+        ..authored_select()
+    };
+    assert_eq!(client.select(ada).await.unwrap().rows.len(), 2);
+    let first_two = SelectRequest {
+        order: vec![],
+        limit: Some(2),
+        ..authored_select()
+    };
+    assert_eq!(client.select(first_two).await.unwrap().rows.len(), 2);
+    // Another failure, of another kind, is still the runtime failure it was.
+    let unknown = status(
+        client
+            .select(SelectRequest {
+                columns: vec![SelectColumn::field("end", "nope")],
+                ..authored_select()
+            })
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(unknown.code(), Code::InvalidArgument);
+    let events = last_request_events(&audit);
+    assert_eq!(
+        events.last().unwrap().reason,
+        grm_service_api::SecurityAuditReason::RuntimeFailed
+    );
+
+    // A find is not bounded: both posts come back over three paths.
+    let posts = client
+        .find_nodes(grm_rs::NodeFindRequest {
+            model: "User".into(),
+            traversals: vec![grm_rs::TraversalStepRequest {
+                direction: grm_rs::TraversalDirection::Out,
+                edge_model: Some("Authored".into()),
+                end_model: "Post".into(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(posts.nodes.len(), 2);
+
+    stop(shutdown, server).await;
+}
+
+// ---------------------------------------------------------------------------
 // A service that does not know the request.
 
 /// A `RuntimeRequest` whose only arm has a field number this service's

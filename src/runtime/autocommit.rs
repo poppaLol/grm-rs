@@ -146,6 +146,7 @@ impl Autocommit {
                 )));
             }
             let mut migrated = SessionState::new();
+            migrated.set_max_select_paths(state.max_select_paths());
             migrated.recover_durable(format, path)?;
             Ok(migrated)
         })();
@@ -339,6 +340,7 @@ impl Autocommit {
         };
         durability::truncate_log(&self.path, self.log_len).map_err(|err| reload_error(&err))?;
         let mut saved = SessionState::new();
+        saved.set_max_select_paths(state.max_select_paths());
         saved
             .recover_durable(self.format, &self.path)
             .map_err(|err| reload_error(&err))?;

@@ -21,6 +21,13 @@ pub enum GrmError {
     #[error("constraint violation: {0}")]
     Constraint(String),
 
+    /// A request was refused because carrying it out would exceed a
+    /// configured bound on the work one request may do. The message names
+    /// the bound, its value and how to make the request smaller. Nothing was
+    /// changed and no partial result is returned.
+    #[error("limit exceeded: {0}")]
+    LimitExceeded(String),
+
     /// A transaction wrapper was used after it had already been consumed.
     #[error("tx already committed/rolled back")]
     TransactionClosed,

@@ -55,6 +55,8 @@ use crate::{
 
 mod select;
 
+pub use select::DEFAULT_MAX_SELECT_PATHS;
+
 const MAX_BINARY_SESSION_FILE_BYTES: u64 = storage_layout::MAX_BINARY_CHECKPOINT_BYTES;
 
 pub struct SessionState {
@@ -62,6 +64,9 @@ pub struct SessionState {
     catalog: SessionModelCatalog,
     /// The format this session was loaded in, which every save writes again.
     storage_format: StorageFormat,
+    /// The most paths a select may match. See
+    /// [`SessionState::set_max_select_paths`].
+    max_select_paths: usize,
 }
 
 /// A workspace read from disk, not yet installed in a session.
@@ -358,7 +363,30 @@ impl SessionState {
             client: GraphClient::new(InMemoryBackend::new()),
             catalog: SessionModelCatalog::new(),
             storage_format: StorageFormat::V0,
+            max_select_paths: DEFAULT_MAX_SELECT_PATHS,
         }
+    }
+
+    /// The most paths a select on this session may match.
+    pub fn max_select_paths(&self) -> usize {
+        self.max_select_paths
+    }
+
+    /// Set the most paths a select on this session may match. A new session
+    /// starts with [`DEFAULT_MAX_SELECT_PATHS`]. `usize::MAX` removes the
+    /// bound.
+    ///
+    /// The bound is on the paths that reach each step of the select's
+    /// traversal after that step's filters: the roots, the paths that reach
+    /// the end of the first step, and so on to the complete paths. A select
+    /// that goes over it at any step fails with
+    /// [`GrmError::LimitExceeded`](crate::GrmError::LimitExceeded) and
+    /// returns no rows. A find is not bounded by it.
+    ///
+    /// The setting belongs to this session value and is not saved with the
+    /// workspace. A snapshot keeps it.
+    pub fn set_max_select_paths(&mut self, max_select_paths: usize) {
+        self.max_select_paths = max_select_paths;
     }
 
     /// The storage format this session's saves write: the format it was loaded
@@ -379,6 +407,7 @@ impl SessionState {
             .replace_store(self.client.backend().snapshot_store());
         snapshot.catalog = self.catalog.clone();
         snapshot.storage_format = self.storage_format.clone();
+        snapshot.max_select_paths = self.max_select_paths;
         snapshot
     }
 

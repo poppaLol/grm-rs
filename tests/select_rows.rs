@@ -1170,15 +1170,17 @@ fn through_the_layers() -> SelectRequest {
     }
 }
 
-/// A distinct select over 216,000 paths, of which no two give the same row.
-/// Comparing each row with every kept row would be more than twenty thousand
-/// million comparisons, minutes of work, where the same select without
-/// `distinct` takes a second or two. The bound is in terms of that plain
-/// select on the same machine, so a slow runner moves both sides. When this
-/// was written the plain select took 1.7 seconds and the distinct one 1.9.
+/// A distinct select over 97,336 paths, of which no two give the same row.
+/// Comparing each row with every kept row is 4,700 million row comparisons.
+/// With distinct put back to doing that, this select took 217 seconds in the
+/// build tests run in, where the same select without `distinct` took 0.74;
+/// hashing, it takes 0.81. The bound is in terms of the plain select on the
+/// same machine, so a slow runner moves both sides. The unit test beside the
+/// code covers 200,000 rows; this one covers a whole select at about the
+/// most paths the default bound allows.
 #[tokio::test]
 async fn distinct_over_a_large_result_costs_about_what_the_select_costs() {
-    let session = layers(60).await;
+    let session = layers(46).await;
     let every_cell = vec![
         SelectColumn::field("root", "k").named("a"),
         SelectColumn::field("end1", "k").named("b"),
@@ -1194,7 +1196,7 @@ async fn distinct_over_a_large_result_costs_about_what_the_select_costs() {
         .await
         .unwrap();
     let plain_took = started.elapsed();
-    assert_eq!(plain.rows.len(), 216_000);
+    assert_eq!(plain.rows.len(), 97_336);
 
     let started = std::time::Instant::now();
     let all_different = session
@@ -1220,7 +1222,7 @@ async fn distinct_over_a_large_result_costs_about_what_the_select_costs() {
         })
         .await
         .unwrap();
-    assert_eq!(many_repeats.rows.len(), 3_600);
+    assert_eq!(many_repeats.rows.len(), 2_116);
 
     let allowed = plain_took * 3 + std::time::Duration::from_secs(5);
     assert!(
@@ -1228,4 +1230,370 @@ async fn distinct_over_a_large_result_costs_about_what_the_select_costs() {
         "the distinct select took {distinct_took:?}; the same select without distinct took \
          {plain_took:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The bound on the paths a select may match.
+
+fn limit_exceeded(result: grm_rs::Result<SelectResponse>) -> String {
+    match result {
+        Err(grm_rs::GrmError::LimitExceeded(message)) => message,
+        Err(other) => panic!("expected the path bound, got: {other}"),
+        Ok(result) => panic!("expected the path bound, got {} rows", result.rows.len()),
+    }
+}
+
+/// `k` of A, B and C for every path through the layers.
+fn every_k() -> SelectRequest {
+    SelectRequest {
+        columns: vec![
+            SelectColumn::field("root", "k").named("a"),
+            SelectColumn::field("end1", "k").named("b"),
+            SelectColumn::field("end2", "k").named("c"),
+        ],
+        ..through_the_layers()
+    }
+}
+
+fn k_is(value: i64) -> Vec<PropertyPredicate> {
+    vec![PropertyPredicate {
+        field: "k".into(),
+        op: PredicateOp::Eq,
+        value: json!(value),
+    }]
+}
+
+#[tokio::test]
+async fn a_session_starts_with_the_default_bound_and_a_snapshot_keeps_its_bound() {
+    let mut session = SessionState::new();
+    assert_eq!(session.max_select_paths(), grm_rs::DEFAULT_MAX_SELECT_PATHS);
+    assert_eq!(grm_rs::DEFAULT_MAX_SELECT_PATHS, 100_000);
+    session.set_max_select_paths(7);
+    assert_eq!(session.max_select_paths(), 7);
+    assert_eq!(session.snapshot().max_select_paths(), 7);
+}
+
+#[tokio::test]
+async fn a_select_under_or_at_the_bound_answers_as_it_does_with_no_bound() {
+    // 10 roots, 100 paths to B, 1,000 paths to C.
+    let mut session = layers(10).await;
+    let requests = [
+        every_k(),
+        SelectRequest {
+            order: vec![
+                SelectOrder::column("c", OrderDirection::Desc),
+                SelectOrder::column("a", OrderDirection::Asc),
+            ],
+            offset: Some(7),
+            limit: Some(40),
+            ..every_k()
+        },
+        SelectRequest {
+            columns: vec![SelectColumn::field("end1", "k")],
+            distinct: true,
+            ..through_the_layers()
+        },
+        SelectRequest {
+            offset: Some(3),
+            limit: Some(5),
+            ..every_k()
+        },
+    ];
+    session.set_max_select_paths(usize::MAX);
+    let mut unbounded = Vec::new();
+    for request in &requests {
+        unbounded.push(session.select(request.clone()).await.unwrap());
+    }
+    assert_eq!(unbounded[0].rows.len(), 1_000);
+    assert_eq!(unbounded[1].rows.len(), 40);
+    assert_eq!(unbounded[2].rows.len(), 10);
+    assert_eq!(unbounded[3].rows, unbounded[0].rows[3..8]);
+
+    // The default, a bound well above the match, and exactly the match.
+    for bound in [grm_rs::DEFAULT_MAX_SELECT_PATHS, 5_000, 1_000] {
+        session.set_max_select_paths(bound);
+        for (request, expected) in requests.iter().zip(&unbounded) {
+            assert_eq!(
+                &session.select(request.clone()).await.unwrap(),
+                expected,
+                "bound {bound}: {request:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_path_over_the_bound_fails_with_an_error_that_names_it() {
+    let mut session = layers(10).await;
+    session.set_max_select_paths(999);
+
+    let message = limit_exceeded(session.select(every_k()).await);
+    assert_eq!(
+        message,
+        "this select matches too many paths: more than 999 paths reach 'C' at step 2, and \
+         max_select_paths is 999. No rows are returned, because part of a result is not the \
+         result. To narrow the select, give the root an id or a filter, or filter a step's edge \
+         or end; set a limit, which lets a select with no order stop at the rows it returns. \
+         Otherwise raise max_select_paths."
+    );
+    let shown = session.select(every_k()).await.unwrap_err().to_string();
+    assert!(shown.starts_with("limit exceeded: this select matches too many paths"));
+
+    // Neither order, distinct, offset nor limit rescues a match over the
+    // bound when every path is needed to know the rows.
+    let sorted = SelectRequest {
+        order: vec![SelectOrder::column("c", OrderDirection::Asc)],
+        limit: Some(5),
+        ..every_k()
+    };
+    let sorted_message = limit_exceeded(session.select(sorted.clone()).await);
+    assert!(
+        sorted_message.contains(
+            "offset and limit do not reduce it, because every path is matched before the rows \
+             are sorted or made distinct"
+        ),
+        "{sorted_message}"
+    );
+    let distinct = SelectRequest {
+        columns: vec![SelectColumn::field("root", "k")],
+        distinct: true,
+        offset: Some(1),
+        limit: Some(2),
+        ..through_the_layers()
+    };
+    limit_exceeded(session.select(distinct.clone()).await);
+
+    // The step that went over is the one named, with the model it reaches.
+    session.set_max_select_paths(99);
+    let to_b = SelectRequest {
+        model: "A".into(),
+        steps: vec![SelectStep::out("AB", "B")],
+        columns: vec![SelectColumn::field("end", "k")],
+        order: vec![SelectOrder::column("end.k", OrderDirection::Asc)],
+        ..Default::default()
+    };
+    let at_b = limit_exceeded(session.select(to_b).await);
+    assert!(
+        at_b.contains("more than 99 paths reach 'B' at step 1"),
+        "{at_b}"
+    );
+    session.set_max_select_paths(9);
+    let at_root = limit_exceeded(session.select(sorted.clone()).await);
+    assert!(at_root.contains("more than 9 'A' roots match"), "{at_root}");
+
+    // Exactly at the bound they all succeed.
+    session.set_max_select_paths(1_000);
+    assert_eq!(session.select(every_k()).await.unwrap().rows.len(), 1_000);
+    assert_eq!(session.select(sorted).await.unwrap().rows.len(), 5);
+    assert_eq!(
+        plain(&session.select(distinct).await.unwrap()),
+        vec![vec![json!(1)], vec![json!(2)]]
+    );
+}
+
+#[tokio::test]
+async fn the_bound_counts_paths_that_pass_the_filters() {
+    let mut session = layers(10).await;
+
+    // Only C 3: 10 roots, 100 paths to B, 100 paths to C.
+    let mut to_one_c = SelectRequest {
+        order: vec![SelectOrder::column("a", OrderDirection::Asc)],
+        ..every_k()
+    };
+    to_one_c.steps[1].end_predicates = k_is(3);
+    session.set_max_select_paths(100);
+    assert_eq!(
+        session.select(to_one_c.clone()).await.unwrap().rows.len(),
+        100
+    );
+    session.set_max_select_paths(99);
+    let message = limit_exceeded(session.select(to_one_c.clone()).await);
+    assert!(
+        message.contains("more than 99 paths reach 'B' at step 1"),
+        "{message}"
+    );
+
+    // Only B 3 as well: 10 roots, 10 paths to B, 10 paths to C.
+    let mut through_one_b = to_one_c.clone();
+    through_one_b.steps[0].end_predicates = k_is(3);
+    session.set_max_select_paths(10);
+    assert_eq!(
+        session
+            .select(through_one_b.clone())
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        10
+    );
+    session.set_max_select_paths(9);
+    let message = limit_exceeded(session.select(through_one_b.clone()).await);
+    assert!(message.contains("more than 9 'A' roots match"), "{message}");
+
+    // Only A 3 too, by a filter and then by id: one path.
+    session.set_max_select_paths(1);
+    let one_path = SelectRequest {
+        predicates: k_is(3),
+        ..through_one_b.clone()
+    };
+    assert_eq!(
+        plain(&session.select(one_path).await.unwrap()),
+        vec![vec![json!(3), json!(3), json!(3)]]
+    );
+    let root_id = session
+        .select(SelectRequest {
+            model: "A".into(),
+            columns: vec![SelectColumn::field("root", "id")],
+            predicates: k_is(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .rows[0][0]
+        .as_value()
+        .and_then(Value::as_i64)
+        .unwrap();
+    let by_id = SelectRequest {
+        id: Some(root_id),
+        ..through_one_b
+    };
+    assert_eq!(
+        plain(&session.select(by_id).await.unwrap()),
+        vec![vec![json!(3), json!(3), json!(3)]]
+    );
+    session.set_max_select_paths(0);
+    limit_exceeded(session.select(to_one_c).await);
+}
+
+#[tokio::test]
+async fn a_select_with_a_limit_and_no_order_stops_at_the_rows_it_returns() {
+    // 10 roots, 100 paths to B, 1,000 paths to C.
+    let mut session = layers(10).await;
+    session.set_max_select_paths(usize::MAX);
+    let everything = session.select(every_k()).await.unwrap();
+
+    // The first 25 rows need the first root, three of its B nodes and 25
+    // paths to C. A bound of 25 allows that, though the match is 1,000.
+    session.set_max_select_paths(25);
+    let first = session
+        .select(SelectRequest {
+            limit: Some(25),
+            ..every_k()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.rows, everything.rows[..25]);
+    // Offset rows are matched too: 20 skipped and 5 returned is 25 paths.
+    let page = session
+        .select(SelectRequest {
+            offset: Some(20),
+            limit: Some(5),
+            ..every_k()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.rows, everything.rows[20..25]);
+    // One more row is one more path than the bound allows.
+    let message = limit_exceeded(
+        session
+            .select(SelectRequest {
+                offset: Some(20),
+                limit: Some(6),
+                ..every_k()
+            })
+            .await,
+    );
+    assert!(
+        message.contains("more than 25 paths reach 'C' at step 2"),
+        "{message}"
+    );
+
+    // Filters are applied while matching, so they do not prevent the stop.
+    let mut filtered = SelectRequest {
+        limit: Some(25),
+        ..every_k()
+    };
+    filtered.steps[1].end_predicates = k_is(3);
+    let expected = everything
+        .rows
+        .iter()
+        .filter(|row| row[2] == SelectCell::Value(json!(3)))
+        .take(25)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(session.select(filtered).await.unwrap().rows, expected);
+
+    // An order or distinct needs every path, so the limit no longer helps.
+    limit_exceeded(
+        session
+            .select(SelectRequest {
+                order: vec![SelectOrder::column("a", OrderDirection::Asc)],
+                limit: Some(25),
+                ..every_k()
+            })
+            .await,
+    );
+    limit_exceeded(
+        session
+            .select(SelectRequest {
+                distinct: true,
+                limit: Some(25),
+                ..every_k()
+            })
+            .await,
+    );
+    // And with no limit there is nothing to stop at.
+    limit_exceeded(session.select(every_k()).await);
+    // A limit of nothing matches nothing.
+    session.set_max_select_paths(0);
+    let none = session
+        .select(SelectRequest {
+            limit: Some(0),
+            ..every_k()
+        })
+        .await
+        .unwrap();
+    assert!(none.rows.is_empty());
+    assert_eq!(none.columns, everything.columns);
+}
+
+#[tokio::test]
+async fn a_refused_select_leaves_the_session_as_it_was_and_a_find_is_not_bounded() {
+    let mut session = layers(10).await;
+    session.set_max_select_paths(1);
+    limit_exceeded(session.select(every_k()).await);
+
+    // A find over the same 1,000 paths answers as it always has.
+    let SessionFindResult::Nodes(found) = session
+        .node_find(NodeFindRequest {
+            model: "A".into(),
+            traversals: vec![
+                grm_rs::TraversalStepRequest {
+                    direction: TraversalDirection::Out,
+                    edge_model: Some("AB".into()),
+                    end_model: "B".into(),
+                },
+                grm_rs::TraversalStepRequest {
+                    direction: TraversalDirection::Out,
+                    edge_model: Some("BC".into()),
+                    end_model: "C".into(),
+                },
+            ],
+            end_predicates: vec![PropertyPredicate {
+                field: "k".into(),
+                op: PredicateOp::Ge,
+                value: json!(0),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("return=end returns nodes");
+    };
+    assert_eq!(found.len(), 10);
+
+    // And the select answers once the bound allows it.
+    session.set_max_select_paths(1_000);
+    assert_eq!(session.select(every_k()).await.unwrap().rows.len(), 1_000);
 }

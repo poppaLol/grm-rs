@@ -28,6 +28,27 @@ where.
 
 ### Changed
 
+- **A select is bounded by the paths it may match.** `offset` and `limit`
+  bound the rows a select returns, but every path was matched, filtered and
+  sorted first, so nothing bounded the work or the memory of a select over a
+  large traversal. A select may now match at most `max_select_paths` paths:
+  100,000 by default, set with `SessionState::set_max_select_paths` in Rust
+  and with `GRM_SERVICE_MAX_SELECT_PATHS` or
+  `ServiceSecurityConfig::with_max_select_paths` for the service. The bound
+  holds at every step of the traversal and counts only paths that pass the
+  filters so far. A select over it fails with the new
+  `GrmError::LimitExceeded` (`RESOURCE_EXHAUSTED` over gRPC, audited with
+  the reason `LimitExceeded`), naming the bound, its value, the step and how
+  to narrow the request. It never returns part of a result. Matching stops
+  at the first path over the bound.
+- A select with a `limit`, no `order` and no `distinct` stops matching once
+  it has the rows it returns, so it can look at the start of a traversal
+  larger than the bound. Its rows are the ones it returned before.
+- A select's filters are applied while its paths are matched and not
+  afterwards. The rows are the same.
+- `GrmError` has a new variant, `LimitExceeded`. Code that matches every
+  variant needs an arm for it.
+- Finds are not changed: no bound applies to them.
 - **`distinct` in a select takes time in proportion to the rows.** It found
   repeated rows by comparing each row with every row already kept, which for
   200,000 rows of which half are different took about half a minute. It now

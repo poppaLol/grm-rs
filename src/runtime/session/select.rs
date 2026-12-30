@@ -1,9 +1,10 @@
 //! Running a typed [`SelectRequest`] against the in-memory engine.
 //!
 //! The order of operations is fixed and is the contract documented on
-//! [`crate::runtime::select`]: match every path, filter whole paths with the
-//! typed comparison a find uses, sort the paths, project each to a row, drop
-//! repeated rows when `distinct` is set, then offset, then limit.
+//! [`crate::runtime::select`]: match every path that passes the filters, by
+//! the typed comparison a find uses, sort the paths, project each to a row,
+//! drop repeated rows when `distinct` is set, then offset, then limit. The
+//! paths matched are bounded by the session's `max_select_paths`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
@@ -17,18 +18,35 @@ use super::{
     session_predicate, session_sort_direction, session_traversal_direction,
     stored_node_from_kernel, stored_rel_from_kernel, typed_filters, typed_id_value_to_i64,
 };
+use crate::backend::{BoundedPaths, PathBounds};
 use crate::dsl::{
-    ColumnValue, CompareOp, GraphQuery, HopMatch, KernelValue, MatchClause, NodeMatch,
-    PropertyFilter, QueryRow, Return, ReturnColumn, RowCell, VarGen, VarId,
+    ColumnValue, CompareOp, GraphQuery, HopMatch, MatchClause, NodeMatch, PropertyFilter, QueryRow,
+    Return, ReturnColumn, RowCell, VarGen, VarId,
 };
 use crate::runtime::value_typing::FieldOwner;
 use crate::runtime::{
     SelectCell, SelectColumn, SelectColumnInfo, SelectColumnKind, SelectOrderBy, SelectRequest,
     SelectResponse,
 };
-use crate::{GrmError, Result, RuntimeNodeModel, RuntimeRelModel, RuntimeValueType};
+use crate::{
+    GrmError, Result, RuntimeNodeModel, RuntimeRelModel, RuntimeValueType, StoredNode, StoredRel,
+};
 
 type TypedFilter = (String, CompareOp, Value);
+
+/// The most paths a select may match unless the session says otherwise.
+///
+/// Matching, filtering and sorting a select's paths all happen before
+/// `offset` and `limit` apply, so the rows returned do not bound the work.
+/// This does. See [`SessionState::set_max_select_paths`].
+///
+/// The value keeps one select to a fraction of a second and a few hundred
+/// megabytes. Measured with `examples/select_cost.rs` on an Apple M5 Pro, a
+/// select of three small columns over two steps, sorted by two columns, took
+/// 0.02 s and 48 MB at 10,000 paths, 0.23 s and 375 MB at 100,000, 0.63 s
+/// and 950 MB at 250,000, and 2.6 s and 3.9 GB at 1,000,000. Memory is what
+/// limits it: each matched path holds its own copy of every record on it.
+pub const DEFAULT_MAX_SELECT_PATHS: usize = 100_000;
 
 /// The model of one position of the chain.
 enum PositionModel {
@@ -95,16 +113,10 @@ impl Position {
         }
     }
 
-    /// Whether the path's record at this position passes its filters.
-    fn admits(&self, row: &QueryRow) -> bool {
-        if self.filters.is_empty() {
-            return true;
-        }
-        match row.values.get(&self.var) {
-            Some(KernelValue::Node(node)) => matches_predicates(&node.props, &self.filters),
-            Some(KernelValue::Rel(rel)) => matches_predicates(&rel.props, &self.filters),
-            _ => false,
-        }
+    /// Whether a record at this position with these props passes the
+    /// position's filters.
+    fn admits(&self, props: &BTreeMap<String, Value>) -> bool {
+        self.filters.is_empty() || matches_predicates(props, &self.filters)
     }
 }
 
@@ -206,15 +218,42 @@ impl SessionState {
     pub async fn select(&self, request: SelectRequest) -> Result<SelectResponse> {
         let plan = self.plan_select(&request)?;
 
-        let mut tx = self.client.transaction().await?;
-        let paths = tx.tx_mut()?.execute_graph_paths(&plan.graph_query).await?;
-        tx.commit().await?;
+        // Every filter is applied while the paths are matched, at the step
+        // that reaches the record it reads, so the bound counts only paths
+        // that are still candidates.
+        let admit_root = |node: &StoredNode| plan.positions[0].admits(&node.props);
+        let admit_step = |step: usize, edge: &StoredRel, end: &StoredNode| {
+            plan.positions[1 + 2 * step].admits(&edge.props)
+                && plan.positions[2 + 2 * step].admits(&end.props)
+        };
+        // Rows that are neither sorted nor made distinct come back in match
+        // order, so the first `offset + limit` paths are all the answer
+        // needs and matching may stop there.
+        let enough = match request.limit {
+            Some(limit) if request.order.is_empty() && !request.distinct => {
+                Some(request.offset.unwrap_or(0).saturating_add(limit))
+            }
+            _ => None,
+        };
+        let bounds = PathBounds {
+            max_paths: Some(self.max_select_paths),
+            enough,
+            admit_root: Some(&admit_root),
+            admit_step: Some(&admit_step),
+        };
 
-        let mut paths = paths
-            .rows
-            .into_iter()
-            .filter(|row| plan.positions.iter().all(|position| position.admits(row)))
-            .collect::<Vec<_>>();
+        let mut tx = self.client.transaction().await?;
+        let matched = tx
+            .tx_mut()?
+            .execute_graph_paths_bounded(&plan.graph_query, bounds)
+            .await?;
+        tx.commit().await?;
+        let mut paths = match matched {
+            BoundedPaths::Matched(paths) => paths.rows,
+            BoundedPaths::TooMany { step } => {
+                return Err(too_many_paths(self.max_select_paths, step, &request));
+            }
+        };
 
         if !plan.order.is_empty() {
             paths = sort_paths(paths, &plan.order)?;
@@ -449,6 +488,29 @@ impl SessionState {
     }
 }
 
+/// The error for a select that matches more paths than the session allows.
+fn too_many_paths(max: usize, step: usize, request: &SelectRequest) -> GrmError {
+    let place = match step {
+        0 => format!("more than {max} '{}' roots match", request.model),
+        step => format!(
+            "more than {max} paths reach '{}' at step {step}",
+            request.steps[step - 1].end_model
+        ),
+    };
+    let stops_early = if request.order.is_empty() && !request.distinct {
+        "set a limit, which lets a select with no order stop at the rows it returns"
+    } else {
+        "offset and limit do not reduce it, because every path is matched before the rows are \
+         sorted or made distinct"
+    };
+    GrmError::LimitExceeded(format!(
+        "this select matches too many paths: {place}, and max_select_paths is {max}. No rows \
+         are returned, because part of a result is not the result. To narrow the select, give \
+         the root an id or a filter, or filter a step's edge or end; {stops_early}. Otherwise \
+         raise max_select_paths."
+    ))
+}
+
 fn resolve_columns(
     requested: &[SelectColumn],
     names: &Names,
@@ -645,7 +707,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{StoredNode, StoredRel};
 
     /// Drop repeated rows the way a distinct select does.
     fn distinct_by_hash(rows: &[Vec<SelectCell>]) -> Vec<Vec<SelectCell>> {
@@ -856,9 +917,9 @@ mod tests {
     }
 
     /// 200,000 rows of which 100,000 are different. Comparing each row with
-    /// every kept row is ten thousand million row comparisons: 31 seconds in
-    /// an optimised build on the machine this was written on, and longer in
-    /// the unoptimised build tests run in. Hashing took 0.13 seconds
+    /// every kept row is ten thousand million row comparisons: on the
+    /// machine this was written on, 31 seconds in an optimised build and 330
+    /// in the unoptimised build tests run in. Hashing took 0.13 seconds
     /// unoptimised. The bound sits between the two with a wide margin on
     /// both sides, so a slow runner does not fail it and the quadratic
     /// version cannot pass it.

@@ -58,6 +58,15 @@ returns `grm_rs::SelectResponse`.
   find. The audit record lists those reads.
 - `limit` and `offset` bound the rows returned, as in a find. The service
   sets no limit of its own on either.
+- The service bounds the paths one select may match: 100,000 unless
+  `GRM_SERVICE_MAX_SELECT_PATHS` (a whole number from 1) or
+  `ServiceSecurityConfig::with_max_select_paths` says otherwise, in every
+  security profile. A select over the bound is answered
+  `RESOURCE_EXHAUSTED`, the code the batch operation limit uses, with a
+  message that names `max_select_paths`, its value, the step that went over
+  and how to narrow the request. It returns no rows. The audit record has it
+  as a runtime failure with the reason `LimitExceeded`. `grm_rs::SelectRequest`
+  documents what is counted. Finds are not bounded by it.
 - A null cell is its own arm of `SelectCell`. A cell with no arm set is a
   kind the reader does not know, and the Rust client refuses it.
 - Explain and profile do not take a select.
