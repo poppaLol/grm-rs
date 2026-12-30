@@ -923,6 +923,13 @@ back, a filter, a stored profile's limit, the default limit, the keyboard, and
 the layout at 1440px and 390px. The region carries `data-records`,
 `data-links`, `data-budget` and `data-limit` for tests to wait on.
 
+Neither spec waits on the "Snapshot refreshed" notice to know that a refresh
+has been applied. The notice goes away by itself after 2.8 seconds, and a
+refresh that redraws thousands of records holds the page for part or all of
+that time on a slow machine, so a test may never get a look at it. A drawn
+graph is waited on with `laidOutAgain2d`; a snapshot that is not drawn, by the
+gateway having been asked again and the Refresh button being enabled again.
+
 ## Current Proof Boundary
 
 - The checked-in React app is real and buildable as a Vite frontend.
