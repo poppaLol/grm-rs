@@ -5,6 +5,8 @@
 //! directory. Both go away when the harness is stopped or dropped. The graph
 //! is loaded through the typed client, which is the strict contract.
 
+use std::collections::BTreeMap;
+
 use grm_rs::{DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, NodeCreateRequest};
 use grm_service_api::{
     GrpcWorkspaceClient, GrpcWorkspaceMode, GrpcWorkspaceService, ServiceSecurityConfig,
@@ -21,6 +23,11 @@ pub const WORKSPACE: &str = "conformance";
 pub struct ServiceHarness {
     /// `http://127.0.0.1:<port>`.
     pub endpoint: String,
+    /// The `key` of each node of the reference graph, by the id the service
+    /// gave it.
+    pub node_keys: BTreeMap<i64, String>,
+    /// The same for edges.
+    pub edge_keys: BTreeMap<i64, String>,
     _root: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
@@ -49,8 +56,10 @@ impl ServiceHarness {
                 .await
                 .expect("serve the workspace service");
         });
-        let harness = Self {
+        let mut harness = Self {
             endpoint,
+            node_keys: BTreeMap::new(),
+            edge_keys: BTreeMap::new(),
             _root: root,
             shutdown: Some(shutdown),
             server: Some(server),
@@ -59,7 +68,7 @@ impl ServiceHarness {
         harness
     }
 
-    async fn load(&self, graph: &Graph) {
+    async fn load(&mut self, graph: &Graph) {
         let mut client =
             GrpcWorkspaceClient::connect(&self.endpoint, WORKSPACE, GrpcWorkspaceMode::Create)
                 .await
@@ -86,7 +95,7 @@ impl ServiceHarness {
                 .await
                 .unwrap_or_else(|err| panic!("define {}: {err}", model.name));
         }
-        let mut node_ids = std::collections::BTreeMap::new();
+        let mut node_ids = BTreeMap::new();
         for node in &graph.nodes {
             let created = client
                 .create_node(NodeCreateRequest {
@@ -96,9 +105,10 @@ impl ServiceHarness {
                 .await
                 .unwrap_or_else(|err| panic!("create node {}: {err}", node.key));
             node_ids.insert(node.key, created.id);
+            self.node_keys.insert(created.id, node.key.to_string());
         }
         for edge in &graph.edges {
-            client
+            let created = client
                 .create_edge(EdgeCreateRequest {
                     model: edge.model.to_string(),
                     from: node_ids[edge.from],
@@ -107,6 +117,7 @@ impl ServiceHarness {
                 })
                 .await
                 .unwrap_or_else(|err| panic!("create edge {}: {err}", edge.key));
+            self.edge_keys.insert(created.id, edge.key.to_string());
         }
         client.close().await.expect("close the loading client");
     }

@@ -13,7 +13,9 @@ use grm_query_conformance::select::compare::judge_select;
 use grm_query_conformance::select::corpus::{select_corpus, steps_of};
 use grm_query_conformance::select::evaluator::{SelectOutcome, evaluate_select, same_row};
 use grm_query_conformance::select::query::{Cell, Column, OrderBy, Row, SelectQuery, row_text};
-use grm_query_conformance::surface::{SELECT_ON_SURFACES, select_cases_for_surfaces};
+use grm_query_conformance::surface::{
+    SELECT_SURFACES, select_cases_for_surface, select_on_surface,
+};
 use grm_query_conformance::{check_or_update, known};
 
 #[tokio::test]
@@ -334,15 +336,28 @@ async fn a_distinct_select_of_one_entity_is_the_find() {
     }
 }
 
-/// The switch in `surface.rs` is the one place that decides whether the
-/// other surfaces run select cases.
+/// The list in `surface.rs` is the one place that decides which of the other
+/// surfaces run select cases: the gRPC service does, and the surfaces that
+/// cannot send a select yet run none.
 #[test]
-fn the_other_surfaces_take_select_cases_from_one_switch() {
+fn the_other_surfaces_take_select_cases_from_one_list() {
     let graph = reference_graph();
-    let cases = select_cases_for_surfaces(&graph);
-    if SELECT_ON_SURFACES {
-        assert_eq!(cases.len(), select_corpus(&graph).len());
-    } else {
-        assert!(cases.is_empty());
+    let whole = select_corpus(&graph).len();
+    let surfaces = known::SUITES
+        .iter()
+        .map(|(_, surface)| *surface)
+        .filter(|surface| *surface != known::ENGINE)
+        .collect::<BTreeSet<_>>();
+    for listed in SELECT_SURFACES {
+        assert!(surfaces.contains(listed), "'{listed}' is not a surface");
     }
+    for surface in surfaces {
+        let cases = select_cases_for_surface(&graph, surface);
+        if select_on_surface(surface) {
+            assert_eq!(cases.len(), whole, "{surface}");
+        } else {
+            assert!(cases.is_empty(), "{surface}");
+        }
+    }
+    assert_eq!(SELECT_SURFACES, ["grpc-service"]);
 }

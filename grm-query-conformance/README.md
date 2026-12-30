@@ -106,13 +106,18 @@ The engine suites are `select` (engine against evaluator), `select-pages`
 (pages laid end to end are the unpaged result) and `select-find` (a distinct
 select of one whole node or edge returns the records the find returns).
 
-**The other surfaces do not run select cases yet**, because the service, the
-CLI, the gateway, MCP and Python cannot send a select. That is decided in one
-place: `SELECT_ON_SURFACES` in `src/surface.rs`. Select cases are in their own
-corpus and their own answers file, which no surface suite reads, so nothing
-needs a known-failure entry or a not-expressible entry meanwhile. When a
-surface gains select, set the switch to `true` and have its suite run
-`select_cases_for_surfaces`.
+The gRPC workspace service runs the whole select corpus too: the suite
+`grpc-select` in `tests/service_grpc.rs` sends each case as a typed protobuf
+`SelectRequest` through the Rust client and judges the typed rows that come
+back.
+
+**The CLI, the gateway, MCP and Python do not run select cases yet**, because
+they cannot send a select. That is decided in one place: `SELECT_SURFACES` in
+`src/surface.rs`, the list of surfaces that can. Select cases are in their own
+corpus and their own answers file, which no other surface suite reads, so
+nothing needs a known-failure entry or a not-expressible entry meanwhile. When
+a surface gains select, add it to the list and have its suite run
+`select_cases_for_surface`.
 
 ## Add a case
 
@@ -147,7 +152,7 @@ system picks on the loopback interface and a fresh temporary directory.
 
 | Surface | Suites | Input | Where |
 | --- | --- | --- | --- |
-| gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile` | typed protobuf request | `tests/service_grpc.rs` |
+| gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile`, and `grpc-select` for the select corpus | typed protobuf request | `tests/service_grpc.rs` |
 | service-mode CLI | `cli-service`, `cli-service-explain`, `cli-service-profile` | command text | `grm-cli/tests/conformance_corpus.rs` |
 | Flight Deck gateway | `gateway`, `gateway-explain`, `gateway-profile` | command text, posted to the query endpoint | `grm-flight-deck-gateway/tests/conformance_corpus.rs` |
 | MCP, local mode | `mcp-local`, `mcp-local-explain`, `mcp-local-profile` | `grm_node_find` arguments; command text for explain and profile | `grm-mcp/tests/conformance_corpus.rs` |

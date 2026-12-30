@@ -23,26 +23,35 @@ use crate::select::corpus::{SelectCase, select_corpus};
 use crate::value::Val;
 use crate::{inexpressible, known};
 
-/// SELECT ON THE OTHER SURFACES: THE ONE SWITCH.
+/// SELECT ON THE OTHER SURFACES: THE ONE LIST.
 ///
-/// `select` exists in the engine and in the runtime's typed request only
-/// (ADR 0017 step 1). The service, the CLI, the gateway, MCP and Python have
-/// no way to send one yet, so their suites must not run select cases, and
-/// must not list each one as a known failure either.
+/// The surfaces that can send a `select`, by the names [`known::SUITES`]
+/// gives them. The gRPC workspace service takes one as a typed protobuf
+/// request, sent here through the Rust client (ADR 0017 step 1). The CLI,
+/// the gateway, MCP and Python have no way to send one yet, so their suites
+/// must not run select cases, and must not list each one as a known failure
+/// either.
 ///
-/// When the surfaces gain `select`, set this to `true` and have each surface
-/// suite run [`select_cases_for_surfaces`]. Nothing else skips select cases:
-/// they live in their own corpus ([`crate::select::corpus::select_corpus`])
-/// and their own answers file (`expected/select_answers.json`), which no
-/// surface suite reads today.
-pub const SELECT_ON_SURFACES: bool = false;
+/// When a surface gains `select`, add it here and have its suite run
+/// [`select_cases_for_surface`]. Nothing else skips select cases: they live
+/// in their own corpus ([`crate::select::corpus::select_corpus`]) and their
+/// own answers file (`expected/select_answers.json`).
+pub const SELECT_SURFACES: [&str; 1] = ["grpc-service"];
 
-/// The select cases a surface suite runs: none while
-/// [`SELECT_ON_SURFACES`] is `false`, the whole select corpus once it is
-/// `true`. A surface suite takes its select cases from here and from nowhere
-/// else.
-pub fn select_cases_for_surfaces(graph: &Graph) -> Vec<SelectCase> {
-    if SELECT_ON_SURFACES {
+/// Whether `surface` can send a select. See [`SELECT_SURFACES`].
+pub fn select_on_surface(surface: &str) -> bool {
+    assert!(
+        surface != known::ENGINE && known::SUITES.iter().any(|(_, known)| *known == surface),
+        "'{surface}' is not a surface"
+    );
+    SELECT_SURFACES.contains(&surface)
+}
+
+/// The select cases a suite of `surface` runs: the whole select corpus when
+/// the surface is in [`SELECT_SURFACES`], none otherwise. A surface suite
+/// takes its select cases from here and from nowhere else.
+pub fn select_cases_for_surface(graph: &Graph, surface: &str) -> Vec<SelectCase> {
+    if select_on_surface(surface) {
         select_corpus(graph)
     } else {
         Vec::new()
