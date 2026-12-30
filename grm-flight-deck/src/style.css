@@ -2027,3 +2027,153 @@ button.focus-crumb:hover {
     display: none;
   }
 }
+
+/* The drawing budget: what stands where the graph would be when a snapshot is too big to draw
+   without asking. It is an ordinary scrolling page region, so it reads the same at any width. */
+.drawing-budget {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  container-type: inline-size;
+}
+
+.drawing-budget .graph-toolbar {
+  position: static;
+  justify-self: end;
+  margin: 0.7rem 0.7rem 0;
+}
+
+.drawing-budget-body {
+  grid-row: 2;
+  min-height: 0;
+  overflow: auto;
+  padding: 1rem;
+}
+
+.drawing-budget-body > * {
+  max-width: 62rem;
+  margin-inline: auto;
+}
+
+.drawing-budget-body h2 {
+  margin-bottom: 0.4rem;
+  font-size: 1.15rem;
+}
+
+.drawing-budget-body h3 {
+  margin: 0 0 0.4rem;
+}
+
+.drawing-budget-body p {
+  margin-bottom: 0;
+  color: #c3d0d0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.drawing-budget-body .drawing-budget-other {
+  margin-top: 0.3rem;
+}
+
+.drawing-budget-counts,
+.drawing-budget-choice {
+  border: 1px solid #263139;
+  border-radius: 6px;
+  padding: 0.8rem;
+  background: #10171a;
+}
+
+.drawing-budget-counts {
+  margin-top: 0.9rem;
+}
+
+.drawing-budget-counts ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: 0.2rem 1.2rem;
+  max-height: 11.5rem;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.drawing-budget-counts li {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  min-width: 0;
+  color: #c3d0d0;
+  font: 0.78rem ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.drawing-budget-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawing-budget-count {
+  flex: none;
+  color: #e8edf0;
+  font-variant-numeric: tabular-nums;
+}
+
+.drawing-budget-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-top: 0.8rem;
+}
+
+.drawing-budget-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.drawing-budget-choice h3 {
+  margin: 0;
+}
+
+.drawing-budget-choice input,
+.drawing-budget-choice select {
+  width: 100%;
+  min-width: 0;
+}
+
+.drawing-budget-choice button {
+  display: inline-flex;
+  gap: 0.45rem;
+  align-items: center;
+  justify-content: center;
+  /* The buttons line up along the bottom of the three choices. */
+  margin-top: auto;
+}
+
+@container (max-width: 760px) {
+  .drawing-budget-choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* On a narrow page the whole page scrolls, so the region takes the height of what it holds
+   and scrolls with the page rather than inside the graph's fixed box. Behind the focus view it
+   keeps the box's size, so the focus view is the size it always is. */
+@media (max-width: 980px) {
+  .graph-stage:has(> .graph-stage-layer:not(.parked) > .drawing-budget),
+  .graph-stage-layer:not(.parked):has(> .drawing-budget) {
+    grid-template-rows: auto;
+  }
+
+  .graph-stage-layer:not(.parked) > .drawing-budget {
+    grid-template-rows: auto auto;
+    overflow: visible;
+  }
+
+  .graph-stage-layer:not(.parked) > .drawing-budget .drawing-budget-body {
+    overflow: visible;
+  }
+}

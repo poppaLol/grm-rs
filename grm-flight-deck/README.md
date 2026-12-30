@@ -571,6 +571,102 @@ Gateway HTTP regression tests use an isolated service and temporary workspace:
 bound, record cap and truncation flag, unknown records and models, typed ids,
 and link direction.
 
+## Drawing Budget
+
+On connect the app asks the gateway for a snapshot of up to **Limit** records
+of each model, then lays it out and draws it. The gateway answers quickly; the
+layout and the drawing run on the browser's main thread, and at a few thousand
+records they hold it for long enough to lock the tab.
+
+So each view has a drawing budget: the most records it lays out and draws
+without asking first.
+
+| View | Budget | Constant (`src/drawingBudget.ts`) |
+| --- | --- | --- |
+| 2D | 300 records | `DRAWING_BUDGET_2D` |
+| 3D | 1,500 records | `DRAWING_BUDGET_3D` |
+
+A snapshot at or under the budget is drawn exactly as before. Over it, nothing
+is laid out or drawn, and the place of the graph is taken by a page region,
+"Too many records to draw", with the number of records and links, the number of
+records of each model, and three ways on:
+
+- **Focus on one record.** Choose a model and name a record, by its name or its
+  id; the loaded records of that model are offered as you type. This opens the
+  [focus view](#focus-view), exactly as the query bar's Focus does, and an id
+  that was not loaded works too.
+- **Load fewer records.** Reload with a lower per-model limit. The limit offered
+  is the largest that would have loaded no more than the budget. The new limit
+  is the connection's from then on, as if typed into the connection dialog; the
+  stored profile keeps its own limit until you save the profile.
+- **Draw anyway.** Lays out and draws everything. It is remembered until you
+  disconnect, connect again, change profile or reload the page, and it is never
+  written to browser storage.
+
+When the other view has room for the snapshot (the 3D budget is the larger), the
+region says so, and the 2D/3D switch in its corner draws it there.
+
+The budget counts the records about to be drawn: the loaded snapshot after the
+query bar's filter, or the result of an executed query. A filter that brings the
+records under the budget draws them. The same decision is made wherever records
+are drawn (connect, Refresh, the 2D/3D switch, every layout and view of the Data
+tab, the Design tab's preview, and on leaving the focus view), because it is
+made in one place from the records and the view. The focus view is exempt: it
+has its own record cap. So is the Schema tab, which draws models, not records.
+
+Links are not counted. Measured with half, the same, twice and four times the
+links of a real workspace, the time follows the records: more links than about
+1.7 for each record cost nothing more, and fewer make the layout quicker.
+
+### How the budgets were set
+
+`npm run measure:drawing-budget` connects to generated workspaces of several
+sizes (`tests/largeFixture.ts`, 1.72 links for each record, as a real project
+memory has) and reports the longest single stretch for which the main thread
+was held (the longest "long task") from Connect until the layout has settled
+and been drawn. In the Playwright container on two cores of an Apple M-series
+machine, 2D, the default force layout:
+
+| Records | Links | Main thread held for |
+| ---: | ---: | ---: |
+| 150 | 258 | 0.3 s |
+| 200 | 344 | 0.6 s |
+| 250 | 430 | 0.8 s |
+| 300 | 516 | 1.1 s |
+| 400 | 688 | 1.9 s |
+| 500 | 860 | 2.8 s |
+| 600 | 1,032 | 4.1 s |
+| 800 | 1,376 | 7.2 s |
+| 1,000 | 1,720 | 11.6 s |
+| 1,500 | 2,580 | 26.7 s |
+| 2,000 | 3,440 | 45.2 s |
+| 3,000 | 5,160 | 105.3 s |
+| 5,000 | 8,600 | 280.7 s |
+
+The force layout works out every pair of records, so twice the records take
+four times as long. The 2D budget is the largest size held for about a second.
+The other 2D layouts are quicker, but the view opens in the force layout, so
+the budget is set by it.
+
+The 3D budget could not be set this way. The container has no GPU and draws
+WebGL in software, where every frame holds the main thread (1.0 s at 250
+records, 5.7 s at 1,500), and a profile of those runs puts 97% of that time in
+the software renderer and under a second, in all, in the layout and scene code.
+The 3D layout runs a little each frame instead of all at once, so on a machine
+with a GPU it is the drawing that sets the limit, and that was not measured.
+The 3D budget is the figure between a real workspace that draws well (895
+records, 1,422 links) and one that locked the tab (4,437 records, 7,642 links).
+Measure on the hardware in use before raising either constant.
+
+### The default limit
+
+A connection whose profile has no limit of its own starts at 300 records for
+each model (`DEFAULT_MODEL_LIMIT` in `src/graphStore.ts`): a new profile, and
+the first profile of a browser that has never opened the app. A stored profile
+carries its own limit, which is read as it is and never rewritten to the
+default: profiles stored with the old default of 5,000 still ask for 5,000, and
+now meet the drawing budget instead of locking the tab.
+
 ## Browser Regression Tests
 
 Run `npm run test:e2e` from `grm-flight-deck`. Playwright starts its own Vite
@@ -637,8 +733,9 @@ HTML report.
 The 3D tests do not sleep for fixed times. They wait for the canvas to report
 `data-layout="settled"` (the force layout has stopped and the fit has begun),
 for the camera to stop moving, and for a frame that has resolved what is under
-the pointer; see `layoutSettled3d`, `cameraAtRest` and `pointerResolved` in the
-spec. Use those in new 3D tests instead of `waitForTimeout`. The 3D tests also
+the pointer; see `layoutSettled3d`, `cameraAtRest` and `pointerResolved` in
+`tests/flightDeckHelpers.ts`, which every spec imports. Use those in new 3D
+tests instead of `waitForTimeout`. The 3D tests also
 have a 120s limit instead of the 30s default: the force layout alone runs for
 four seconds of wall time on every rebuild.
 
@@ -648,7 +745,17 @@ out again when its layout is a grid or a hierarchy, or a force layout whose
 window was resized), the focus view is framed again. Both report it with `data-size` (`settling`, then
 `settled`) and count each answer in `data-size-generation`; the focus view also
 counts its camera fits in `data-fit-generation`. `sizeSettled`, `sizeAtRest`
-and `focusAtRest` in the spec wait on those.
+and `focusAtRest` in the helpers wait on those.
+
+The drawing budget has its own spec, `tests/drawingBudget.visual.spec.ts`,
+picked up by its name like any `*.visual.spec.ts`. It serves generated
+workspaces of up to 5,000 records through a stand-in for the gateway
+(`tests/largeFixture.ts`) and covers the choice shown over the budget and its
+per-model counts, the page staying responsive, Draw anyway, reloading with a
+lower limit, Refresh, the 2D/3D switch, every layout and tab, the focus view and
+back, a filter, a stored profile's limit, the default limit, the keyboard, and
+the layout at 1440px and 390px. The region carries `data-records`,
+`data-links`, `data-budget` and `data-limit` for tests to wait on.
 
 ## Current Proof Boundary
 
