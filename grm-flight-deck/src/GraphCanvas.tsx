@@ -5,6 +5,7 @@ import { Maximize, PanelRightOpen, RefreshCw, RotateCcw } from "lucide-react";
 import { buildRenderModel, orderedGroups, type RenderModel } from "./renderModel";
 import { DimensionToggle, type RenderDimension } from "./DimensionToggle";
 import { buildVisualContainerMap, type VisualContainerMap } from "./containerMap";
+import { isLayoutName, LAYOUT_LABELS, layoutDecision, modelBlockLayout, type LayoutName } from "./cheapLayout";
 import { readBoxLens, writeBoxLens } from "./boxLens";
 import { BAND_COLORS, bandOfRenderNode, buildBandView, CARD_HEIGHT, CARD_WIDTH, dragBoundsOfRenderNode, layoutBands, statusLanesDrawn, type BandSettingsOverlay, type BandView } from "./orderedBands";
 import type { VisualProjectionContainerOverlay } from "./projectionOverlay";
@@ -25,6 +26,11 @@ interface GraphCanvasProps {
   onRefresh?: () => void;
   refreshing?: boolean;
   onLayoutStyleChange?: (style: string) => void;
+  /**
+   * The size of the snapshot on which the force layout was chosen during this connection, or
+   * null. A large snapshot is laid out by force only then (see src/cheapLayout.ts).
+   */
+  forceChosenAt?: number | null;
   onOpenDetails?: () => void;
   /** When set, the toolbar offers a 2D/3D switch. */
   onDimensionChange?: (dimension: RenderDimension) => void;
@@ -37,7 +43,7 @@ interface GraphCanvasProps {
   parked?: boolean;
 }
 
-type LayoutMode = "force" | "groups" | "hierarchy" | "circle" | "grid";
+type LayoutMode = LayoutName;
 const MIN_RENDERING_MS = 380;
 const RENDER_START_DELAY_MS = 35;
 const FIT_PADDING = 72;
@@ -86,6 +92,7 @@ export function GraphCanvas({
   onRefresh,
   refreshing = false,
   onLayoutStyleChange,
+  forceChosenAt = null,
   onOpenDetails,
   onDimensionChange,
   onFocusRecord,
@@ -112,7 +119,7 @@ export function GraphCanvas({
   const [manuallyArranged, setManuallyArranged] = useState(false);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [layoutModes, setLayoutModes] = useState<Record<GraphView, LayoutMode>>({ data: "force", schema: "grid" });
-  const layoutMode = layoutModes[graphView];
+  const preferredLayout = layoutModes[graphView];
   const setLayoutMode = (mode: LayoutMode) => setLayoutModes((modes) => ({ ...modes, [graphView]: mode }));
   const bandsWanted = graphView === "data" && visualLayoutMode === "bands";
   const bandView = useMemo(() => snapshot && bandsWanted
@@ -125,6 +132,15 @@ export function GraphCanvas({
     : snapshot && graphView === "data" && visualLayoutMode === "container-map"
       ? buildVisualContainerMap(snapshot, visualContainers ?? {})
       : null, [bandView, snapshot, graphView, visualLayoutMode, visualContainers]);
+  // Where the records are laid out by the Layout control's own choice (not in bands, and not in
+  // a container map), a large snapshot does not open in the force layout by itself.
+  const plainData = graphView === "data" && !bandView && !containerMap?.regions.length;
+  const records = snapshot?.nodes.length ?? 0;
+  const decision = useMemo(() => plainData
+    ? layoutDecision({ records, preferred: preferredLayout, forceStored: visualLayoutStyle === "force", forceChosenAt })
+    : null, [plainData, records, preferredLayout, visualLayoutStyle, forceChosenAt]);
+  const layoutMode = decision?.layout ?? preferredLayout;
+  const layoutName = bandView ? "bands" : containerMap?.regions.length ? "map" : layoutMode;
 
   useEffect(() => {
     if (graphView !== "data") return;
@@ -469,7 +485,18 @@ export function GraphCanvas({
         });
       }
 
-      const updateReticule = () => updateNodeReticule(graph, reticuleRef.current);
+      // The reticule follows the selected record as it moves. A layout moves every record, and
+      // looking for the selected one each time is a pass over all of them: at 5,000 records that
+      // alone held the page for over two seconds. So it waits for the layout to stop.
+      let layoutRunning = false;
+      const updateReticule = () => {
+        if (!layoutRunning) updateNodeReticule(graph, reticuleRef.current);
+      };
+      graph.on("layoutstart", () => { layoutRunning = true; });
+      graph.on("layoutstop", () => {
+        layoutRunning = false;
+        updateReticule();
+      });
 
       graph.on("select unselect position render pan zoom", "node", updateReticule);
       graph.on("pan zoom render resize", updateReticule);
@@ -566,7 +593,6 @@ export function GraphCanvas({
       });
 
       graph.one("layoutstop", () => {
-        updateReticule();
         const elapsed = window.performance.now() - renderStartedAt;
         const remaining = Math.max(0, MIN_RENDERING_MS - elapsed);
         clearTimer = window.setTimeout(() => {
@@ -578,6 +604,14 @@ export function GraphCanvas({
       // Every layout, the ordered bands included, is framed the same way after it stops and
       // after a resize: an even margin, with the top of it clear of the toolbar.
       graph.on("layoutstop", () => fitBelowToolbar(graph, toolbarRef.current));
+      // data-layout-mode names the layout that was last run to its end, and
+      // data-layout-generation counts those runs: something to wait on that cannot be met
+      // before the layout began.
+      const layoutHost = containerRef.current;
+      graph.on("layoutstop", () => {
+        layoutHost.dataset.layoutMode = layoutName;
+        layoutHost.dataset.layoutGeneration = String(Number(layoutHost.dataset.layoutGeneration ?? 0) + 1);
+      });
       const runLayout = () => graph.layout(bandView
         ? { name: "preset", positions: bandPositions(bandView, statusLanes), fit: false, animate: false }
         : containerMap?.regions.length
@@ -687,7 +721,7 @@ export function GraphCanvas({
       graphRef.current?.destroy();
       graphRef.current = null;
     };
-  }, [graphView, layoutMode, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView, statusLanes]);
+  }, [graphView, layoutMode, layoutName, layoutRevision, snapshot, onHover, onSelect, visualProjection, visualLayoutMode, visualLayoutStyle, containerMap, bandView, statusLanes]);
 
   const fitToView = () => {
     if (graphRef.current) fitBelowToolbar(graphRef.current, toolbarRef.current);
@@ -702,7 +736,7 @@ export function GraphCanvas({
           <span className="layout-select-row">
           <select
             aria-label="Layout"
-            value={bandView ? "bands" : containerMap?.regions.length ? "map" : layoutMode}
+            value={layoutName}
             onChange={(event) => {
               manualPositionsRef.current = null;
               setManuallyArranged(false);
@@ -715,11 +749,13 @@ export function GraphCanvas({
           >
             {bandView && <option value="bands">Ordered bands</option>}
             {!bandView && Boolean(containerMap?.regions.length) && <option value="map">Container map</option>}
-            <option value="force">Force</option>
-            <option value="groups">Groups</option>
-            <option value="hierarchy">Hierarchy</option>
-            <option value="circle">Circle</option>
-            <option value="grid">Grid</option>
+            <option value="force">{LAYOUT_LABELS.force}</option>
+            {/* Records by model: the Schema view draws the models themselves. */}
+            {graphView === "data" && <option value="models">{LAYOUT_LABELS.models}</option>}
+            <option value="groups">{LAYOUT_LABELS.groups}</option>
+            <option value="hierarchy">{LAYOUT_LABELS.hierarchy}</option>
+            <option value="circle">{LAYOUT_LABELS.circle}</option>
+            <option value="grid">{LAYOUT_LABELS.grid}</option>
           </select>
           {manuallyArranged && <span className="layout-modified" title="Nodes moved from the automatic layout" aria-label="Arrangement moved">*</span>}
           </span>
@@ -765,9 +801,14 @@ export function GraphCanvas({
             {containerMap.regions.length} {containerMap.regions.length === 1 ? "region" : "regions"} / {containerMap.regions.filter((region) => region.collapsed).length} collapsed
           </span>
         )}
+        {decision?.message && (
+          <p className="layout-note" role="status" data-testid="layout-note" data-reason={decision.reason} data-records={records}>
+            {decision.message}
+          </p>
+        )}
       </div>
       <div ref={reticuleRef} className="selection-reticule" aria-hidden="true"><div className="selection-glow" /></div>
-      <div ref={containerRef} className="graph-canvas" />
+      <div ref={containerRef} className="graph-canvas" data-testid="graph-2d" />
       {!snapshot && <div className="empty-state">Load a bounded workspace snapshot.</div>}
       {snapshot && bandsWanted && !bandView && snapshot.nodes.length > 0 && (
         <div className="empty-state">Choose a band model and an order-by field under Design, Ordered Bands.</div>
@@ -784,22 +825,18 @@ export function GraphCanvas({
       {rendering && (
         <div className="rendering-overlay" role="status" aria-live="polite">
           <span className="spinner" />
-          <span>Rendering graph</span>
+          <span>{decision?.waitMessage ?? "Rendering graph"}</span>
         </div>
       )}
     </section>
   );
 }
 
-function isLayoutMode(value: string | undefined): value is LayoutMode {
-  return value === "force" || value === "groups" || value === "hierarchy" || value === "circle" || value === "grid";
-}
-
 function layoutModeFromVisualIntent(
   visualLayoutMode: string | undefined,
   visualLayoutStyle: string | undefined
 ): LayoutMode | null {
-  if (isLayoutMode(visualLayoutStyle)) {
+  if (isLayoutName(visualLayoutStyle)) {
     return visualLayoutStyle;
   }
   if (visualLayoutMode === "container-map") {
@@ -1018,6 +1055,16 @@ function layoutOptions(layoutMode: LayoutMode, snapshot: FlightDeckSnapshot, vis
   };
 
   switch (layoutMode) {
+    case "models":
+      // Worked out here, not by Cytoscape: one pass over the records, whatever their links.
+      return {
+        ...base,
+        name: "preset",
+        positions: modelBlockLayout(
+          graph.nodes().map((node) => ({ id: node.id(), group: String(node.data("group") ?? node.data("model")) })),
+          graph.width() / Math.max(1, graph.height())
+        ).positions
+      };
     case "groups": {
       const orderedModels = orderedGroups(snapshot, visualProjection, graphView);
       return {

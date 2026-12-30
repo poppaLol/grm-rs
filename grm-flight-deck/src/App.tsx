@@ -94,7 +94,7 @@ const EDGE_LINE_OPTIONS = ["generated", "solid", "dashed", "dotted"];
 const EDGE_LABEL_OPTIONS = ["generated", "hidden", "self-loops", "always"];
 const CONTAINER_RENDER_OPTIONS = ["generated", "region", "card", "lane", "section"];
 const CONTAINER_COLLAPSE_OPTIONS = ["generated", "expanded", "collapsed"];
-const LAYOUT_STYLE_OPTIONS = ["generated", "force", "groups", "hierarchy", "circle", "grid"];
+const LAYOUT_STYLE_OPTIONS = ["generated", "force", "models", "groups", "hierarchy", "circle", "grid"];
 
 function SchemaList({
   title,
@@ -1203,6 +1203,10 @@ export function App() {
   // Set by "Draw anyway": snapshots over the drawing budget are drawn without asking. It lasts
   // for this connection only, and is never stored.
   const [drawAnyway, setDrawAnyway] = useState(false);
+  // Set when the force layout is chosen: the size of the snapshot it was chosen on. A large
+  // snapshot is laid out by force only on such a choice (see src/cheapLayout.ts). Like
+  // "Draw anyway" it lasts for this connection only, and is never stored.
+  const [forceChosenAt, setForceChosenAt] = useState<number | null>(null);
   const loadControllerRef = useRef<AbortController | null>(null);
   const queryControllerRef = useRef<AbortController | null>(null);
   const focusControllerRef = useRef<AbortController | null>(null);
@@ -1325,6 +1329,7 @@ export function App() {
     setSecurityAuditStatus(null);
     setHovered(null);
     setDrawAnyway(false);
+    setForceChosenAt(null);
   };
 
   const disconnect = () => {
@@ -1536,6 +1541,7 @@ export function App() {
     loadControllerRef.current?.abort();
     setLoading(true);
     setDrawAnyway(false);
+    setForceChosenAt(null);
     graphStore.beginSnapshotLoad(settings.useFixtureData);
 
     const controller = new AbortController();
@@ -1687,6 +1693,15 @@ export function App() {
   // refreshing, switching dimension, layout or tab, and leaving the focus view all meet it.
   // The focus view has its own record cap, and the Schema view draws models, not records.
   const recordCount = visibleSnapshot?.nodes.length ?? 0;
+  // A layout chosen from either Layout control, the graph toolbar's or the Design tab's.
+  const chooseLayoutStyle = (style: string | undefined) => {
+    setForceChosenAt(style === "force" ? recordCount : null);
+    setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }));
+  };
+  const changeProjectionOverlay = (next: VisualProjectionOverlay) => {
+    if (next.layout.style !== projectionOverlay.layout.style) setForceChosenAt(next.layout.style === "force" ? recordCount : null);
+    setProjectionOverlay(next);
+  };
   const drawingBudgetPanel = (dimension: RenderDimension, offerDimension: boolean) => {
     const decision = drawingDecision({ records: recordCount, dimension, drawAnyway });
     if (decision.draw || !visibleSnapshot) return null;
@@ -1980,8 +1995,8 @@ export function App() {
             projection={visualProjection}
             snapshot={snapshot}
             overlay={projectionOverlay}
-            onOverlayChange={setProjectionOverlay}
-            onReset={() => setProjectionOverlay(emptyVisualProjectionOverlay(selectedProfileId, settings.workspace))}
+            onOverlayChange={changeProjectionOverlay}
+            onReset={() => changeProjectionOverlay(emptyVisualProjectionOverlay(selectedProfileId, settings.workspace))}
           />
           <div className={`design-preview ${selectionPanelOpen && selectedItem ? "selection-open" : ""}`}>
             <div className="design-preview-heading"><h2>Preview</h2><span>{settings.workspace}</span></div>
@@ -1995,7 +2010,8 @@ export function App() {
                   visualProjection={effectiveVisualProjection}
                   visualLayoutMode={projectionOverlay.layout.mode}
                   visualLayoutStyle={projectionOverlay.layout.style}
-                  onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
+                  onLayoutStyleChange={chooseLayoutStyle}
+                  forceChosenAt={forceChosenAt}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
                   visualBands={projectionOverlay.bands}
@@ -2227,7 +2243,8 @@ export function App() {
                   visualProjection={effectiveVisualProjection}
                   visualLayoutMode={projectionOverlay.layout.mode}
                   visualLayoutStyle={projectionOverlay.layout.style}
-                  onLayoutStyleChange={(style) => setProjectionOverlay((overlay) => ({ ...overlay, layout: { ...overlay.layout, style } }))}
+                  onLayoutStyleChange={chooseLayoutStyle}
+                  forceChosenAt={forceChosenAt}
                   onOpenDetails={selectedItem && !selectionPanelOpen ? () => setSelectionPanelOpen(true) : undefined}
                   visualContainers={projectionOverlay.containers}
                   visualBands={projectionOverlay.bands}
