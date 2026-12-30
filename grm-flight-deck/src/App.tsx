@@ -11,6 +11,8 @@ import {
 } from "./graphStore";
 import { schemaFocusResponse, schemaNodeId } from "./schemaFocus";
 import { directionLabel, focusTargets, readFocusBounds, sanitizeFocusBounds, writeFocusBounds, type FocusBounds, type FocusTarget } from "./focusEntry";
+import { drawingDecision } from "./drawingBudget";
+import { DrawingBudgetPanel } from "./DrawingBudgetPanel";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
 import { SelectionResizeHandle } from "./SelectionResizeHandle";
@@ -30,6 +32,7 @@ import {
   type VisualProjectionOverlay
 } from "./projectionOverlay";
 import type {
+  ConnectionSettings,
   FlightDeckSecurityAuditStatus,
   FlightDeckSecurityStatus,
   FlightDeckSnapshot,
@@ -1197,6 +1200,9 @@ export function App() {
   const [profileAction, setProfileAction] = useState<"save" | "create" | "remove" | null>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  // Set by "Draw anyway": snapshots over the drawing budget are drawn without asking. It lasts
+  // for this connection only, and is never stored.
+  const [drawAnyway, setDrawAnyway] = useState(false);
   const loadControllerRef = useRef<AbortController | null>(null);
   const queryControllerRef = useRef<AbortController | null>(null);
   const focusControllerRef = useRef<AbortController | null>(null);
@@ -1318,6 +1324,7 @@ export function App() {
     setSecurityStatus(null);
     setSecurityAuditStatus(null);
     setHovered(null);
+    setDrawAnyway(false);
   };
 
   const disconnect = () => {
@@ -1355,7 +1362,7 @@ export function App() {
   // Reloads the snapshot and visual projection over the current connection. Unlike Connect it
   // keeps the view and the selection (when the record is still there), and a failure keeps the
   // snapshot already shown.
-  const refresh = async () => {
+  const refresh = async (using: ConnectionSettings = settings) => {
     if (connectionStatus !== "connected" || loading || refreshing) return;
     loadControllerRef.current?.abort();
     const controller = new AbortController();
@@ -1363,8 +1370,8 @@ export function App() {
     setRefreshing(true);
     try {
       const [projection, loaded] = await Promise.allSettled([
-        fetchVisualProjection(settings, controller.signal),
-        fetchSnapshot(settings, controller.signal)
+        fetchVisualProjection(using, controller.signal),
+        fetchSnapshot(using, controller.signal)
       ]);
       if (controller.signal.aborted || loadControllerRef.current !== controller) return;
       if (loaded.status === "rejected") throw loaded.reason;
@@ -1384,6 +1391,12 @@ export function App() {
   const refreshProps = connectionStatus === "connected"
     ? { onRefresh: () => void refresh(), refreshing }
     : {};
+  // Loads the snapshot again with another per-model limit. The limit becomes this connection's
+  // setting, as if typed into the connection dialog; the stored profile keeps its own until saved.
+  const reloadWithLimit = (limit: number) => {
+    graphStore.updateSettings({ limit });
+    void refresh(graphStore.getState().settings);
+  };
 
   // Fetches a focus: one record and what is linked to it, by traversal from that record. The
   // same call opens a focus, drills down, changes its bounds and refreshes it; the store keeps
@@ -1522,6 +1535,7 @@ export function App() {
     if (!selectedProfileId || !settings.workspace.trim()) return;
     loadControllerRef.current?.abort();
     setLoading(true);
+    setDrawAnyway(false);
     graphStore.beginSnapshotLoad(settings.useFixtureData);
 
     const controller = new AbortController();
@@ -1667,6 +1681,33 @@ export function App() {
       </Suspense>
     </GraphErrorBoundary>
   ) : null;
+  // The drawing budget: a snapshot of more records than a view draws comfortably is not laid
+  // out or drawn until asked for. What stands in its place is the same wherever the records
+  // would be drawn (the Data view in 2D or 3D, and the Design tab's 2D preview), so connecting,
+  // refreshing, switching dimension, layout or tab, and leaving the focus view all meet it.
+  // The focus view has its own record cap, and the Schema view draws models, not records.
+  const recordCount = visibleSnapshot?.nodes.length ?? 0;
+  const drawingBudgetPanel = (dimension: RenderDimension, offerDimension: boolean) => {
+    const decision = drawingDecision({ records: recordCount, dimension, drawAnyway });
+    if (decision.draw || !visibleSnapshot) return null;
+    return (
+      <DrawingBudgetPanel
+        snapshot={visibleSnapshot}
+        budget={decision.budget}
+        dimension={dimension}
+        limit={snapshot?.modelLimit ?? settings.limit}
+        visualProjection={effectiveVisualProjection}
+        onFocusRecord={focusOffered ? focusOnRecord : undefined}
+        onReload={reloadWithLimit}
+        onDrawAnyway={() => setDrawAnyway(true)}
+        busy={refreshing}
+        onRefresh={refreshProps.onRefresh}
+        onDimensionChange={offerDimension ? changeRenderDimension : undefined}
+      />
+    );
+  };
+  const dataBudgetPanel = graphView === "data" ? drawingBudgetPanel(renderDimension, true) : null;
+  const designBudgetPanel = drawingBudgetPanel("2d", false);
   // Behind either focus view, the view it was opened from keeps the selection it was left with.
   const parkedSelection = focusShown && focus ? focus.returnSelection : schemaFocus?.returnSelection ?? null;
 
@@ -1946,7 +1987,7 @@ export function App() {
             <div className="design-preview-heading"><h2>Preview</h2><span>{settings.workspace}</span></div>
             <div className="graph-stage">
               <div className={`graph-stage-layer${focusView ? " parked" : ""}`} inert={focusView !== null} aria-hidden={focusView !== null || undefined}>
-                <GraphCanvas
+                {designBudgetPanel ?? <GraphCanvas
                   snapshot={visibleSnapshot}
                   graphView="data"
                   onSelect={handleSelect}
@@ -1961,7 +2002,7 @@ export function App() {
                   {...refreshProps}
                   onFocusRecord={onFocusRecord}
                   parked={focusView !== null}
-                />
+                />}
               </div>
               {focusView && <div className="graph-stage-layer">{focusView}</div>}
             </div>
@@ -2155,7 +2196,7 @@ export function App() {
               <div className={`query-workbench ${insightPanelsVisible ? "with-insights" : ""}`}>
                 <div className="graph-stage">
                   <div className={`graph-stage-layer${focusView ? " parked" : ""}`} inert={focusView !== null} aria-hidden={focusView !== null || undefined}>
-                {renderDimension === "3d" ? (
+                {dataBudgetPanel ?? (renderDimension === "3d" ? (
                   <GraphErrorBoundary key="graph-3d" onError={handle3dFailure}>
                   <Suspense fallback={<section className="graph-shell" aria-label="Graph visualisation"><div className="rendering-overlay" role="status"><span className="spinner" /><span>Loading 3D view</span></div></section>}>
                     <Graph3DCanvas
@@ -2195,7 +2236,7 @@ export function App() {
                   onFocusRecord={onFocusRecord}
                   parked={focusView !== null}
                 />
-                )}
+                ))}
                   </div>
                   {focusView && <div className="graph-stage-layer">{focusView}</div>}
                 </div>
