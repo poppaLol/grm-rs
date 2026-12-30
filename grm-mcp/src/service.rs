@@ -677,6 +677,10 @@ fn runtime_response_value(response: proto::runtime_response::Response) -> GrmRes
         Response::IndexList(_) => Err(GrmError::NotSupported(
             "gRPC MCP mode does not support index responses yet",
         )),
+        // MCP has no select tool and never sends one.
+        Response::Select(_) => Err(GrmError::NotSupported(
+            "gRPC MCP mode does not support select yet",
+        )),
     }
 }
 

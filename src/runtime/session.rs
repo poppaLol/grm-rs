@@ -419,6 +419,10 @@ impl SessionState {
             RuntimeRequest::Admin(_) => Err(crate::GrmError::NotSupported(
                 "runtime dispatcher only supports session summary admin requests",
             )),
+            RuntimeRequest::Select(request) => Ok(RuntimeDispatchOutcome {
+                response: RuntimeResponse::Select(self.select(request).await?),
+                durable_ops: Vec::new(),
+            }),
         }
     }
 

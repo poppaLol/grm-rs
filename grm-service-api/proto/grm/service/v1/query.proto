@@ -120,3 +120,109 @@ message ProfileResponse {
   uint64 row_count = 2;
   uint64 elapsed_micros = 3;
 }
+
+// A typed select: a traversal that returns rows of named columns (ADR 0017,
+// step 1). It is data. No field of it holds query text, and filter values are
+// typed PropertyValues exactly as in a find.
+//
+// Every position of the traversal has a default name: `root`, then `edge<n>`
+// and `end<n>` for step n counting from 1, and `edge` and `end` for the last
+// step. A position may also be given an alias. Columns and order terms name a
+// position by either.
+message SelectRequest {
+  // The root node model.
+  string model = 1;
+  optional string alias = 2;
+  // Match only the root with this id.
+  optional int64 id = 3;
+  // Filters on the root. All must hold.
+  repeated PropertyPredicate predicates = 4;
+  repeated SelectStep steps = 5;
+  // The columns of each row, in order. At least one.
+  repeated SelectColumn columns = 6;
+  repeated SelectOrder order = 7;
+  // Drop repeated rows, keeping the first. Off by default: one row per
+  // matched path.
+  bool distinct = 8;
+  // Return at most this many rows, counted after `offset`.
+  optional uint64 limit = 9;
+  optional uint64 offset = 10;
+}
+
+// One step of a select: follow an edge to a node. Fields 1 to 3 are those of
+// TraversalStep.
+message SelectStep {
+  TraversalDirection direction = 1;
+  optional string edge_model = 2;
+  string end_model = 3;
+  optional string edge_alias = 4;
+  optional string end_alias = 5;
+  // Filters on this step's edge and on the node at its end. All must hold.
+  repeated PropertyPredicate edge_predicates = 6;
+  repeated PropertyPredicate end_predicates = 7;
+}
+
+// One column: a position of the traversal, or one field of it.
+message SelectColumn {
+  // The position's default name or alias.
+  string var = 1;
+  // The field to return. Unset returns the whole node or edge.
+  optional string field = 2;
+  // The column's name in the result. Unset: `var`, or `var.field`.
+  optional string name = 3;
+}
+
+message SelectOrder {
+  oneof by {
+    // A column of the result, by its name.
+    string column = 1;
+    // A field of any position, whether or not it is a column.
+    SelectFieldRef field = 2;
+  }
+  OrderDirection direction = 3;
+}
+
+message SelectFieldRef {
+  string var = 1;
+  string field = 2;
+}
+
+// The rows of a select. Every row has one cell per column, in column order.
+message SelectResponse {
+  repeated SelectColumnInfo columns = 1;
+  repeated SelectRow rows = 2;
+}
+
+message SelectColumnInfo {
+  string name = 1;
+  // What the column's cells hold when they are not null.
+  oneof kind {
+    // Whole nodes of this model.
+    string node_model = 2;
+    // Whole edges of this link.
+    string edge_model = 3;
+    // Values of this type. An id, and the `from` and `to` of an edge, are
+    // FIELD_VALUE_TYPE_INT.
+    FieldValueType value_type = 4;
+  }
+}
+
+message SelectRow {
+  repeated SelectCell cells = 1;
+}
+
+// One cell. Null is its own arm, so a cell with no arm set is never read as
+// null: it is a kind of cell the reader does not know, and a client must
+// refuse it.
+message SelectCell {
+  oneof kind {
+    StoredNode node = 1;
+    StoredEdge edge = 2;
+    // A typed value, as a find returns it inside a record.
+    PropertyValue value = 3;
+    // The record does not hold the field.
+    SelectNull null = 4;
+  }
+}
+
+message SelectNull {}

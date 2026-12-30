@@ -253,6 +253,7 @@ fn runtime_family_mapping_notes_stay_true_for_public_types() {
             RuntimeRequest::Profile(_) => "profile",
             RuntimeRequest::Batch(_) => "batch",
             RuntimeRequest::Admin(_) => "admin",
+            RuntimeRequest::Select(_) => "select",
         })
         .collect::<Vec<_>>();
 
@@ -2418,6 +2419,186 @@ async fn generated_grpc_create_chooses_the_storage_format_version() {
 
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+/// The lines of a message body that declare a field or a oneof arm.
+fn declared_fields(body: &str) -> Vec<&str> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| line.contains(" = ") && !line.starts_with("//"))
+        .collect()
+}
+
+#[test]
+fn select_is_an_additive_typed_arm_of_the_workspace_execute_path() {
+    let workspace = read_proto("grm/service/v1/workspace.proto");
+
+    // Every arm that existed before select keeps its name and number, and
+    // select takes a number none of them had.
+    let request = declared_fields(message_body(&workspace, "RuntimeRequest"));
+    assert_eq!(
+        request,
+        [
+            "DefineNodeRequest define_node = 1;",
+            "DefineEdgeRequest define_edge = 2;",
+            "SchemaListRequest schema_list = 3;",
+            "NodeCreateRequest create_node = 4;",
+            "NodeUpdateRequest update_node = 5;",
+            "NodeDeleteRequest delete_node = 6;",
+            "NodeFindRequest find_nodes = 7;",
+            "EdgeCreateRequest create_edge = 8;",
+            "EdgeUpdateRequest update_edge = 9;",
+            "EdgeDeleteRequest delete_edge = 10;",
+            "EdgeFindRequest find_edges = 11;",
+            "QueryRequest query = 12;",
+            "ExplainRequest explain = 13;",
+            "ProfileRequest profile = 14;",
+            "BatchRequest apply_batch = 15;",
+            "IndexListRequest index_list = 16;",
+            "SummaryRequest summary = 17;",
+            "SaveRequest save = 18;",
+            "LoadRequest load = 19;",
+            "ExportRequest export = 20;",
+            "ImportRequest import = 21;",
+            "SelectRequest select = 22;",
+        ]
+    );
+    let response = declared_fields(message_body(&workspace, "RuntimeResponse"));
+    assert_eq!(
+        response,
+        [
+            "DefineNodeResponse define_node = 1;",
+            "DefineEdgeResponse define_edge = 2;",
+            "SchemaListResponse schema_list = 3;",
+            "NodeCreateResponse create_node = 4;",
+            "NodeUpdateResponse update_node = 5;",
+            "NodeDeleteResponse delete_node = 6;",
+            "NodeFindResponse find_nodes = 7;",
+            "EdgeCreateResponse create_edge = 8;",
+            "EdgeUpdateResponse update_edge = 9;",
+            "EdgeDeleteResponse delete_edge = 10;",
+            "EdgeFindResponse find_edges = 11;",
+            "QueryResponse query = 12;",
+            "ExplainResponse explain = 13;",
+            "ProfileResponse profile = 14;",
+            "BatchResponse apply_batch = 15;",
+            "IndexListResponse index_list = 16;",
+            "SummaryResponse summary = 17;",
+            "SelectResponse select = 22;",
+        ]
+    );
+
+    // The find's request and response are as they were.
+    let query = read_proto("grm/service/v1/query.proto");
+    assert_eq!(
+        declared_fields(message_body(&query, "NodeFindShape")),
+        [
+            "string model = 1;",
+            "repeated PropertyPredicate predicates = 2;",
+            "repeated PropertyPredicate end_predicates = 3;",
+            "repeated PropertyPredicate edge_predicates = 4;",
+            "repeated TraversalStep traversals = 5;",
+            "repeated OrderSpec order = 6;",
+            "optional uint64 limit = 7;",
+            "optional uint64 offset = 8;",
+            "optional int64 id = 9;",
+            "optional TraversalReturn return_mode = 10;",
+        ]
+    );
+    assert_eq!(
+        declared_fields(message_body(&query, "QueryResponse")),
+        ["NodeSet nodes = 1;", "EdgeSet edges = 2;"]
+    );
+
+    // A select is data: names of models, positions, fields and columns, and
+    // typed filter values. It has nowhere to put query text.
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectRequest")),
+        [
+            "string model = 1;",
+            "optional string alias = 2;",
+            "optional int64 id = 3;",
+            "repeated PropertyPredicate predicates = 4;",
+            "repeated SelectStep steps = 5;",
+            "repeated SelectColumn columns = 6;",
+            "repeated SelectOrder order = 7;",
+            "bool distinct = 8;",
+            "optional uint64 limit = 9;",
+            "optional uint64 offset = 10;",
+        ]
+    );
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectStep")),
+        [
+            "TraversalDirection direction = 1;",
+            "optional string edge_model = 2;",
+            "string end_model = 3;",
+            "optional string edge_alias = 4;",
+            "optional string end_alias = 5;",
+            "repeated PropertyPredicate edge_predicates = 6;",
+            "repeated PropertyPredicate end_predicates = 7;",
+        ]
+    );
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectColumn")),
+        [
+            "string var = 1;",
+            "optional string field = 2;",
+            "optional string name = 3;",
+        ]
+    );
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectCell")),
+        [
+            "StoredNode node = 1;",
+            "StoredEdge edge = 2;",
+            "PropertyValue value = 3;",
+            "SelectNull null = 4;",
+        ]
+    );
+    // Select has no RPC of its own: it travels inside ExecuteWorkspace.
+    assert!(!read_proto("grm/service/v1/service.proto").contains("Select"));
+}
+
+#[tokio::test]
+async fn service_shaped_select_executes_through_runtime_dispatcher() {
+    let mut state = SessionState::new();
+    define_user_post_schema(&mut state).await;
+    svc::ServiceRequest::CreateNode(svc::NodeCreateRequest {
+        model: "User".into(),
+        props: property_map([("name", svc::PropertyValue::String("Ada".into()))]),
+    })
+    .execute(&mut state)
+    .await
+    .unwrap();
+
+    let request: ServiceRequest = proto::RuntimeRequest {
+        request: Some(proto::runtime_request::Request::Select(
+            proto::SelectRequest {
+                model: "User".into(),
+                columns: vec![proto::SelectColumn {
+                    var: "root".into(),
+                    field: Some("name".into()),
+                    name: None,
+                }],
+                ..Default::default()
+            },
+        )),
+    }
+    .try_into()
+    .unwrap();
+    assert!(matches!(request, ServiceRequest::Select(_)));
+
+    let outcome = request.execute(&mut state).await.unwrap();
+    assert!(outcome.durable_ops.is_empty(), "a select writes nothing");
+    let RuntimeResponse::Select(selected) = outcome.response else {
+        panic!("expected a select response");
+    };
+    assert_eq!(selected.columns[0].name, "root.name");
+    assert_eq!(
+        selected.rows,
+        vec![vec![grm_rs::SelectCell::Value(json!("Ada"))]]
+    );
 }
 
 #[test]
