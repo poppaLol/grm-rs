@@ -10,8 +10,8 @@ conversion helpers, not daemon internals.
 
 The proto skeleton mirrors the current structured runtime boundary:
 
-- `RuntimeRequest` maps to schema, node, edge, query, explain/profile, batch,
-  and durability/admin request families.
+- `RuntimeRequest` maps to schema, node, edge, query, select, explain/profile,
+  batch, and durability/admin request families.
 - `RuntimeResponse` maps to family-specific response messages.
 - `RuntimeDispatchOutcome::durable_ops` maps to `DurableMutationOutcome` on
   write responses. Read responses omit durable mutation fields.
@@ -23,8 +23,9 @@ existing runtime batch path and preserves grouped durable operation metadata.
 `GrpcWorkspaceClient` also exposes Rust-facing helpers for the checked
 workspace subset, so callers can use `define_node`, `schema_list`,
 `create_node`, `find_nodes` for node-only results, `find_node_results` for
-node.find node-or-edge results, `create_edge`, `find_edges`, and `apply_batch`
-without assembling generated protobuf messages by hand. The generated proto
+node.find node-or-edge results, `select` for rows of several columns,
+`create_edge`, `find_edges`, and `apply_batch` without assembling generated
+protobuf messages by hand. The generated proto
 module remains public for lower-level callers.
 A minimal local gRPC shell exposes the workspace RPCs over the same generated
 contract and delegates to `InProcessWorkspaceService`. The shell can also bind
@@ -36,7 +37,36 @@ MCP-Neo4j CRUD parity subset through `ExecuteWorkspace`: schema define/list,
 schema-aware node and edge CRUD, simple find, batch, and reopen verification.
 
 The contract does not expose CLI command text as a query surface. Query,
-traversal, explain, and profile requests are typed request messages.
+traversal, select, explain, and profile requests are typed request messages.
+
+### Select
+
+`select` is the typed request that returns rows of named columns for a
+traversal: one row per matched path, each cell a node, an edge, a typed value
+or null (ADR 0017, step 1). `grm_rs::SelectRequest` documents what it means.
+It is sent as `RuntimeRequest.select` inside `ExecuteWorkspace` and answered
+as `RuntimeResponse.select`; `GrpcWorkspaceClient::select` does both and
+returns `grm_rs::SelectResponse`.
+
+- Filter values are typed `PropertyValue`s, as in a find. The service does
+  not guess a value's type and takes no query text.
+- A select needs the permissions of a find over the same root and steps:
+  `node.read` on the root model, and for each step `traverse`, `edge.read` on
+  its link and `node.read` on the model at its end. Columns, order terms and
+  filters name positions of that traversal, so they read no other model. The
+  secured profile requires every step to name its link, as it does for a
+  find. The audit record lists those reads.
+- `limit` and `offset` bound the rows returned, as in a find. The service
+  sets no limit of its own on either.
+- A null cell is its own arm of `SelectCell`. A cell with no arm set is a
+  kind the reader does not know, and the Rust client refuses it.
+- Explain and profile do not take a select.
+- A service built before select does not know the request. It answers
+  `INVALID_ARGUMENT`, saying the field `RuntimeRequest.request` is missing;
+  `GrpcWorkspaceClient::select` reports that as not supported.
+
+Select is not yet available from the CLI, Python, MCP or the Flight Deck
+gateway.
 
 Durability/admin messages avoid client-supplied server filesystem paths. The
 public skeleton uses managed snapshot handles and bytes for import/export; local

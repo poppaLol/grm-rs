@@ -167,7 +167,9 @@ assert_eq!(people.nodes[0].props["name"], json!("Keanu Reeves"));
 ```
 
 The ergonomic client also exposes typed update/delete, traversal-capable find,
-schema listing, batch, explain, and profile operations. They all route through
+`select` (rows of several columns for a traversal; see
+`grm_rs::SelectRequest`), schema listing, batch, explain, and profile
+operations. They all route through
 the workspace-scoped `ExecuteWorkspace` service boundary.
 
 ## Close And Reopen
