@@ -26,11 +26,18 @@ import type {
 export const STORE_STORAGE_KEY = "grm-flight-deck.graph-store.v1";
 export const LEGACY_CONNECTION_STORAGE_KEY = "grm-flight-deck.connection.v2";
 
+/**
+ * How many records of each model a connection loads when its profile says nothing else. It is
+ * the starting value only: a stored profile carries its own limit, which is read as it is and
+ * never rewritten to this.
+ */
+export const DEFAULT_MODEL_LIMIT = 300;
+
 export const DEFAULT_CONNECTION_SETTINGS: ConnectionSettings = {
   serviceBaseUrl: "",
   mode: "local-anonymous-dev",
   workspace: "flight-deck-demo",
-  limit: 5000,
+  limit: DEFAULT_MODEL_LIMIT,
   useFixtureData: true
 };
 
