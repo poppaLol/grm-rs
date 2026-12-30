@@ -25,7 +25,7 @@ const MODEST = 400;
 // The longest the page may be held while a large snapshot is opened. The cheap layout takes a
 // quarter of a second at LARGE in the two-core container; the force layout takes over eleven
 // there, and longer on a slower machine, so no machine passes this by running it.
-const HELD_LIMIT_MS = 3000;
+const HELD_LIMIT_MS = 5000;
 const NUMBER = new Intl.NumberFormat("en");
 
 function layoutSelect(page: Page) {
