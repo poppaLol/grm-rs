@@ -6,6 +6,7 @@ import type { Page } from "@playwright/test";
 import { fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureVisualProjection } from "../src/fixtures";
 import { focusFromSnapshot } from "../src/focusTree";
 import type { FlightDeckEdge, FlightDeckNode, FlightDeckSnapshot, FlightDeckVisualProjection } from "../src/types";
+import { overviewFromSnapshot } from "../src/workspaceSummary";
 
 /** The models of the generated workspace, largest first, with the share of the records each holds. */
 export const LARGE_MODELS = [
@@ -157,8 +158,9 @@ function projectionFor(full: FlightDeckSnapshot, limit: number): FlightDeckVisua
 }
 
 /**
- * Answers the app's gateway calls from `full`, as the gateway would: a snapshot bounded by the
- * `limit` asked for, the visual projection, a focus by traversal, and the security status. The
+ * Answers the app's gateway calls from `full`, as the gateway would: the summary (schema and
+ * counts), a snapshot bounded by the `limit` asked for, the visual projection, a focus by
+ * traversal, and the security status. The
  * limits asked of the snapshot endpoint are returned, in order, as they arrive.
  */
 export async function serveLargeWorkspace(page: Page, full: FlightDeckSnapshot): Promise<number[]> {
@@ -169,6 +171,10 @@ export async function serveLargeWorkspace(page: Page, full: FlightDeckSnapshot):
     if (url.pathname.endsWith("/snapshot")) {
       limits.push(limit);
       await route.fulfill({ json: boundedSnapshot(full, limit) });
+    } else if (url.pathname.endsWith("/summary")) {
+      // As the gateway does: the schema and the counts, and no records.
+      const { source: _source, ...overview } = overviewFromSnapshot(full);
+      await route.fulfill({ json: overview });
     } else if (url.pathname.endsWith("/visual-projection")) {
       await route.fulfill({ json: projectionFor(full, limit) });
     } else if (url.pathname.endsWith("/focus")) {

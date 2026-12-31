@@ -155,13 +155,14 @@ export const DRAW_TIMEOUT_MS = 90_000;
 
 /**
  * Opens the app on a stored profile for a generated workspace of `records` records, served as
- * the gateway would serve it, and connects. Returns the workspace and the limits the snapshot
- * endpoint was asked for, which grows as the app asks again.
+ * the gateway would serve it, connects, and opens the Data tab (or with `open: "summary"` stays
+ * on the Summary page, where connecting lands). Returns the workspace and the limits the
+ * snapshot endpoint was asked for, which grows as the app asks again.
  *
  * `layout` stores the Design tab's layout style for the workspace before the app starts, as
  * choosing it in an earlier session would have.
  */
-export async function connectToLargeWorkspace(page: Page, options: { records: number; limit: number; dimension?: "2d" | "3d"; layout?: string }) {
+export async function connectToLargeWorkspace(page: Page, options: { records: number; limit: number; dimension?: "2d" | "3d"; layout?: string; open?: "data" | "summary" }) {
   const full = largeWorkspace(options.records);
   const limits = await serveLargeWorkspace(page, full);
   const profile = storedServiceProfile(full.workspace, options.limit);
@@ -185,15 +186,44 @@ export async function connectToLargeWorkspace(page: Page, options: { records: nu
     }).observe({ type: "longtask", buffered: true });
   }, [STORE_STORAGE_KEY, JSON.stringify(profile), RENDER_DIMENSION_STORAGE_KEY, options.dimension ?? "2d", VISUAL_OVERLAY_STORAGE_KEY, overlay] as const);
   await page.goto("/");
-  await connectService(page);
+  if (options.open === "summary") await connectToSummary(page);
+  else await connectService(page);
   return { full, limits };
 }
 
-/** Presses Connect and waits for the served snapshot, marking the moment for `longestTaskSince`. */
+/**
+ * Presses Connect, waits for the Summary page (where every workspace opens), then opens the
+ * Data tab and waits for the served snapshot. The moment Data is opened is marked for
+ * `longestTaskSince`, since that is when the records are loaded and drawn.
+ */
 export async function connectService(page: Page) {
+  await connectToSummary(page);
   await markNow(page);
+  await openData(page);
+}
+
+/** The Summary page of a connected workspace. */
+export function summaryPage(page: Page): Locator {
+  return page.getByTestId("workspace-summary");
+}
+
+/** Presses Connect and waits for the Summary page of the workspace. Nothing else is opened. */
+export async function connectToSummary(page: Page) {
   await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(page.getByText(/service snapshot:/i)).toBeVisible({ timeout: 15_000 });
+  await expect(summaryPage(page)).toHaveAttribute("data-state", "ready", { timeout: 15_000 });
+}
+
+/**
+ * Opens the Data tab of a connected workspace and waits for its records. A workspace opens on
+ * the Summary page and loads no records until a view that draws them is shown, so a test of
+ * the Data view starts here. The status line says what has been read: the summary once
+ * connected, the snapshot once the records are in.
+ */
+export async function openData(page: Page) {
+  const status = page.locator(".status-line");
+  await expect(status).toContainText(/(fixture|service) (summary|snapshot):/i, { timeout: 15_000 });
+  await page.getByRole("tab", { name: "Data", exact: true }).click();
+  await expect(status).toContainText(/(fixture|service) snapshot:/i, { timeout: 15_000 });
 }
 
 /** Marks this moment: `longestTaskSince` reports on what the page did from here on. */
