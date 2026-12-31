@@ -692,3 +692,108 @@ async fn focus_service_calls_follow_relationships_not_the_number_of_children() {
     // No decision informs the small roadmap's slices, so one request fewer.
     assert_eq!(both_narrow["serviceCalls"], 3 + 4 + 4);
 }
+
+// The summary endpoint is tested here because it needs the same service, gateway
+// and workspace, and starting them is most of this file.
+#[tokio::test]
+async fn summary_answers_with_the_schema_and_the_counts_and_no_records() {
+    let gateway = Gateway::start().await;
+    let fetch = || async {
+        gateway
+            .client
+            .get(format!("{}/summary", gateway.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    let body = fetch().await;
+    let summary: Value = serde_json::from_str(&body).unwrap();
+
+    assert_eq!(summary["workspace"], "focus");
+    assert_eq!(summary["backend"], "in-memory");
+    let notes = CRITERIA_PER_SLICE;
+    let slices = SLICES + SMALL_SLICES;
+    let criteria = slices * CRITERIA_PER_SLICE;
+    assert_eq!(
+        summary["fullWorkspace"],
+        json!({
+            "nodeCount": 1 + 3 + slices + criteria + notes + notes + 1,
+            "edgeCount": 3 + slices + criteria + notes + notes + 1,
+            "nodeModelCount": 7,
+            "edgeModelCount": 6,
+            "nodeCounts": {
+                "Criterion": criteria,
+                "Decision": 1,
+                "Deep": notes,
+                "Note": notes,
+                "Product": 1,
+                "Roadmap": 3,
+                "Slice": slices,
+            },
+            "edgeCounts": {
+                "HAS_CRITERION": criteria,
+                "HAS_DEEP": notes,
+                "HAS_NOTE": notes,
+                "HAS_ROADMAP": 3,
+                "HAS_SLICE": slices,
+                "INFORMS_SLICE": 1,
+            },
+        })
+    );
+
+    // The schema: each model's id field and fields, and each link model's ends.
+    let slice = summary["schemaNodeModels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["name"] == "Slice")
+        .unwrap();
+    assert_eq!(
+        slice,
+        &json!({
+            "name": "Slice",
+            "idField": "sliceId",
+            "fields": [{"name": "title", "valueType": "string", "required": true}],
+        })
+    );
+    let has_slice = summary["schemaEdgeModels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["name"] == "HAS_SLICE")
+        .unwrap();
+    assert_eq!(has_slice["fromModel"], "Roadmap");
+    assert_eq!(has_slice["toModel"], "Slice");
+    assert_eq!(summary["nodeModels"].as_array().unwrap().len(), 7);
+    assert_eq!(summary["edgeModels"].as_array().unwrap().len(), 6);
+    assert_eq!(summary["schemaEdges"].as_array().unwrap().len(), 6);
+
+    // Nothing in the answer is a record or a link, or could hold one.
+    let keys = summary
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "backend",
+            "edgeModels",
+            "fullWorkspace",
+            "nodeModels",
+            "schemaEdgeModels",
+            "schemaEdges",
+            "schemaNodeModels",
+            "workspace",
+        ])
+    );
+
+    // The same question gives the same bytes.
+    assert_eq!(fetch().await, body);
+}
