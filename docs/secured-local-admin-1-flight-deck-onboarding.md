@@ -302,6 +302,7 @@ workspace hint:      sygnal-one-memory
 The gateway exposes bounded read-only browser JSON, including:
 
 ```text
+GET /api/workspaces/sygnal-one-memory/summary
 GET /api/workspaces/sygnal-one-memory/snapshot?limit=50
 GET /api/workspaces/sygnal-one-memory/visual-projection?limit=50
 GET /api/security/status

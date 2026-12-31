@@ -11,6 +11,15 @@ where.
 
 ### Added
 
+- **Flight Deck: a Summary tab, where every workspace opens.** Connecting
+  now reads the workspace's schema and counts and no records, and shows a
+  written and counted overview: totals, records per model, each model's
+  fields, which models link to which and how often, and whether the Data tab
+  would be over the drawing budget. The same schema and counts always give the
+  same page. The gateway serves it from `GET /api/workspaces/<ws>/summary`,
+  which makes no find call. The Data tab is unchanged once opened, but its
+  records are now loaded when it (or the Design tab) is first shown, not on
+  connecting; the Schema tab needs no records at all.
 - **`select` over the service and the Rust client.** `select` is the typed
   request that returns rows of several named columns for a traversal, so
   "each project's name with the minutes on the link that reaches it" is one
