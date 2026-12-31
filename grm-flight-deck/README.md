@@ -138,8 +138,11 @@ in browser storage or Ziti-published UI configuration.
 
 ## Workbench Shape
 
-The app opens on the Data tab. Data, Schema, Audit, and Design are keyboard-
-navigable tabs. Design has a dedicated editor with a live Data graph preview
+The app opens on the Summary tab, and so does every connection: see
+[Summary](#summary). Summary, Data, Schema, Audit, and Design are keyboard-
+navigable tabs. Connecting reads the workspace's schema and its counts and no
+records; the records are loaded when the Data tab or the Design tab is first
+shown. Design has a dedicated editor with a live Data graph preview
 for node, edge, container, and layout controls; Schema keeps the model catalogue
 and projection provenance. Data mode is the graph-instance
 arena: it can still apply the bounded local snapshot filter, and its command bar
@@ -161,9 +164,9 @@ commands, admin-ish commands, and Cypher-like `MATCH`, `CREATE`, `MERGE`, `SET`,
 or `DELETE` text are rejected before service execution. `node.find return=edge`
 is intentionally deferred in this gateway slice.
 
-Schema mode is separate from Data mode. It inspects the loaded snapshot schema
-catalogue, including node models, edge models, legal edge directions, and model
-fields when the gateway snapshot includes them. Schema filtering is a local
+Schema mode is separate from Data mode. It inspects the schema catalogue read
+on connecting, including node models, edge models, legal edge directions, and
+model fields when the gateway includes them, and needs no records. Schema filtering is a local
 catalogue inspection control, not data traversal. A model can be focused on
 there, to see just it and the models it links to and from: see
 [Schema focus](#schema-focus).
@@ -413,8 +416,8 @@ name, legend and hints say "model" wherever the record focus says "record".
 - **Leaving.** `Clear focus`, `Schema` in the breadcrumb, or `Escape` return to
   the Schema view as it was left, kept behind the focus as the Data view is.
 
-It is read from the schema already in the loaded snapshot (node models, edge
-models and their legal directions), whole, whatever the schema filter says.
+It is read from the schema already loaded (node models, edge models and their
+legal directions), whole, whatever the schema filter says.
 Nothing is fetched and the gateway has no part in it. It is apart from a record
 focus: each tab keeps its own, and neither shows in the other.
 
@@ -573,10 +576,65 @@ Gateway HTTP regression tests use an isolated service and temporary workspace:
 bound, record cap and truncation flag, unknown records and models, typed ids,
 and link direction.
 
+## Summary
+
+Summary is where a workspace opens, small or large. It is a written and counted
+overview of what the workspace holds, and it costs the same whatever the size
+of the workspace, because no record is read to make it.
+
+On connecting the app makes four gateway calls: the security status, the audit
+status, the visual projection (labels and colours, from the schema) and
+
+```text
+GET /api/workspaces/<workspace>/summary
+```
+
+which answers with the schema (each model's id field and fields, each link
+model's two ends) and the aggregate counts (records per model, links per link
+model, and the four totals). The gateway gets these from the service's schema
+list and its typed Summary request. It makes no find call. Nothing else is
+asked until a tab that draws records is opened.
+
+The page has these parts, and is built so that another can be added (the
+workspace's MCP connection details are the next one planned):
+
+- **A description** in a few plain sentences, always in the same order: what
+  the workspace holds, the largest model, the models with no records, the most
+  used link model, the link models with no links, and the models no link model
+  touches. A sentence with nothing to say is left out.
+- **Totals**: records, links, models, link models.
+- **Ways on**: open Data, focus on one record by model and id, or open Schema.
+  The first says how many records Data would load at the connection's limit
+  and whether that is over the [drawing budget](#drawing-budget). A focus from
+  here fetches that record's tree only; the snapshot is loaded when the focus
+  is cleared.
+- **Models**: each model's record count and share of all records, and its
+  fields with their types. Most records first, then by name. A model's fields
+  are its id field, then the required ones by name, then the optional ones
+  (marked `?`) by name. The Schema tab stays the detailed view.
+- **Links between models**: for each link model, the model it leaves, the model
+  it arrives at and how many links it has. Most links first, then by link
+  model name. A link model has one model at each end, so its count is the count
+  for that pair of models in that direction.
+
+It is deterministic: the same schema and counts give the same page, whatever
+order the gateway lists them in (`src/workspaceSummary.ts`, and
+`tests/workspaceSummary.test.ts`). Names are compared by code unit, not by
+locale. No language model has a part in it, no record is sampled, and nothing
+is inferred about what the data means: every figure is a count from the
+service or a fact of the schema.
+
+Fixture mode has no gateway, so its summary comes from the fixture's own
+totals. The fixture lists no fields, so the page shows none for it.
+
+If the records fail to load when Data is opened, the connection stays, the
+Data view says what went wrong and offers to try again, and Summary is
+unaffected.
+
 ## Drawing Budget
 
-On connect the app asks the gateway for a snapshot of up to **Limit** records
-of each model, then lays it out and draws it. The gateway answers quickly; the
+When the Data tab is first opened the app asks the gateway for a snapshot of
+up to **Limit** records of each model, then lays it out and draws it. The gateway answers quickly; the
 layout and the drawing run on the browser's main thread, and at a few thousand
 records they hold it for long enough to lock the tab.
 
@@ -923,6 +981,25 @@ back, a filter, a stored profile's limit, the default limit, the keyboard, and
 the layout at 1440px and 390px. The region carries `data-records`,
 `data-links`, `data-budget` and `data-limit` for tests to wait on.
 
+The Summary page has its own spec, `tests/summary.visual.spec.ts`. It watches
+the gateway calls the page makes: a small workspace (60 records) and a large
+one (8,000) both open on Summary, at 1440px and 390px, with the four connecting
+calls and no snapshot, focus or query call, until Data is opened. It also
+covers the fixture, empty models, a focus from Summary (which fetches the tree
+and not the snapshot), Schema from Summary with no records loaded, refreshing
+the summary, landing on Summary again after reconnecting, and records that
+fail to load. The page is `data-testid="workspace-summary"`, with `data-state`
+(`idle`, `connecting`, `ready`), `data-records` and `data-links`; its parts are
+`summary-description`, `summary-totals`, `summary-ways-on`, `summary-models`
+and `summary-links`, and its rows carry `data-model` or `data-link-model` and
+`data-count`.
+
+Because a workspace opens on Summary, a test of the Data view starts with
+`openData` from the helpers (or `connectService`, which ends with it): it
+waits for the connection, opens the Data tab and waits for the records. While
+they are on their way the place of the graph is taken by
+`data-testid="records-pending"`, so there is no graph canvas to read too early.
+
 Neither spec waits on the "Snapshot refreshed" notice to know that a refresh
 has been applied. The notice goes away by itself after 2.8 seconds, and a
 refresh that redraws thousands of records holds the page for part or all of
@@ -941,8 +1018,11 @@ gateway having been asked again and the Refresh button being enabled again.
   event summaries through the local gateway, while keeping local UI event
   observations visibly separate.
 - Real data is loaded through the read-only local HTTP adapter, which opens a
-  GRM service workspace and asks for typed schema, node.find, edge.find,
-  explain, and profile requests through the existing gRPC workspace client.
+  GRM service workspace and asks for typed schema, summary, node.find,
+  edge.find, explain, and profile requests through the existing gRPC workspace
+  client.
+- The Summary page is fed by a read-only gateway endpoint that asks for the
+  typed schema list and summary only, and reads no records.
 - The focus view is fed by a read-only gateway endpoint that walks outwards
   from one record through typed edge.find and node.find requests, bounded by
   depth and a record cap.
