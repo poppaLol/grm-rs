@@ -177,6 +177,21 @@ struct FlightDeckSnapshot {
     partial_reason: Option<String>,
 }
 
+/// What a workspace holds, without any of its records: the schema and the
+/// aggregate counts. It is what the Summary page is built from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlightDeckWorkspaceOverview {
+    workspace: String,
+    backend: String,
+    full_workspace: FlightDeckWorkspaceTotals,
+    node_models: Vec<String>,
+    edge_models: Vec<String>,
+    schema_node_models: Vec<FlightDeckSchemaNodeModel>,
+    schema_edge_models: Vec<FlightDeckSchemaEdgeModel>,
+    schema_edges: Vec<FlightDeckSchemaEdge>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FlightDeckWorkspaceSummary {
@@ -410,6 +425,18 @@ async fn snapshot(
         .map_err(|error| redacted_gateway_error("snapshot", &error))
 }
 
+/// The schema and the aggregate counts of a workspace. No record is read: the
+/// service is asked for its schema list and its typed summary, nothing else.
+async fn workspace_overview(
+    State(state): State<AppState>,
+    Path(workspace): Path<String>,
+) -> Result<Json<FlightDeckWorkspaceOverview>, (StatusCode, String)> {
+    load_workspace_overview(state.grpc_endpoint.to_string(), workspace)
+        .await
+        .map(Json)
+        .map_err(|error| redacted_gateway_error("workspace summary", &error))
+}
+
 async fn visual_projection(
     State(state): State<AppState>,
     Path(workspace): Path<String>,
@@ -546,6 +573,97 @@ async fn load_snapshot(
 
     let snapshot_result = collect_snapshot(&mut client, workspace, model_limit).await;
     close_after_snapshot(snapshot_result, async { client.close().await.map(|_| ()) }).await
+}
+
+async fn load_workspace_overview(
+    endpoint: impl Into<String>,
+    workspace: impl Into<String>,
+) -> Result<FlightDeckWorkspaceOverview, SnapshotLoadError> {
+    let endpoint = endpoint.into();
+    let workspace = workspace.into();
+    let tls = GrpcClientTlsOptions::from_env().map_err(GrpcWorkspaceClientError::TlsConfig)?;
+    let mut client = GrpcWorkspaceClient::connect_with_format_and_tls(
+        endpoint,
+        workspace.clone(),
+        GrpcWorkspaceMode::Open,
+        DurabilityFormat::Binary,
+        tls,
+    )
+    .await?;
+
+    let overview_result = async {
+        let schema = client.schema_list().await?;
+        let summary = client.summary().await?;
+        Ok(workspace_overview_from(workspace, &schema, summary))
+    }
+    .await;
+    close_after_snapshot(overview_result, async { client.close().await.map(|_| ()) }).await
+}
+
+/// Puts the schema list and the typed summary together. Pure, so the shape of
+/// the answer is tested without a service.
+fn workspace_overview_from(
+    workspace: String,
+    schema: &RuntimeSchemaListResponse,
+    summary: grm_rs::RuntimeSummaryResponse,
+) -> FlightDeckWorkspaceOverview {
+    let count_map = |counts: &[grm_rs::RuntimeModelCount]| {
+        counts
+            .iter()
+            .map(|count| (count.model.clone(), count.count))
+            .collect::<BTreeMap<_, _>>()
+    };
+    FlightDeckWorkspaceOverview {
+        workspace,
+        backend: summary.backend.clone(),
+        full_workspace: FlightDeckWorkspaceTotals {
+            node_count: summary.node_count,
+            edge_count: summary.edge_count,
+            node_model_count: summary.node_model_count,
+            edge_model_count: summary.edge_model_count,
+            node_counts: count_map(&summary.node_counts),
+            edge_counts: count_map(&summary.edge_counts),
+        },
+        node_models: schema
+            .node_models
+            .iter()
+            .map(|model| model.name.clone())
+            .collect(),
+        edge_models: schema
+            .edge_models
+            .iter()
+            .map(|model| model.name.clone())
+            .collect(),
+        schema_node_models: schema
+            .node_models
+            .iter()
+            .map(|model| FlightDeckSchemaNodeModel {
+                name: model.name.clone(),
+                id_field: model.id_field_name.clone(),
+                fields: schema_fields(&model.fields),
+            })
+            .collect(),
+        schema_edge_models: schema
+            .edge_models
+            .iter()
+            .map(|model| FlightDeckSchemaEdgeModel {
+                name: model.name.clone(),
+                from_model: model.from_model.clone(),
+                to_model: model.to_model.clone(),
+                id_field: model.id_field_name.clone(),
+                fields: schema_fields(&model.fields),
+            })
+            .collect(),
+        schema_edges: schema
+            .edge_models
+            .iter()
+            .map(|model| FlightDeckSchemaEdge {
+                model: model.name.clone(),
+                from_model: model.from_model.clone(),
+                to_model: model.to_model.clone(),
+            })
+            .collect(),
+    }
 }
 
 async fn load_visual_projection(
@@ -2449,6 +2567,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/security/status", get(security_status))
         .route("/api/security/audit/status", get(security_audit_status))
         .route("/api/workspaces/:workspace/snapshot", get(snapshot))
+        .route(
+            "/api/workspaces/:workspace/summary",
+            get(workspace_overview),
+        )
         .route(
             "/api/workspaces/:workspace/visual-projection",
             get(visual_projection),
