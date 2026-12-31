@@ -12,6 +12,7 @@ import {
   SELECTION_PANEL_WIDTH_STORAGE_KEY
 } from "../src/SelectionResizeHandle";
 import { schemaFocusResponse } from "../src/schemaFocus";
+import { overviewFromSnapshot } from "../src/workspaceSummary";
 import {
   cameraAtRest,
   collectUnexpectedBrowserErrors,
@@ -20,6 +21,7 @@ import {
   layoutRebuilt3d,
   layoutSettled3d,
   LAYOUT_TIMEOUT_MS,
+  openData,
   pageErrors,
   pointerResolved,
   renderedGraph,
@@ -49,7 +51,7 @@ test.describe("flight-deck Visual Design Space", () => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
     await expect(page.getByRole("heading", { name: "GRM flight-deck" })).toBeVisible();
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -112,11 +114,11 @@ test.describe("flight-deck Visual Design Space", () => {
     const connect = page.getByRole("button", { name: "Connect", exact: true });
     await expect(connect).toHaveAttribute("aria-pressed", "false");
     await expect(page.getByText("Not connected.", { exact: true })).toBeVisible();
-    await expect(page.getByText(/fixture snapshot:/i)).toHaveCount(0);
+    await expect(page.getByText(/fixture (summary|snapshot):/i)).toHaveCount(0);
     await expect(page.getByText("Local workspace", { exact: true })).toBeVisible();
     await connect.click();
     await expect(disconnect).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible();
+    await openData(page);
   });
 
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
@@ -315,7 +317,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await expect(dialog.getByRole("button", { name: "Connecting", exact: true }).locator("svg")).toHaveClass(/icon-spin/);
       await expect(dialog).toHaveCount(0);
       await expect(page.getByRole("status").filter({ hasText: "Connected" })).toBeVisible();
-      await expect(page.getByText(/fixture snapshot:/i)).toBeVisible();
+      await openData(page);
 
       await page.getByRole("button", { name: "Change connection" }).click();
       await dialog.getByRole("button", { name: "Remove profile", exact: true }).click();
@@ -329,7 +331,7 @@ test.describe("flight-deck Visual Design Space", () => {
 
       await page.reload();
       await expect(page.getByText("No connection", { exact: true })).toBeVisible();
-      await expect(page.getByText(/fixture snapshot:/i)).toHaveCount(0);
+      await expect(page.getByText(/fixture (summary|snapshot):/i)).toHaveCount(0);
       await page.getByRole("button", { name: "Change connection" }).click();
       await dialog.getByLabel("Profile", { exact: true }).selectOption("local-workspace");
       await dialog.getByRole("button", { name: "Remove profile", exact: true }).click();
@@ -349,7 +351,7 @@ test.describe("flight-deck Visual Design Space", () => {
     const dialog = page.getByRole("dialog", { name: "Connection settings" });
     await dialog.getByLabel("Fixture").uncheck();
     await dialog.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(dialog.getByRole("alert")).toContainText("snapshot request failed: HTTP 503");
+    await expect(dialog.getByRole("alert")).toContainText("workspace summary request failed: HTTP 503");
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
     const errors = pageErrors.get(page) ?? [];
@@ -358,12 +360,12 @@ test.describe("flight-deck Visual Design Space", () => {
     await dialog.getByLabel("Fixture").check();
     await dialog.getByRole("button", { name: "Connect", exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible();
+    await openData(page);
   });
 
   test("uses keyboard-accessible tabs with a dedicated Design workspace", async ({ page }) => {
     const tabs = page.getByRole("tablist", { name: "Workspace mode" });
-    await expect(tabs.getByRole("tab")).toHaveCount(4);
+    await expect(tabs.getByRole("tab")).toHaveCount(5);
     await tabs.getByRole("tab", { name: "Data", exact: true }).focus();
     await page.keyboard.press("ArrowRight");
     await expect(tabs.getByRole("tab", { name: "Schema", exact: true })).toBeFocused();
@@ -376,8 +378,9 @@ test.describe("flight-deck Visual Design Space", () => {
     await expect(page.getByRole("heading", { name: "Preview", exact: true })).toBeVisible();
     await expect.poll(async () => (await renderedGraph(page)).paintedPixels).toBeGreaterThan(100);
     await page.screenshot({ path: "test-results/design-workspace-desktop.png", fullPage: true });
+    // Past the last tab the arrow goes round to the first, which is Summary.
     await page.keyboard.press("ArrowRight");
-    await expect(tabs.getByRole("tab", { name: "Data", exact: true })).toBeFocused();
+    await expect(tabs.getByRole("tab", { name: "Summary", exact: true })).toBeFocused();
     await expect(designSpace(page)).toHaveCount(0);
     await page.keyboard.press("ArrowLeft");
     await expect(tabs.getByRole("tab", { name: "Design", exact: true })).toBeFocused();
@@ -496,6 +499,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await expect(selection.getByText("active", { exact: true })).toBeVisible();
 
       await page.reload();
+      await openData(page);
       await expect(page.getByText("5 regions / 5 collapsed", { exact: true })).toBeVisible({ timeout: 15_000 });
       await openDesignMode(page);
       await containers.getByLabel("Containment source").selectOption("HAS_WORK_SLICE");
@@ -535,6 +539,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await page.route("**/api/**", async (route) => {
         const path = new URL(route.request().url()).pathname;
         const payload = path.endsWith("/snapshot") ? snapshot
+          : path.endsWith("/summary") ? overviewFromSnapshot(snapshot)
           : path.endsWith("/visual-projection") ? { ...fixtureVisualProjection, workspace }
           : path.endsWith("/audit/status") ? fixtureSecurityAuditStatus : fixtureSecurityStatus;
         await route.fulfill({ json: payload });
@@ -546,6 +551,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await dialog.getByRole("button", { name: "Save profile" }).click();
       await dialog.getByRole("button", { name: "Connect", exact: true }).click();
       await expect(dialog).toHaveCount(0);
+      await openData(page);
       await openSchemaMode(page);
       const evidence = page.getByRole("region", { name: "Visual projection", exact: true }).locator(".snapshot-evidence");
       await expect(evidence.getByText(`${base.fullWorkspace.nodeCount + 100} nodes / ${base.fullWorkspace.edgeCount} relationships`, { exact: true })).toBeVisible();
@@ -562,7 +568,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await page.reload();
       // Service profiles persist settings, but reconnect explicitly after reload.
       await page.getByRole("button", { name: "Connect", exact: true }).click();
-      await expect(page.getByText(/service snapshot:/i)).toBeVisible();
+      await openData(page);
       await openDesignMode(page);
       await expect(designSpace(page).getByRole("region", { name: "Layout Mode" }).getByRole("button", { name: "Container/map" })).toHaveClass(/active/);
     });
@@ -573,7 +579,7 @@ test.describe("flight-deck Visual Design Space", () => {
     await makeNodeAndContainerOverride(page, "PM roadmap");
 
     await page.reload();
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await openDesignMode(page);
     await designSpace(page).getByRole("region", { name: "Node Setup" }).getByLabel("Node model").selectOption("RoadmapItem");
     await expect(designSpace(page).getByRole("region", { name: "Node Setup" }).getByLabel("Display name")).toHaveValue("PM roadmap");
@@ -860,6 +866,7 @@ test.describe("flight-deck Visual Design Space", () => {
     await page.route("**/api/**", async (route) => {
       const path = new URL(route.request().url()).pathname;
       const payload = path.endsWith("/snapshot") ? snapshot
+        : path.endsWith("/summary") ? overviewFromSnapshot(snapshot)
         : path.endsWith("/visual-projection") ? { ...fixtureVisualProjection, edgeModels: [...fixtureVisualProjection.edgeModels, edgeHint] }
         : path.endsWith("/audit/status") ? fixtureSecurityAuditStatus : fixtureSecurityStatus;
       await route.fulfill({ json: payload });
@@ -907,7 +914,7 @@ test.describe("flight-deck Visual Design Space", () => {
       await layout.getByLabel("Layout style").selectOption("circle");
       await renderedGraph(page);
       await page.reload();
-      await page.getByText(/fixture snapshot:/i).waitFor();
+      await openData(page);
       await openDesignMode(page);
       await renderedGraph(page);
       await expect(layout.getByLabel("Layout style")).toHaveValue("circle");
@@ -1085,6 +1092,7 @@ test.describe("flight-deck Visual Design Space", () => {
     await expect(selection.locator(".kind")).toContainText("edge");
 
     await page.reload();
+    await openData(page);
     await expect(page.getByTestId("graph-3d").locator("canvas").first()).toBeVisible({ timeout: 15_000 });
     await page.getByRole("group", { name: "View dimension" }).getByRole("button", { name: "2D" }).click();
     await expect(page.getByTestId("graph-3d")).toHaveCount(0);
@@ -1098,7 +1106,7 @@ test.describe("flight-deck 3D model boxes", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -1153,12 +1161,14 @@ test.describe("flight-deck 3D model boxes", () => {
     });
     expect(offStorey).toEqual([]);
     await page.reload();
+    await openData(page);
     await expect(page.getByLabel("Group boxes by")).toHaveValue("workstream");
     await expect(page.getByLabel("Floors")).toHaveValue("status");
 
     await page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" }).click();
     await expect(canvas3d).toHaveAttribute("data-box-count", "0");
     await page.reload();
+    await openData(page);
     await expect(page.getByRole("group", { name: "3D layout" }).getByRole("button", { name: "Free" })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -1385,7 +1395,7 @@ test.describe("flight-deck 3D fallback", () => {
       } as typeof original;
     }, RENDER_DIMENSION_STORAGE_KEY);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(page.getByText("The 3D view could not start in this browser, so the graph is shown in 2D.")).toBeVisible();
     await expect(page.getByTestId("graph-3d")).toHaveCount(0);
     await expect(graphCanvas(page)).toBeVisible();
@@ -1410,7 +1420,7 @@ test.describe("flight-deck focus view", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -1634,7 +1644,7 @@ test.describe("flight-deck connection bar", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -1685,6 +1695,7 @@ test.describe("flight-deck connection bar", () => {
     await expect(page.getByRole("button", { name: "Show query bar (filter active)" })).toBeVisible();
 
     await page.reload();
+    await openData(page);
     const show = page.getByRole("button", { name: /^Show query bar/ });
     await expect(show).toBeVisible();
     await expect(page.locator("#query-bar")).toHaveCount(0);
@@ -1703,6 +1714,7 @@ test.describe("flight-deck connection bar", () => {
     await expect(page.locator("#query-bar")).toBeVisible();
     await page.getByRole("button", { name: "Clear" }).click();
     await page.reload();
+    await openData(page);
     await expect(page.locator("#query-bar")).toBeVisible();
   });
 
@@ -1722,6 +1734,7 @@ test.describe("flight-deck connection bar", () => {
         return;
       }
       const payload = path.endsWith("/snapshot") ? { ...fixtureSnapshot, workspace }
+        : path.endsWith("/summary") ? overviewFromSnapshot({ ...fixtureSnapshot, workspace })
         : path.endsWith("/visual-projection") ? { ...fixtureVisualProjection, workspace }
         : path.endsWith("/audit/status") ? fixtureSecurityAuditStatus : fixtureSecurityStatus;
       await route.fulfill({ json: payload });
@@ -1732,7 +1745,7 @@ test.describe("flight-deck connection bar", () => {
     await dialog.getByRole("textbox", { name: "Workspace" }).fill(workspace);
     await dialog.getByRole("button", { name: "Connect", exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByText(/service snapshot:/i)).toBeVisible();
+    await openData(page);
 
     await page.getByRole("textbox", { name: "GRM command" }).fill("node.find WorkSlice limit=2");
     await page.getByRole("button", { name: "Execute", exact: true }).click();
@@ -1747,7 +1760,7 @@ test.describe("flight-deck selection panel width", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -1818,6 +1831,7 @@ test.describe("flight-deck selection panel width", () => {
     }
 
     await page.reload();
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
     await selectRecord(page, "13");
     await expect.poll(() => width(panel(page))).toBe(SELECTION_PANEL_DEFAULT_WIDTH + 150);
@@ -2071,7 +2085,7 @@ test.describe("flight-deck status lanes", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -2343,7 +2357,7 @@ test.describe("flight-deck focus from every view", () => {
   test.beforeEach(async ({ page }) => {
     collectUnexpectedBrowserErrors(page);
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await expect(graphCanvas(page)).toBeVisible({ timeout: 15_000 });
   });
 
@@ -3074,7 +3088,7 @@ test.describe("flight-deck focus from every view", () => {
     expect(await page.evaluate(() => window.localStorage.getItem("grm-flight-deck.focus-bounds.v1"))).toBe(JSON.stringify({ depth: 1, incoming: true }));
 
     await page.reload();
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     await renderedGraph(page);
     // Entering by model and id uses them too.
     const form = page.getByRole("form", { name: "Focus on a record" });
@@ -3503,7 +3517,7 @@ async function changeWorkspace(page: Page, workspace: string) {
   await dialog.getByRole("button", { name: "Save profile" }).click();
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+  await openData(page);
 }
 
 async function createProfile(page: Page, profileName: string, workspace: string) {
@@ -3518,7 +3532,7 @@ async function createProfile(page: Page, profileName: string, workspace: string)
   await expect(page.getByRole("status").filter({ hasText: "Profile saved" })).toBeVisible();
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+  await openData(page);
 }
 
 function hasNoEffectiveOverrides(value: unknown): boolean {

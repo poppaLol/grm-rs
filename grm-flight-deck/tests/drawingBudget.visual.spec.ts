@@ -11,6 +11,7 @@ import {
   laidOutAgain2d,
   LAYOUT_TIMEOUT_MS,
   longestTaskSince,
+  openData,
   pageErrors,
   renderedGraph,
   STORE_STORAGE_KEY,
@@ -445,7 +446,7 @@ test.describe("flight-deck drawing budget", () => {
 
   test("a connection with no stored limit starts at 300 per model", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByText(/fixture snapshot:/i)).toBeVisible({ timeout: 15_000 });
+    await openData(page);
     // The built-in fixture is far under the budget: it is drawn, as before.
     expect((await renderedGraph(page)).nodes).toHaveLength(fixtureSnapshot.nodes.length);
     await expect(budgetPanel(page)).toHaveCount(0);

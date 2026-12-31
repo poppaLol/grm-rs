@@ -65,6 +65,12 @@ for (const dimension of DIMENSIONS) {
       let connectAt = await page.evaluate(() => performance.now());
       let started = Date.now();
       await connect.click();
+      // Connecting lands on the Summary page and loads no records: the measurement starts when
+      // the Data tab is opened, which is when they are loaded and drawn.
+      await expect(page.getByTestId("workspace-summary")).toHaveAttribute("data-state", "ready", { timeout: SETTLE_TIMEOUT_MS });
+      connectAt = await page.evaluate(() => performance.now());
+      started = Date.now();
+      await page.getByRole("tab", { name: "Data", exact: true }).click();
       // Over the budget the app asks first; the measurement is of drawing it all.
       const drawAnyway = page.getByRole("button", { name: "Draw anyway" });
       await expect(page.getByText(/service snapshot:/i)).toBeVisible({ timeout: SETTLE_TIMEOUT_MS });
