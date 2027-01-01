@@ -74,8 +74,11 @@ returns `grm_rs::SelectResponse`.
   `INVALID_ARGUMENT`, saying the field `RuntimeRequest.request` is missing;
   `GrpcWorkspaceClient::select` reports that as not supported.
 
-Select is not yet available from the CLI, Python, MCP or the Flight Deck
-gateway.
+The CLI, the Python bindings, MCP (`grm_select`) and the Flight Deck gateway
+all send a select through this request. Each reads its own input (command
+text or structured arguments) into the typed request, and types filter values
+it holds as text from the schema, before it is sent: the service takes typed
+values only and never query text.
 
 Durability/admin messages avoid client-supplied server filesystem paths. The
 public skeleton uses managed snapshot handles and bytes for import/export; local
