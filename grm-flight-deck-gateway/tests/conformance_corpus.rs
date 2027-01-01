@@ -116,15 +116,11 @@ async fn gateway_query_endpoint_matches_the_reference_evaluator() {
     let mut written = Vec::new();
     for case in corpus(&graph) {
         let query = &case.query;
-        // What command text cannot hold comes first, so those lists are the
-        // same for every surface that takes command text.
-        let line = command_line(query).and_then(|line| {
-            if !query.via.is_empty() && query.ret == Ret::Edge {
-                Err(NotExpressible::GatewayReturnEdge)
-            } else {
-                Ok(line)
-            }
-        });
+        let line = if !query.via.is_empty() && query.ret == Ret::Edge {
+            Err(NotExpressible::GatewayReturnEdge)
+        } else {
+            Ok(command_line(query))
+        };
         match line {
             Ok(line) => written.push((case, line)),
             Err(why) => {

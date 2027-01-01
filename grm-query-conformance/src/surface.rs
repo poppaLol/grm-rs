@@ -62,15 +62,6 @@ pub fn select_cases_for_surface(graph: &Graph, surface: &str) -> Vec<SelectCase>
 /// in `not_expressible.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotExpressible {
-    /// Command text has no way to write an empty filter value: quotes are
-    /// removed before a term is split, and a term with nothing after its
-    /// operator is refused.
-    EmptyValue,
-    /// Command text splits a term at the first operator found in it, in a
-    /// fixed order of preference. A value that holds an operator preferred
-    /// over the term's own, or that makes a longer operator with it, moves
-    /// the split, and quoting does not protect it.
-    OperatorInValue,
     /// A filter map has one value for each `field<operator>` key.
     DuplicateFilterKey,
     /// The Flight Deck gateway refuses `return=edge` on purpose.
@@ -80,8 +71,6 @@ pub enum NotExpressible {
 impl NotExpressible {
     pub fn reason(self) -> &'static str {
         match self {
-            NotExpressible::EmptyValue => "empty-value-in-command-text",
-            NotExpressible::OperatorInValue => "operator-in-value-in-command-text",
             NotExpressible::DuplicateFilterKey => "duplicate-filter-key",
             NotExpressible::GatewayReturnEdge => "gateway-defers-return-edge",
         }
@@ -109,35 +98,36 @@ fn value_text(value: &Val) -> String {
 const TERM_OPERATORS: [&str; 7] = ["!=", ">=", "<=", ">", "<", "~", "="];
 
 /// Whether the command grammar reads `key`, `symbol`, `value` back from the
-/// term they make. The grammar removes quotes first, then splits the term at
-/// the first occurrence of the first operator of [`TERM_OPERATORS`] that the
-/// term holds anywhere, and refuses `>>` and `<<`.
-fn term_reads_back(key: &str, symbol: &str, value: &str) -> Result<(), NotExpressible> {
+/// term they make when the value is written without quotes. The grammar
+/// splits a term at the first occurrence, outside quotes, of the first
+/// operator of [`TERM_OPERATORS`] that the term holds, refuses `>>` and `<<`
+/// outside quotes, and refuses a term with nothing after its operator.
+fn reads_back_unquoted(key: &str, symbol: &str, value: &str) -> bool {
     if value.is_empty() {
-        return Err(NotExpressible::EmptyValue);
+        return false;
     }
     let term = format!("{key}{symbol}{value}");
     if term.contains(">>") || term.contains("<<") {
-        return Err(NotExpressible::OperatorInValue);
+        return false;
     }
     let found = TERM_OPERATORS
         .iter()
         .find_map(|operator| term.find(operator).map(|at| (*operator, at)));
-    if found == Some((symbol, key.len())) {
-        Ok(())
-    } else {
-        Err(NotExpressible::OperatorInValue)
-    }
+    found == Some((symbol, key.len()))
 }
 
-/// One filter as a command token: `prefix`, field, operator and value, with
-/// the value in double quotes when the tokenizer would otherwise break it.
-fn filter_token(prefix: &str, filter: &Filter) -> Result<String, NotExpressible> {
+/// One filter as a command token: `prefix`, field, operator and value. The
+/// value is in double quotes when the tokenizer would otherwise break it, and
+/// when the grammar would otherwise read the term another way: an empty
+/// value, or one with an operator in it that moves the split. A quoted
+/// character is never part of an operator, and a quoted string may be empty.
+fn filter_token(prefix: &str, filter: &Filter) -> String {
     let key = format!("{prefix}{}", filter.field);
     let symbol = filter.op.symbol();
     let value = value_text(&filter.value);
-    term_reads_back(&key, symbol, &value)?;
-    let quoted = if value.contains(|ch: char| ch.is_whitespace() || "\"'\\".contains(ch)) {
+    let needs_quotes = value.contains(|ch: char| ch.is_whitespace() || "\"'\\".contains(ch))
+        || !reads_back_unquoted(&key, symbol, &value);
+    let quoted = if needs_quotes {
         let mut quoted = String::from("\"");
         for ch in value.chars() {
             match ch {
@@ -153,7 +143,7 @@ fn filter_token(prefix: &str, filter: &Filter) -> Result<String, NotExpressible>
     } else {
         value
     };
-    Ok(format!("{key}{symbol}{quoted}"))
+    format!("{key}{symbol}{quoted}")
 }
 
 fn order_text(query: &Query) -> Option<String> {
@@ -190,17 +180,18 @@ fn via_texts(query: &Query) -> Vec<String> {
 
 /// The query as a `node.find` command line, for every surface that takes
 /// command text: the CLI, the gateway's query bar and MCP explain/profile.
-pub fn command_line(query: &Query) -> Result<String, NotExpressible> {
+/// Command text can write every query of the corpus.
+pub fn command_line(query: &Query) -> String {
     let mut parts = vec![format!("node.find {}", query.root)];
     for filter in &query.root_filters {
-        parts.push(filter_token("", filter)?);
+        parts.push(filter_token("", filter));
     }
     parts.extend(via_texts(query).into_iter().map(|via| format!("via={via}")));
     for filter in &query.end_filters {
-        parts.push(filter_token("end.", filter)?);
+        parts.push(filter_token("end.", filter));
     }
     for filter in &query.edge_filters {
-        parts.push(filter_token("edge.", filter)?);
+        parts.push(filter_token("edge.", filter));
     }
     if !query.via.is_empty() {
         parts.push(format!("return={}", query.ret.keyword()));
@@ -214,7 +205,7 @@ pub fn command_line(query: &Query) -> Result<String, NotExpressible> {
     if let Some(offset) = query.offset {
         parts.push(format!("offset={offset}"));
     }
-    Ok(parts.join(" "))
+    parts.join(" ")
 }
 
 /// The key of a filter in a filter map: the field and its operator suffix.

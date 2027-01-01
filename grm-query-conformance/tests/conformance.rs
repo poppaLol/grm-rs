@@ -236,8 +236,6 @@ fn every_known_failure_names_a_suite_a_surface_and_a_status() {
 #[test]
 fn every_not_expressible_group_names_suites_and_a_reason() {
     let reasons = [
-        NotExpressible::EmptyValue,
-        NotExpressible::OperatorInValue,
         NotExpressible::DuplicateFilterKey,
         NotExpressible::GatewayReturnEdge,
     ]
@@ -283,8 +281,9 @@ fn every_not_expressible_group_names_suites_and_a_reason() {
 }
 
 /// The renderer's reading of the command grammar, checked against the
-/// grammar itself: a line it writes parses back to the query's terms, and a
-/// query it refuses to write would not.
+/// grammar itself: every query of the corpus has a command line, and the line
+/// parses back to the query's terms. That includes an empty value and a value
+/// that holds an operator, which the renderer writes in quotes.
 #[test]
 fn command_lines_read_back_as_the_query() {
     use grm_query_conformance::query::Filter;
@@ -313,7 +312,8 @@ fn command_lines_read_back_as_the_query() {
         (format!("{prefix}{}{symbol}", filter.field), value)
     };
     let graph = reference_graph();
-    let mut refused = 0;
+    let mut empty_values = 0;
+    let mut operator_values = 0;
     for case in corpus(&graph) {
         let query = &case.query;
         let mut wanted = Vec::new();
@@ -337,33 +337,23 @@ fn command_lines_read_back_as_the_query() {
             found
         };
         wanted.sort();
-        match command_line(query) {
-            Ok(line) => {
-                let Ok(SessionCommand::NodeFind { model_name, terms }) = parse_command_line(&line)
-                else {
-                    panic!("{}: `{line}` does not parse as node.find", case.id);
-                };
-                assert_eq!(model_name, query.root, "{}: `{line}`", case.id);
-                assert_eq!(filters(&terms), wanted, "{}: `{line}`", case.id);
-            }
-            Err(_) => {
-                refused += 1;
-                // The description quotes only what the tokenizer needs, so it
-                // is the most natural way to try to write the query.
-                let reads_back = match parse_command_line(&case.description) {
-                    Ok(SessionCommand::NodeFind { terms, .. }) => filters(&terms) == wanted,
-                    _ => false,
-                };
-                assert!(
-                    !reads_back,
-                    "{}: `{}` was refused but reads back",
-                    case.id, case.description
-                );
-            }
-        }
+        let line = command_line(query);
+        let Ok(SessionCommand::NodeFind { model_name, terms }) = parse_command_line(&line) else {
+            panic!("{}: `{line}` does not parse as node.find", case.id);
+        };
+        assert_eq!(model_name, query.root, "{}: `{line}`", case.id);
+        assert_eq!(filters(&terms), wanted, "{}: `{line}`", case.id);
+        // Written without quotes these would be refused or read as another
+        // query, so the corpus does try the two rules quotes follow.
+        empty_values += wanted.iter().filter(|(_, value)| value.is_empty()).count();
+        operator_values += wanted
+            .iter()
+            .filter(|(_, value)| ["!=", ">=", "<=", ">", "<", "~", "="].contains(&value.as_str()))
+            .count();
     }
+    assert!(empty_values > 0, "the corpus has empty filter values");
     assert!(
-        refused > 0,
-        "the corpus has values command text cannot hold"
+        operator_values > 0,
+        "the corpus has filter values that are an operator"
     );
 }
