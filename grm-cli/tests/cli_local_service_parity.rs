@@ -240,6 +240,75 @@ async fn a_refused_find_shape_is_reported_before_a_bad_value_in_both_modes() {
     );
 }
 
+/// Issue #220: a quoted filter value is kept as a value. It may be empty, and
+/// an operator character inside the quotes is part of the value.
+#[tokio::test]
+async fn quoted_filter_values_may_be_empty_or_hold_operators_in_both_modes() {
+    let parity = Parity::after_setup(&[
+        r#"node.create S when=2026-10-11 name="""#,
+        r#"node.create S when=2026-10-12 name=">""#,
+        r#"node.create S when=2026-10-13 name="a<=b""#,
+        // The empty string: equal to it, and contained in every name.
+        r#"node.find S name="" format=jsonl"#,
+        r#"node.find S name~"" order=when:asc format=jsonl"#,
+        r#"node.find S name>"" order=when:asc format=jsonl"#,
+        // An operator character as the value, or inside it.
+        r#"node.find S name~">" format=jsonl"#,
+        r#"node.find S name=">" format=jsonl"#,
+        r#"node.find S name~"<=" format=jsonl"#,
+        r#"node.find S name="a<=b" format=jsonl"#,
+        r#"node.find S name<"=" order=when:asc format=jsonl"#,
+        r#"session.explain node.find S name~">""#,
+        r#"edge.find L note>="" format=jsonl"#,
+        // Without quotes these are still refused.
+        "node.find S name~",
+        "node.find S name~>",
+    ])
+    .await;
+    parity.assert_same();
+    let names = |section: &str| {
+        section
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| row.get("kind").is_none_or(|kind| kind != "summary"))
+            .filter_map(|row| {
+                row.pointer("/props/name")
+                    .and_then(|name| name.as_str().map(str::to_string))
+            })
+            .collect::<Vec<_>>()
+    };
+    let found = parity.local.sections[3..11]
+        .iter()
+        .map(|section| names(section))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            vec![""],
+            vec!["alpha", "", ">", "a<=b"],
+            vec!["alpha", ">", "a<=b"],
+            vec![">"],
+            vec![">"],
+            vec!["a<=b"],
+            vec!["a<=b"],
+            // Only the empty string sorts before "=".
+            vec![""],
+        ],
+        "{:#?}",
+        &parity.local.sections[3..11]
+    );
+    assert!(
+        parity.local.sections[13].contains("invalid query term 'name~'"),
+        "{}",
+        parity.local.sections[13]
+    );
+    assert!(
+        parity.local.sections[14].contains("invalid query term 'name~>'"),
+        "{}",
+        parity.local.sections[14]
+    );
+}
+
 /// Difference 2: an error the service answers with prints as the local session
 /// prints it, without the gRPC status, details and metadata around it.
 #[tokio::test]

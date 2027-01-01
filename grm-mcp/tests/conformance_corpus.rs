@@ -172,33 +172,26 @@ async fn run_corpus(client: &Client, graph: &Graph, suites: [&'static str; 3]) -
         }
 
         // Explain and profile take a command line, not structured arguments.
-        match command_line(query) {
-            Ok(line) => {
-                let arguments = json!({"command": line});
-                let explained = call(client, "grm_explain", &arguments).await.map(|_| ());
-                explain.record(
-                    &case.id,
-                    format!("grm_explain {arguments}"),
-                    judge_explain(&expected, &explained),
-                );
-                let profiled = call(client, "grm_profile", &arguments)
-                    .await
-                    .and_then(|profile| {
-                        profile["result_rows"]
-                            .as_u64()
-                            .ok_or_else(|| format!("no result_rows in: {profile}"))
-                    });
-                profile.record(
-                    &case.id,
-                    format!("grm_profile {arguments}"),
-                    judge_profile(&expected, &profiled),
-                );
-            }
-            Err(why) => {
-                explain.not_expressible(&case.id, &case.description, why);
-                profile.not_expressible(&case.id, &case.description, why);
-            }
-        }
+        let line = command_line(query);
+        let arguments = json!({"command": line});
+        let explained = call(client, "grm_explain", &arguments).await.map(|_| ());
+        explain.record(
+            &case.id,
+            format!("grm_explain {arguments}"),
+            judge_explain(&expected, &explained),
+        );
+        let profiled = call(client, "grm_profile", &arguments)
+            .await
+            .and_then(|profile| {
+                profile["result_rows"]
+                    .as_u64()
+                    .ok_or_else(|| format!("no result_rows in: {profile}"))
+            });
+        profile.record(
+            &case.id,
+            format!("grm_profile {arguments}"),
+            judge_profile(&expected, &profiled),
+        );
     }
     [find, explain, profile]
 }

@@ -85,6 +85,25 @@ Values:
          | 'single quoted value'
 ```
 
+Quotes mark text that is a value and nothing else. Inside them `\"`, `\'`,
+`\\`, `\n` and `\t` are the only escapes. Two rules follow, and they are the
+same wherever command text is read: the CLI in both modes, the Flight Deck
+query bar, and MCP `grm_explain` / `grm_profile`.
+
+- **A quoted character is never part of an operator.** The operator of a term
+  is the first of `!=`, `>=`, `<=`, `>`, `<`, `~`, `=` that stands outside
+  quotes. So a value that holds one of `= ! < > ~` is written in quotes:
+  `name~">"` is "name contains `>`", `label<"="` is "label less than `=`",
+  and `name="a>b"` is "name equals `a>b`". Without the quotes those terms are
+  refused or read as another filter (`name=a>b` is the field `name=a`
+  compared with `b`).
+- **A quoted string may be empty.** `name~""` and `name=""` compare with the
+  empty string. A term with nothing at all after its operator (`name~`) is
+  refused.
+
+A term with no quotes in it is read as it always was, and `>>` and `<<`
+outside quotes are refused.
+
 Traversal:
 
 ```text

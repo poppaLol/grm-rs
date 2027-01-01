@@ -4,6 +4,33 @@ use crate::{GrmError, Result};
 struct ParsedToken {
     text: String,
     start: usize,
+    /// The parts of `text` that were written inside quotes, as byte ranges.
+    /// An empty pair of quotes leaves an empty range where it stood.
+    quoted: Vec<std::ops::Range<usize>>,
+}
+
+impl ParsedToken {
+    /// The first place `pattern` stands in the text with none of it written
+    /// inside quotes.
+    fn find_unquoted(&self, pattern: &str) -> Option<usize> {
+        self.text
+            .match_indices(pattern)
+            .map(|(at, _)| at)
+            .find(|at| {
+                let end = at + pattern.len();
+                !self
+                    .quoted
+                    .iter()
+                    .any(|quoted| quoted.start < end && *at < quoted.end)
+            })
+    }
+
+    /// Whether the text ends with a quoted part, which may be empty: `""`.
+    fn ends_quoted(&self) -> bool {
+        self.quoted
+            .iter()
+            .any(|quoted| quoted.end == self.text.len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +399,8 @@ fn tokenize_command_line_internal(input: &str) -> Result<Vec<ParsedToken>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut current_start = 0usize;
+    let mut current_quoted = Vec::new();
+    let mut quoted_from = 0usize;
     let mut chars = input.char_indices().peekable();
     let mut quote: Option<char> = None;
     let mut quote_start: Option<usize> = None;
@@ -405,6 +434,7 @@ fn tokenize_command_line_internal(input: &str) -> Result<Vec<ParsedToken>> {
                 _ if ch == q => {
                     quote = None;
                     quote_start = None;
+                    current_quoted.push(quoted_from..current.len());
                 }
                 _ => current.push(ch),
             },
@@ -415,12 +445,15 @@ fn tokenize_command_line_internal(input: &str) -> Result<Vec<ParsedToken>> {
                     }
                     quote = Some(ch);
                     quote_start = Some(index);
+                    quoted_from = current.len();
                 }
                 c if c.is_whitespace() => {
+                    let quoted = std::mem::take(&mut current_quoted);
                     if !current.is_empty() {
                         tokens.push(ParsedToken {
                             text: std::mem::take(&mut current),
                             start: current_start,
+                            quoted,
                         });
                     }
                 }
@@ -446,6 +479,7 @@ fn tokenize_command_line_internal(input: &str) -> Result<Vec<ParsedToken>> {
         tokens.push(ParsedToken {
             text: current,
             start: current_start,
+            quoted: current_quoted,
         });
     }
 
@@ -455,7 +489,13 @@ fn tokenize_command_line_internal(input: &str) -> Result<Vec<ParsedToken>> {
 pub fn parse_query_terms_from_strs(args: &[&str]) -> Result<Vec<QueryTerm>> {
     let mut terms = Vec::new();
     for arg in args {
-        let (key, value) = split_query_term(arg, arg, 0)?;
+        // Each argument is one term as plain text: nothing in it is quoted.
+        let token = ParsedToken {
+            text: (*arg).to_string(),
+            start: 0,
+            quoted: Vec::new(),
+        };
+        let (key, value) = split_query_term(&token, arg)?;
         terms.push(QueryTerm {
             key: key.to_string(),
             value: value.to_string(),
@@ -485,7 +525,7 @@ fn parse_assignments(args: &[ParsedToken], input: &str) -> Result<Vec<KeyValueAr
 fn parse_query_terms(args: &[ParsedToken], input: &str) -> Result<Vec<QueryTerm>> {
     let mut terms = Vec::new();
     for arg in args {
-        let (key, value) = split_query_term(&arg.text, input, arg.start)?;
+        let (key, value) = split_query_term(arg, input)?;
         terms.push(QueryTerm {
             key: key.to_string(),
             value: value.to_string(),
@@ -494,49 +534,52 @@ fn parse_query_terms(args: &[ParsedToken], input: &str) -> Result<Vec<QueryTerm>
     Ok(terms)
 }
 
-fn split_query_term<'a>(arg: &'a str, input: &str, start: usize) -> Result<(&'a str, &'a str)> {
-    if arg.contains(">>") || arg.contains("<<") {
-        return Err(constraint_at(
-            input,
-            start,
-            format!("invalid query term '{arg}'"),
-        ));
+/// Splits one filter or control term into its key and its value.
+///
+/// The operator is the first of `!=`, `>=`, `<=`, `>`, `<`, `~`, `=` that
+/// stands anywhere in the term outside quotes. The key is the text before it,
+/// with the operator kept on the end unless it is `=` (`!=` is kept as `!`),
+/// and the value is everything after it.
+///
+/// Quotes mark text that is a value and nothing else:
+///
+/// - A quoted character is never part of an operator. `name~">"` is `name`
+///   contains `>`, and `label<"="` is `label` less than `=`.
+/// - A quoted string may be empty. `name~""` compares with the empty string.
+///   A term with nothing at all after its operator (`name~`) is refused.
+///
+/// `>>` and `<<` outside quotes are refused. A term with no quotes in it is
+/// read exactly as it was before quotes were given this meaning.
+fn split_query_term<'a>(token: &'a ParsedToken, input: &str) -> Result<(&'a str, &'a str)> {
+    let arg = token.text.as_str();
+    let invalid = || constraint_at(input, token.start, format!("invalid query term '{arg}'"));
+    if token.find_unquoted(">>").is_some() || token.find_unquoted("<<").is_some() {
+        return Err(invalid());
     }
 
     for operator in ["!=", ">=", "<=", ">", "<", "~", "="] {
-        if let Some((key, value)) = arg.split_once(operator) {
-            if key.is_empty() || value.is_empty() {
-                return Err(constraint_at(
-                    input,
-                    start,
-                    format!("invalid query term '{arg}'"),
-                ));
-            }
-            let result = (
-                match operator {
-                    "=" => key,
-                    "!=" => &arg[..key.len() + 1],
-                    ">=" | "<=" => &arg[..key.len() + 2],
-                    ">" | "<" | "~" => &arg[..key.len() + 1],
-                    _ => key,
-                },
-                value,
-            );
-            if result.0 == "order" {
-                validate_order_term_shape(result.1, input, start)?;
-            }
-            if result.0 == "format" {
-                validate_format_term_shape(result.1, input, start)?;
-            }
-            return Ok(result);
+        let Some(at) = token.find_unquoted(operator) else {
+            continue;
+        };
+        let value = &arg[at + operator.len()..];
+        if at == 0 || (value.is_empty() && !token.ends_quoted()) {
+            return Err(invalid());
         }
+        let key = match operator {
+            "=" => &arg[..at],
+            "!=" => &arg[..at + 1],
+            _ => &arg[..at + operator.len()],
+        };
+        if key == "order" {
+            validate_order_term_shape(value, input, token.start)?;
+        }
+        if key == "format" {
+            validate_format_term_shape(value, input, token.start)?;
+        }
+        return Ok((key, value));
     }
 
-    Err(constraint_at(
-        input,
-        start,
-        format!("invalid query term '{arg}'"),
-    ))
+    Err(invalid())
 }
 
 fn validate_format_term_shape(raw: &str, input: &str, start: usize) -> Result<()> {

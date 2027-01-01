@@ -3677,6 +3677,10 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         )?;
         writeln!(self.writer, "  node.find User age>=21 format=jsonl")?;
         writeln!(self.writer, "  node.find User age>=21 format=table")?;
+        writeln!(
+            self.writer,
+            "  node.find User name~\"\" nick=\"a>b\"   (quote an empty value, or one with = ! < > ~ in it)"
+        )?;
         writeln!(self.writer, "  let alice = node.create User name=Alice")?;
         writeln!(
             self.writer,

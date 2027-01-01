@@ -115,6 +115,18 @@ where.
   `return=root|end|edge is only supported with traversal steps`; and an
   unknown or ill-typed field of a link says `for link 'L'` on create and on a
   structured update, where it said `for relationship model 'L'`.
+- **Command text: a quoted filter value is kept as a value.** Two things
+  could not be asked in command text, because quotes were removed before a
+  term was split. Now a quoted character is never part of an operator, so
+  `name~">"` is "name contains `>`" and `label<"="` is "label less than `=`";
+  and a quoted string may be empty, so `name~""` filters on the empty string.
+  This is the existing quoting, with no new syntax, and it is the same in the
+  CLI (both modes), the Flight Deck query bar and MCP `grm_explain` /
+  `grm_profile`, which share the parser. A term with no quotes in it is read
+  exactly as before, and `name~` with nothing after the operator is still
+  refused. One reading changes: a term whose quoted value holds an operator
+  ranked before its own, such as `name="a>b"`, was split inside the quotes
+  (as the field `name=a`) and is now `name` equals `a>b`.
 
 ## 0.4.0
 

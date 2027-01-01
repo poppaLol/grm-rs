@@ -106,19 +106,11 @@ async fn service_mode_cli_matches_the_reference_evaluator() {
     let mut written = Vec::new();
     let mut lines = Vec::new();
     for case in corpus(&graph) {
-        match command_line(&case.query) {
-            Ok(line) => {
-                lines.push(format!("{line} format=jsonl"));
-                lines.push(format!("session.explain {line}"));
-                lines.push(format!("session.profile {line}"));
-                written.push(case);
-            }
-            Err(why) => {
-                for run in [&mut find, &mut explain, &mut profile] {
-                    run.not_expressible(&case.id, &case.description, why);
-                }
-            }
-        }
+        let line = command_line(&case.query);
+        lines.push(format!("{line} format=jsonl"));
+        lines.push(format!("session.explain {line}"));
+        lines.push(format!("session.profile {line}"));
+        written.push(case);
     }
 
     let endpoint = service.endpoint.clone();

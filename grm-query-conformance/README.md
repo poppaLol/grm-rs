@@ -190,10 +190,12 @@ drop out of a suite unseen:
 - `LISTED BUT EXPRESSIBLE`: a listed query was written after all;
 - `LISTED FOR ANOTHER REASON`: the reasons differ.
 
-Command text cannot hold an empty filter value, or a value with an operator
-in it that moves the split of its term. `command_lines_read_back_as_the_query`
-checks the renderer's reading of that grammar against the command parser. The
-gateway also refuses `return=edge` on purpose.
+Command text can write every query of the corpus. An empty filter value, and
+a value with an operator in it that would move the split of its term, are
+written in quotes: a quoted character is never part of an operator, and a
+quoted string may be empty. `command_lines_read_back_as_the_query` checks the
+renderer's reading of that grammar against the command parser. The gateway
+refuses `return=edge` on purpose.
 
 ## Known failures
 
