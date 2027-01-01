@@ -12,6 +12,7 @@ pub use config::{
 pub use schema::{
     DefineEdgeParams, DefineNodeParams, EdgeCreateParams, EdgeDeleteParams, EdgeFindParams,
     EdgeUpdateParams, ExportParams, FieldParam, FileFormat, FileFormatParams, NodeCreateParams,
-    NodeDeleteParams, NodeFindParams, NodeUpdateParams, PathParams, QueryParams, ToolHelpParams,
+    NodeDeleteParams, NodeFindParams, NodeUpdateParams, PathParams, QueryParams, SelectColumnParam,
+    SelectOrderParam, SelectParams, SelectStepParam, ToolHelpParams,
 };
 pub use server::GrmMcpServer;

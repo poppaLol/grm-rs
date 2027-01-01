@@ -10,7 +10,7 @@ Recommended agent workflow:
 5. Prefer structured tools for schema, node, edge, introspection, import, export, and persistence operations.
 6. For more than 3 creates or updates, prefer grm_batch_write with ops as structured operation objects, not CLI strings or JSON-encoded strings. Use grm_batch_destructive only when the intended batch includes node_delete or edge_delete. grm_batch remains available as the compatibility/general batch surface.
 7. Use grm_explain or grm_profile to inspect node.find and edge.find plans when supported by the active backend.
-8. Prefer grm_node_find for structured traversal-capable node.find requests; use grm_query for exact CLI parity when supported by the active backend.
+8. Prefer grm_node_find for structured traversal-capable node.find requests; use grm_select when one row needs fields of several nodes and edges along a traversal; use grm_query for exact CLI parity when supported by the active backend.
 9. After any tool error you cannot immediately fix, call grm_tool_help for that tool.
 10. Verify writes with grm://graph/summary, grm://graph/export, or grm_export when supported by the active backend.
 11. A request can be delivered more than once, for example after a dropped connection, and the response may describe only one of the copies. In gRPC mode, set a new unique idempotency_key on each batch that creates nodes or edges, so a repeat writes nothing. Without a key, look up each created node by an identifying field such as name or title and expect exactly one match. If there are two, report it and ask before deleting anything.
@@ -96,7 +96,7 @@ pub fn help_index() -> Value {
             "batch": ["grm_batch_write", "grm_batch_destructive", "grm_batch"],
             "nodes": ["grm_node_create", "grm_node_update", "grm_node_delete", "grm_node_find"],
             "edges": ["grm_edge_create", "grm_edge_update", "grm_edge_delete", "grm_edge_find"],
-            "query": ["grm_explain", "grm_profile", "grm_query"],
+            "query": ["grm_select", "grm_explain", "grm_profile", "grm_query"],
             "persistence": ["grm_save", "grm_load", "grm_import", "grm_export"]
         },
         "value_rules": [
@@ -104,6 +104,11 @@ pub fn help_index() -> Value {
             "Null, arrays, and objects are rejected as graph property values.",
             "Required fields must be supplied when creating nodes or edges.",
             "Only fields declared in the runtime schema may be supplied."
+        ],
+        "when_to_use_grm_select": [
+            "Use grm_select when one row needs more than one thing: fields of several nodes and edges along a traversal, or a node together with the edge that reaches it.",
+            "Use grm_node_find or grm_edge_find when you want whole records of one model.",
+            "grm_select takes typed arguments only. It returns one row per matched path; set distinct to drop repeated rows."
         ],
         "when_to_use_grm_query": [
             "Use grm_node_find for structured node traversals with via, end_filters, edge_filters, return, order, limit, and offset.",
@@ -458,6 +463,67 @@ pub fn tool_help(name: &str) -> Option<Value> {
             ],
             "related": ["grm_schema_list", "grm_query", "grm://docs/query-language"]
         }),
+        "grm_select" => json!({
+            "tool": "grm_select",
+            "purpose": "Return rows of several columns from a traversal, so a join is one call: for example each project's name with the minutes on the link that reaches it. The arguments are a typed request; there is no query text.",
+            "example": {
+                "model": "WorkSession",
+                "steps": [{
+                    "dir": "out",
+                    "link": "SESSION_WORKED_ON_PROJECT",
+                    "model": "Project",
+                    "edge_alias": "w",
+                    "end_alias": "p",
+                    "edge_filters": { "minutes>=": 30 }
+                }],
+                "columns": [
+                    { "var": "p", "field": "name" },
+                    { "var": "w", "field": "minutes", "name": "minutes" }
+                ],
+                "order": [{ "column": "minutes", "direction": "desc" }],
+                "limit": 20
+            },
+            "example_result": {
+                "columns": [
+                    { "name": "p.name", "kind": "value", "type": "string" },
+                    { "name": "minutes", "kind": "value", "type": "int" }
+                ],
+                "rows": [["grm-rs", 90], ["flight-deck", 45]]
+            },
+            "positions": [
+                "Every position of the traversal has a name: root, then edge1 and end1 for the first step, edge2 and end2 for the second, and edge and end for the last step.",
+                "alias on the request, and edge_alias and end_alias on a step, give a position your own name as well. An alias is a letter or underscore followed by letters, digits or underscores, is not a default name, and is used once."
+            ],
+            "arguments": [
+                "model is the root node model. id matches one root. filters are filters on the root, keyed as in grm_node_find: a field name for equality, or a field name with an operator suffix such as minutes>=, name~, status!.",
+                "steps are the traversal, in order; it may be empty. Each step has dir (out, in or both), link (leave it out, or give *, for the one link that joins the two models), model (the node model at its end), and its own edge_filters and end_filters.",
+                "columns are the columns of each row, in order; give at least one. {var} is the whole node or edge at that position, {var, field} is one field of it, and name names the column (otherwise it is var or var.field). id is a field too, and so are from and to on an edge.",
+                "order is a list of terms: {column} orders by a column of the result by its name, {var, field} by a field of any position whether or not it is a column; direction is asc (the default) or desc. Missing values sort last ascending and first descending.",
+                "distinct drops repeated rows. With distinct, order only by a column, or by a field of a position whose whole node or edge is a column.",
+                "limit and offset page the rows."
+            ],
+            "result": [
+                "columns lists each column's name and kind: value (with its type), node or edge (with its model).",
+                "rows is a list of rows, each a list of cells in column order. A value cell is the value as it stands inside a record, a node or edge cell is the whole record with kind, model, id and props (and from, to for an edge), and a field the record does not hold is null.",
+                "There is one row per matched path, so the same values can come back more than once unless distinct is set."
+            ],
+            "filter_syntax": [
+                "Give a filter value as the field's own JSON type, a canonical tagged value, or a plain string; a plain string is read as the declared type of the field, so {\"day\":\"2026-10-08\"} matches a date field. A string that does not fit the field is rejected with the field and the type it must be."
+            ],
+            "bounds": "A select may match at most a bounded number of paths (100,000 unless the session or the service sets another bound), counted after filters. Over the bound it fails and returns no rows: part of a result is never returned as the result. Narrow it with id or a filter on the root or on a step, or set limit with no order and no distinct, which lets it stop at the rows it returns.",
+            "backend_support": "Local and gRPC service modes. Neo4j MCP mode answers that the backend does not support it.",
+            "common_errors": [
+                recovery("unknown name", "Use root, edge<n>, end<n>, edge, end, or an alias you defined on the request or on a step; the error lists the names this select defines."),
+                recovery("unknown field", "Call grm_schema_list and use a declared field of the model or link at that position."),
+                recovery("a select needs at least one column", "Add columns, for example [{\"var\":\"root\"}]."),
+                recovery("duplicate column name", "Give one of the columns its own name."),
+                recovery("a distinct select can only be ordered by", "Order by a column, or add the whole node or edge as a column."),
+                recovery("this select matches too many paths", "Add id or a filter on the root or a step, or set limit with no order and no distinct."),
+                recovery("no link connects", "Call grm_schema_list and check the link's from_model, to_model and the step's dir."),
+                recovery("invalid select arguments", "Use only the arguments listed here; grm_select takes no query text.")
+            ],
+            "related": ["grm_schema_list", "grm_node_find", "grm_edge_find"]
+        }),
         "grm_edge_create" => json!({
             "tool": "grm_edge_create",
             "purpose": "Create an edge between two existing node ids.",
@@ -654,6 +720,7 @@ pub fn known_tools() -> Vec<&'static str> {
         "grm_edge_update",
         "grm_edge_delete",
         "grm_edge_find",
+        "grm_select",
         "grm_explain",
         "grm_profile",
         "grm_query",

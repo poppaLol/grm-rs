@@ -128,7 +128,7 @@ GRM_SERVICE_TLS_CLIENT_KEY=/tmp/grm-tls/client.key
 ```
 
 MCP service mode uses workspace-scoped `ExecuteWorkspace` for schema, node,
-edge, traversal-capable `grm_node_find`, `grm_edge_find`, batch,
+edge, traversal-capable `grm_node_find`, `grm_edge_find`, `grm_select`, batch,
 `grm_explain`, and `grm_profile`. Direct unscoped service RPC families,
 import/export, free-form query parity, RBAC, production certificate
 lifecycle, hosted durability, and multi-writer coordination are not provided by
@@ -288,6 +288,44 @@ Find a user:
   }
 }
 ```
+
+Select rows of several columns with `grm_select`: each post Alice authored
+with the year on the link, in one call and with no join in the agent:
+
+```json
+{
+  "model": "User",
+  "filters": { "name": "Alice Jones" },
+  "steps": [
+    { "dir": "out", "link": "AUTHORED", "model": "Post", "edge_alias": "a", "end_alias": "p" }
+  ],
+  "columns": [
+    { "var": "p", "field": "title" },
+    { "var": "a", "field": "year", "name": "year" }
+  ],
+  "order": [{ "column": "year", "direction": "desc" }]
+}
+```
+
+```json
+{
+  "columns": [
+    { "name": "p.title", "kind": "value", "type": "string" },
+    { "name": "year", "kind": "value", "type": "int" }
+  ],
+  "rows": [["Graph Notes", 2026]]
+}
+```
+
+`grm_select` is the typed `select` request of ADR 0017. Its arguments are
+data: it takes no query text, and in gRPC mode the service is sent the typed
+request. A column is a whole node or edge (`{"var": "p"}`) or one field of it,
+at a named position: `root`, `edge<n>`, `end<n>`, `edge` and `end` for the
+last step, or an alias. There is one row per matched path unless `distinct`
+is set, and a field a record does not hold is `null`. A select may match a
+bounded number of paths and fails, with no rows, if it would match more.
+`grm_tool_help` for `grm_select` lists every argument. It works in local and
+gRPC modes and is available in read-only mode.
 
 Run a CLI-compatible traversal query:
 
