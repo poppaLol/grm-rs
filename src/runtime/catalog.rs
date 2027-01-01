@@ -268,7 +268,7 @@ impl RuntimeRelModel {
         for key in raw_values.keys() {
             if self.field(key).is_none() {
                 return Err(GrmError::Constraint(format!(
-                    "unknown field '{}' for relationship model '{}'",
+                    "unknown field '{}' for link '{}'",
                     key, self.name
                 )));
             }
@@ -309,7 +309,7 @@ impl RuntimeRelModel {
         &self,
         values: &BTreeMap<String, Value>,
     ) -> Result<BTreeMap<String, Value>> {
-        validate_props_for_fields("relationship model", &self.name, &self.fields, values)
+        validate_props_for_fields("link", &self.name, &self.fields, values)
     }
 }
 
