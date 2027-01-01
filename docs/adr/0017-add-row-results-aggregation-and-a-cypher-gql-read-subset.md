@@ -2,7 +2,8 @@
 
 Status: Proposed (draft for the owner's review)
 
-Date: 2026-12-27, revised 2026-12-28 and 2026-12-30 as step 1 was built
+Date: 2026-12-27, revised 2026-12-28 and 2026-12-30 as step 1 was built, and
+2027-01-01 as it reached the other surfaces
 
 ## Context
 
@@ -136,6 +137,19 @@ How step 1 behaves:
   where it sorts.
 - **Nulls sort last ascending and first descending.** That is what a find
   already does for records that lack the order field, and what Cypher does.
+- **On every surface it is the typed request that runs.** MCP, Python and the
+  gateway take a select as structured arguments and nothing else: the request
+  as data, with its filters written as the filter maps a find takes on those
+  surfaces. They are used by programs and agents, which build a request and
+  do not type one, so they take no command line and no query text. The CLI,
+  where a person types, also takes a `select` command line, in the position
+  `node.find` command text has: it is read into the typed request where it
+  is typed, by the shared core, and its values are typed from the schema
+  there. No surface sends text to the service. A
+  select accepts typed values only, locally and on the service alike, so a
+  surface types a value it holds as text before the request runs; a string
+  compared with a field of another kind can therefore be refused only
+  through the typed request itself.
 
 Rules that hold across the steps:
 
@@ -323,10 +337,11 @@ Negative:
    last piece and the only one that adds an interpreter. It can be decided
    again once the typed steps are in use: if agents and people manage well
    with typed calls and `node.find`, it need not be built.
-3. **What do the other surfaces call it?** The typed request is `select`. The
-   CLI command, the MCP tool and the Python method still need names, and
-   `grm_query` and `execute_query` are already taken by older meanings.
-   Proposed: `select` everywhere, decided before those surfaces ship.
+3. **What do the other surfaces call it?** Settled: `select` everywhere. The
+   CLI command is `select`, the MCP tool is `grm_select`, the Python method is
+   `select` on `Session` and `ServiceSession`, and the gateway endpoint is
+   `POST /api/workspaces/<ws>/select`. `grm_query` and `execute_query` keep
+   their older meanings.
 4. **How is "means the same as Cypher" checked?** The conformance corpus
    checks GRM against its own evaluator. Whether the openCypher test suite can
    be used for the accepted subset has not been looked at.
@@ -341,4 +356,5 @@ Negative:
 
 Settled since the first draft: how a query's work is bounded (section 2),
 the name of the typed request (section 2), whether a step waits for Neo4j
-(section 6), and how nulls are ordered (section 2).
+(section 6), how nulls are ordered (section 2), and what the other surfaces
+call a select (question 3).
