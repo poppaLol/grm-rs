@@ -27,8 +27,7 @@ where.
   `RuntimeRequest.select` inside `ExecuteWorkspace`, and
   `GrpcWorkspaceClient::select` sends it and returns typed rows. It needs the
   permissions a find over the same models needs, and is audited as that read.
-  It is not yet available from the Flight Deck gateway, and the Neo4j backend
-  refuses it as not supported.
+  The Neo4j backend refuses it as not supported.
 - **`select` in the CLI.** `select [<alias>=]<RootModel> ... return=...`
   prints the rows of a select as a table, or as one JSON object per row with
   `format=jsonl`, in a local session and in service mode alike. The command
@@ -49,6 +48,13 @@ where.
   node or edge in a row is the dict a find returns. Both sessions report the
   `select` capability, and the package ships the types (`SelectStep`,
   `SelectColumn`, `SelectOrder`, `SelectResult`).
+- **Flight Deck gateway: a select endpoint.** `POST
+  /api/workspaces/<ws>/select` takes the typed select as structured arguments
+  (`{"select": {...}}`) and returns `columns` and `rows`. It takes no command
+  line and no query text; a body that carries either is a 400. It is
+  read-only, returns at most 5,000 rows unless told otherwise and never more
+  than 25,000, and says when there are more. A select over the service's bound
+  on matched paths is a 422 with the engine's message and no rows. No view of the Flight Deck uses it yet.
 - The protobuf contract gains the select messages and one new arm in each of
   `RuntimeRequest` and `RuntimeResponse` (number 22). Nothing existing is
   renumbered or changed, so older clients keep working. A service older than

@@ -1026,6 +1026,21 @@ gateway having been asked again and the Refresh button being enabled again.
 - The focus view is fed by a read-only gateway endpoint that walks outwards
   from one record through typed edge.find and node.find requests, bounded by
   depth and a record cap.
+- The gateway has a read-only select endpoint, `POST
+  /api/workspaces/<workspace>/select`, for rows of several columns (the typed
+  `select` request of ADR 0017). No view of the app calls it yet. Its body is
+  `{"select": {...}}`, the typed select as structured arguments
+  (`grm_rs::SelectArguments`: `model`, `filters`, `steps`, `columns`, `order`,
+  `distinct`, `limit`, `offset`), with an optional `limit` beside it. It takes
+  no command line and no query text: a body with `command`, `query` or any
+  other key is a 400. The gateway sends the service the typed request. The answer has `columns` (name, kind and model or
+  type), `rows` (lists of cells: a value, a whole node or edge with a `kind`,
+  or `null`), `rowLimit`, `offset`, `truncated` and `partialReason`. It returns
+  at most 5,000 rows unless the select or the body's `limit` says otherwise,
+  and never more than 25,000. A select that the service refuses is a 400 with
+  the engine's message. A select that would match more paths than the service
+  allows is a 422 with the engine's message and no rows: part of a result is
+  never returned as the result.
 - The graph filter is a client-side delimiter over a bounded snapshot, not a
   public GRM query language. The Data command bar is a read-only text adapter
   over typed GRM requests.

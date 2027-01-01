@@ -14,9 +14,10 @@ use axum::{
 };
 use grm_rs::{
     EdgeFindRequest, ExplainRequest, NodeFindRequest, ProfileRequest, QueryRequest, QueryTerm,
-    RuntimeField, RuntimeSchemaListResponse, RuntimeValueType, StoredNode, StoredRel,
-    TraversalDirection, TraversalReturn, TraversalStepRequest,
-    runtime::{SessionCommand, parse_command_line},
+    RuntimeField, RuntimeSchemaListResponse, RuntimeValueType, SchemaModels, SelectArguments,
+    SelectCell, SelectColumnInfo, SelectRequest, StoredNode, StoredRel, TraversalDirection,
+    TraversalReturn, TraversalStepRequest,
+    runtime::{SessionCommand, parse_command_line, unknown_model_error},
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
@@ -31,6 +32,12 @@ const DEFAULT_MODEL_LIMIT: usize = 5_000;
 // cap high enough for real workspace browsing while avoiding accidental 100k
 // row graph renders through the local UI gateway.
 const MAX_MODEL_LIMIT: usize = 25_000;
+// The rows a select returns to the browser: the same defaults and cap as the
+// records of one model. The paths a select may match are bounded by the
+// service, not here.
+const DEFAULT_SELECT_ROW_LIMIT: usize = DEFAULT_MODEL_LIMIT;
+const MAX_SELECT_ROW_LIMIT: usize = MAX_MODEL_LIMIT;
+const MAX_QUERY_OFFSET: usize = 100_000;
 // A focus fetch walks outwards from one record. Both bounds are fixed here, not
 // by the caller: the walk makes service calls per record it expands, so depth
 // and the record cap are what keep one request small.
@@ -311,6 +318,34 @@ struct FlightDeckQueryRequest {
     limit: Option<usize>,
 }
 
+/// A select the gateway will run: the typed request, with its row limit
+/// already bounded.
+#[derive(Debug, Clone)]
+struct BoundedSelect {
+    request: SelectRequest,
+    row_limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlightDeckSelectResponse {
+    workspace: String,
+    query_shape: &'static str,
+    /// Each column's `name`, its `kind` (`node`, `edge` or `value`) and the
+    /// `model` or `type` it holds.
+    columns: Vec<Value>,
+    /// One list of cells per row, in column order. A value is the value as
+    /// it stands inside a record, a whole node or edge is the record as the
+    /// other endpoints return it with a `kind`, and a field the record does
+    /// not hold is `null`.
+    rows: Vec<Vec<Value>>,
+    row_limit: usize,
+    offset: usize,
+    /// Whether the select has more rows than `row_limit`.
+    truncated: bool,
+    partial_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FlightDeckQueryResponse {
@@ -490,6 +525,27 @@ async fn query_command(
             // only what the command and the schema say.
             QueryLoadError::FilterValue(message) => (StatusCode::BAD_REQUEST, message),
             error => redacted_gateway_error("query", &error),
+        })
+}
+
+async fn select_rows(
+    State(state): State<AppState>,
+    Path(workspace): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<FlightDeckSelectResponse>, (StatusCode, String)> {
+    let select = bounded_select(body).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+
+    load_select(state.grpc_endpoint.to_string(), workspace, select)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            // The select is at fault, not the service, and the message holds
+            // only what the select and the schema say.
+            SelectLoadError::Refused(message) => (StatusCode::BAD_REQUEST, message),
+            // A bound on the select's work was reached. The message names the
+            // bound and how to narrow the select, and there are no rows.
+            SelectLoadError::OverBound(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
+            error => redacted_gateway_error("select", &error),
         })
 }
 
@@ -772,6 +828,186 @@ async fn load_query_command(
             })
         }
     }
+}
+
+async fn load_select(
+    endpoint: impl Into<String>,
+    workspace: impl Into<String>,
+    select: BoundedSelect,
+) -> Result<FlightDeckSelectResponse, SelectLoadError> {
+    let endpoint = endpoint.into();
+    let workspace = workspace.into();
+    let tls = GrpcClientTlsOptions::from_env().map_err(GrpcWorkspaceClientError::TlsConfig)?;
+    let mut client = GrpcWorkspaceClient::connect_with_format_and_tls(
+        endpoint,
+        workspace.clone(),
+        GrpcWorkspaceMode::Open,
+        DurabilityFormat::Binary,
+        tls,
+    )
+    .await?;
+
+    match collect_select(&mut client, workspace, select).await {
+        Ok(response) => {
+            client.close().await.map_err(SelectLoadError::Close)?;
+            Ok(response)
+        }
+        Err(SelectLoadError::Select { primary, .. }) => {
+            let close_error = client.close().await.err().map(|error| error.to_string());
+            Err(SelectLoadError::Select {
+                primary,
+                close_error,
+            })
+        }
+        Err(refusal) => {
+            // The select itself was refused; that is the answer.
+            let _ = client.close().await;
+            Err(refusal)
+        }
+    }
+}
+
+/// Runs one select. A filter value given as a plain string is typed from the
+/// schema first: the service accepts typed values only, and it is sent the
+/// typed request and nothing else.
+async fn collect_select(
+    client: &mut GrpcWorkspaceClient,
+    workspace: String,
+    select: BoundedSelect,
+) -> Result<FlightDeckSelectResponse, SelectLoadError> {
+    let BoundedSelect {
+        mut request,
+        row_limit,
+    } = select;
+    let schema = client.schema_list().await?;
+    if schema.node_model(&request.model).is_none() {
+        return Err(SelectLoadError::Refused(
+            unknown_model_error(&request.model).to_string(),
+        ));
+    }
+    request
+        .type_text_filters(&schema)
+        .map_err(|error| SelectLoadError::Refused(error.to_string()))?;
+
+    // Ask for one row more than will be shown, to say whether there are more.
+    let offset = request.offset.unwrap_or(0);
+    request.limit = Some(row_limit + 1);
+    let mut found = client.select(request).await.map_err(select_failure)?;
+    let truncated = found.rows.len() > row_limit;
+    found.rows.truncate(row_limit);
+
+    let columns = found
+        .columns
+        .iter()
+        .map(SelectColumnInfo::to_plain_json)
+        .collect();
+    let rows = found
+        .rows
+        .into_iter()
+        .map(|row| row.into_iter().map(flight_deck_cell).collect())
+        .collect();
+    let partial_reason = truncated.then(|| {
+        format!(
+            "the select has more rows than the row limit of {row_limit}; the first {row_limit} \
+             from offset {offset} are returned"
+        )
+    });
+    Ok(FlightDeckSelectResponse {
+        workspace,
+        query_shape: "select",
+        columns,
+        rows,
+        row_limit,
+        offset,
+        truncated,
+        partial_reason,
+    })
+}
+
+/// What the service said to a select, as the gateway reports it. A select
+/// the engine refuses (`INVALID_ARGUMENT`) and a select over a bound on its
+/// work (`RESOURCE_EXHAUSTED`) are the caller's to fix, and the engine's
+/// message says how; it holds only names and values from the select and the
+/// schema. Anything else is an upstream failure and is not passed on.
+fn select_failure(error: GrpcWorkspaceClientError) -> SelectLoadError {
+    if let GrpcWorkspaceClientError::Status(status) = &error {
+        match status.code() {
+            tonic::Code::InvalidArgument => {
+                return SelectLoadError::Refused(status.message().to_string());
+            }
+            tonic::Code::ResourceExhausted => {
+                return SelectLoadError::OverBound(status.message().to_string());
+            }
+            _ => {}
+        }
+    }
+    error.into()
+}
+
+/// One cell of a select for the browser. A whole node or edge is the record
+/// as the snapshot and query endpoints return it, with a `kind` beside it.
+fn flight_deck_cell(cell: SelectCell) -> Value {
+    fn with_kind(record: impl Serialize, kind: &str) -> Value {
+        let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+        if let Value::Object(fields) = &mut value {
+            fields.insert("kind".into(), Value::String(kind.into()));
+        }
+        value
+    }
+    match cell {
+        SelectCell::Node(node) => with_kind(flight_deck_node(node), "node"),
+        SelectCell::Edge(edge) => with_kind(flight_deck_edge(edge), "edge"),
+        SelectCell::Value(value) => value,
+        SelectCell::Null => Value::Null,
+    }
+}
+
+/// What the select endpoint says to a body it does not take.
+const SELECT_BODY_USAGE: &str = "the select endpoint takes the typed select as structured \
+     arguments: {\"select\": {...}}, with an optional \"limit\". It takes no command line and \
+     no query text";
+
+/// The typed select a request body writes, with its rows bounded: at most
+/// `MAX_SELECT_ROW_LIMIT`, and `DEFAULT_SELECT_ROW_LIMIT` when neither the
+/// select nor the body gives a limit.
+///
+/// The body is `{"select": <grm_rs::SelectArguments>}` with an optional
+/// `limit`, and nothing else. The endpoint is for programs, which build the
+/// request as data, so it takes no command line and no query text: a body
+/// with any other key (`command`, `query`, ...) is refused by name.
+fn bounded_select(body: Value) -> Result<BoundedSelect, String> {
+    let Value::Object(mut body) = body else {
+        return Err(SELECT_BODY_USAGE.into());
+    };
+    if let Some(key) = body
+        .keys()
+        .find(|key| !matches!(key.as_str(), "select" | "limit"))
+    {
+        return Err(format!("unexpected \"{key}\": {SELECT_BODY_USAGE}"));
+    }
+    let Some(arguments) = body.remove("select") else {
+        return Err(SELECT_BODY_USAGE.into());
+    };
+    let body_limit = match body.remove("limit") {
+        None | Some(Value::Null) => None,
+        Some(limit) => Some(
+            limit
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .ok_or("\"limit\" must be a non-negative integer")?,
+        ),
+    };
+    let mut request = SelectArguments::from_json(arguments)
+        .and_then(SelectArguments::into_request)
+        .map_err(|error| error.to_string())?;
+    let row_limit = request
+        .limit
+        .or(body_limit)
+        .unwrap_or(DEFAULT_SELECT_ROW_LIMIT)
+        .min(MAX_SELECT_ROW_LIMIT);
+    request.limit = Some(row_limit);
+    request.offset = request.offset.map(|offset| offset.min(MAX_QUERY_OFFSET));
+    Ok(BoundedSelect { request, row_limit })
 }
 
 async fn load_focus(
@@ -1729,7 +1965,7 @@ fn bounded_node_find_request(
         .map_err(|error| error.to_string())?;
     request.limit = Some(request.limit.unwrap_or(default_limit).min(MAX_MODEL_LIMIT));
     if let Some(offset) = request.offset {
-        request.offset = Some(offset.min(100_000));
+        request.offset = Some(offset.min(MAX_QUERY_OFFSET));
     }
     Ok(request)
 }
@@ -1747,7 +1983,7 @@ fn bounded_edge_find_request(
         .map_err(|error| error.to_string())?;
     request.limit = Some(request.limit.unwrap_or(default_limit).min(MAX_MODEL_LIMIT));
     if let Some(offset) = request.offset {
-        request.offset = Some(offset.min(100_000));
+        request.offset = Some(offset.min(MAX_QUERY_OFFSET));
     }
     Ok(request)
 }
@@ -2392,6 +2628,53 @@ enum QueryLoadError {
 }
 
 #[derive(Debug)]
+enum SelectLoadError {
+    Select {
+        primary: GrpcWorkspaceClientError,
+        close_error: Option<String>,
+    },
+    Close(GrpcWorkspaceClientError),
+    /// The select is wrong: a value that does not fit its field, a name the
+    /// select does not define, a model the workspace does not have.
+    Refused(String),
+    /// The select reached a bound on its work. No rows are returned.
+    OverBound(String),
+}
+
+impl fmt::Display for SelectLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Select {
+                primary,
+                close_error,
+            } => {
+                write!(f, "{primary}")?;
+                if let Some(close_error) = close_error {
+                    write!(
+                        f,
+                        "; additionally failed to close workspace handle after select error: {close_error}"
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Close(error) => write!(f, "failed to close workspace handle: {error}"),
+            Self::Refused(message) | Self::OverBound(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for SelectLoadError {}
+
+impl From<GrpcWorkspaceClientError> for SelectLoadError {
+    fn from(error: GrpcWorkspaceClientError) -> Self {
+        Self::Select {
+            primary: error,
+            close_error: None,
+        }
+    }
+}
+
+#[derive(Debug)]
 enum FocusLoadError {
     Focus {
         primary: GrpcWorkspaceClientError,
@@ -2576,6 +2859,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(visual_projection),
         )
         .route("/api/workspaces/:workspace/query", post(query_command))
+        .route("/api/workspaces/:workspace/select", post(select_rows))
         .route("/api/workspaces/:workspace/focus", get(focus))
         .with_state(AppState {
             grpc_endpoint: grpc_endpoint.into(),
@@ -3016,5 +3300,87 @@ mod tests {
         .expect_err("return=edge should be deferred");
 
         assert!(error.contains("return=edge"));
+    }
+
+    #[test]
+    fn a_select_is_read_into_a_typed_request_with_bounded_rows() {
+        let typed = super::bounded_select(serde_json::json!({
+            "select": {
+                "model": "WorkSlice",
+                "filters": {"status": "active"},
+                "columns": [{"var": "root", "field": "title"}],
+            },
+            "limit": 25,
+        }))
+        .expect("structured arguments should be read");
+        assert_eq!(typed.request.model, "WorkSlice");
+        assert_eq!(typed.request.predicates.len(), 1);
+        assert_eq!(typed.row_limit, 25);
+
+        // The select's own limit is kept, and its offset is capped.
+        let own = super::bounded_select(serde_json::json!({
+            "select": {
+                "model": "WorkSlice",
+                "columns": [{"var": "root"}],
+                "limit": 7,
+                "offset": 900_000,
+            },
+            "limit": 25,
+        }))
+        .expect("a select");
+        assert_eq!(own.row_limit, 7);
+        assert_eq!(own.request.offset, Some(super::MAX_QUERY_OFFSET));
+
+        for limit in [serde_json::Value::Null, serde_json::json!(99_999_999)] {
+            let select = super::bounded_select(serde_json::json!({
+                "select": {"model": "WorkSlice", "columns": [{"var": "root"}], "limit": limit},
+            }))
+            .expect("a select");
+            assert!(select.row_limit <= super::MAX_SELECT_ROW_LIMIT);
+            assert_eq!(select.request.limit, Some(select.row_limit));
+        }
+    }
+
+    #[test]
+    fn the_select_endpoint_takes_structured_arguments_and_no_text() {
+        let select = serde_json::json!({"model": "A", "columns": [{"var": "root"}]});
+        for (body, expected) in [
+            (serde_json::json!({}), "takes the typed select"),
+            (
+                serde_json::json!("select A return=root"),
+                "takes the typed select",
+            ),
+            (
+                serde_json::json!({"command": "select A return=root"}),
+                "unexpected \"command\"",
+            ),
+            (
+                serde_json::json!({"select": select, "command": "select A return=root"}),
+                "unexpected \"command\"",
+            ),
+            (
+                serde_json::json!({"select": select, "query": "MATCH (n) RETURN n"}),
+                "unexpected \"query\"",
+            ),
+            (
+                serde_json::json!({"select": "select A return=root"}),
+                "invalid select arguments",
+            ),
+            (
+                serde_json::json!({"select": {"model": "A", "cypher": "MATCH (n) RETURN n"}}),
+                "invalid select arguments",
+            ),
+            (
+                serde_json::json!({"select": select, "limit": "many"}),
+                "\"limit\" must be a non-negative integer",
+            ),
+        ] {
+            let error =
+                super::bounded_select(body.clone()).expect_err("the body should be refused");
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+        let no_text = super::bounded_select(serde_json::json!({"command": "select A"}))
+            .expect_err("a command line is refused");
+        assert!(no_text.contains("no command line"), "{no_text}");
     }
 }

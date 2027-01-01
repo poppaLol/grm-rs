@@ -351,6 +351,7 @@ fn the_other_surfaces_take_select_cases_from_one_list() {
     for listed in SELECT_SURFACES {
         assert!(surfaces.contains(listed), "'{listed}' is not a surface");
     }
+    let surface_count = surfaces.len();
     for surface in surfaces {
         let cases = select_cases_for_surface(&graph, surface);
         if select_on_surface(surface) {
@@ -359,15 +360,6 @@ fn the_other_surfaces_take_select_cases_from_one_list() {
             assert!(cases.is_empty(), "{surface}");
         }
     }
-    assert_eq!(
-        SELECT_SURFACES,
-        [
-            "grpc-service",
-            "cli-service",
-            "mcp-local",
-            "mcp-grpc",
-            "python-embedded",
-            "python-service"
-        ]
-    );
+    // Every surface can send a select now.
+    assert_eq!(SELECT_SURFACES.len(), surface_count);
 }
