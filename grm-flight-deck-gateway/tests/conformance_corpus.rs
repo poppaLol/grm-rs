@@ -1,8 +1,9 @@
 //! The query conformance corpus through the gateway's query endpoint, the
 //! one behind the Flight Deck query bar: every query is posted as command
 //! text to a gateway in front of a throwaway workspace service, and the rows
-//! it returns are compared with the reference evaluator's answer. See
-//! `grm-query-conformance`.
+//! it returns are compared with the reference evaluator's answer. The select
+//! corpus is posted to the select endpoint as the typed select in structured
+//! arguments. See `grm-query-conformance`.
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -10,12 +11,17 @@ use std::time::Duration;
 
 use grm_query_conformance::compare::judge;
 use grm_query_conformance::corpus::corpus;
+use grm_query_conformance::engine::returned_plain_json;
 use grm_query_conformance::evaluator::evaluate;
 use grm_query_conformance::graph::reference_graph;
 use grm_query_conformance::query::Ret;
+use grm_query_conformance::select::compare::judge_select;
+use grm_query_conformance::select::corpus::select_corpus;
+use grm_query_conformance::select::evaluator::evaluate_select;
 use grm_query_conformance::service::{ServiceHarness, WORKSPACE};
 use grm_query_conformance::surface::{
     NotExpressible, SurfaceRun, command_line, finish, judge_explain, judge_profile, keys_from_json,
+    select_arguments, select_cases_for_surface, select_retypes_a_string,
 };
 use serde_json::{Value, json};
 
@@ -76,10 +82,16 @@ impl Gateway {
 
     /// The gateway's answer to one command, or its status and message.
     async fn query(&self, command: &str) -> Result<Value, String> {
+        self.post("query", &json!({"command": command})).await
+    }
+
+    /// The gateway's answer to one body posted to `endpoint`, or its status
+    /// and message.
+    async fn post(&self, endpoint: &str, body: &Value) -> Result<Value, String> {
         let response = self
             .client
-            .post(format!("{}/query", self.url))
-            .json(&json!({"command": command}))
+            .post(format!("{}/{endpoint}", self.url))
+            .json(body)
             .send()
             .await
             .map_err(|err| err.to_string())?;
@@ -179,4 +191,77 @@ async fn gateway_query_endpoint_matches_the_reference_evaluator() {
     drop(gateway);
     service.stop().await;
     finish([find, explain, profile]);
+}
+
+/// Every case of the select corpus through the gateway's select endpoint,
+/// as the typed select in structured arguments. The gateway sends the
+/// service the typed request.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_select_endpoint_matches_the_reference_evaluator() {
+    let graph = reference_graph();
+    let service = ServiceHarness::start(&graph).await;
+    let gateway = Arc::new(Gateway::start(&service.endpoint).await);
+
+    let cases = select_cases_for_surface(&graph, "flight-deck-gateway");
+    assert_eq!(
+        cases.len(),
+        select_corpus(&graph).len(),
+        "the gateway runs the whole select corpus"
+    );
+    let mut select = SurfaceRun::new("gateway-select");
+    let mut written = Vec::new();
+    for case in &cases {
+        let arguments = if select_retypes_a_string(&graph, &case.query) {
+            Err(NotExpressible::StringTypedFromSchema)
+        } else {
+            select_arguments(&case.query)
+        };
+        match arguments {
+            Ok(arguments) => written.push((case, json!({"select": arguments}))),
+            Err(why) => select.not_expressible(&case.id, &case.description, why),
+        }
+    }
+
+    let mut answers: Vec<Option<Result<Value, String>>> = vec![None; written.len()];
+    for (batch, bodies) in written.chunks(AT_ONCE).enumerate() {
+        let mut asked = tokio::task::JoinSet::new();
+        for (offset, (_, body)) in bodies.iter().enumerate() {
+            let gateway = Arc::clone(&gateway);
+            let body = body.clone();
+            asked.spawn(async move {
+                (
+                    batch * AT_ONCE + offset,
+                    gateway.post("select", &body).await,
+                )
+            });
+        }
+        while let Some(answer) = asked.join_next().await {
+            let (index, answer) = answer.expect("the selects were asked");
+            answers[index] = Some(answer);
+        }
+    }
+
+    for ((case, body), answer) in written.iter().zip(answers) {
+        let query = &case.query;
+        let returned = answer
+            .expect("every select was asked")
+            .and_then(|response| {
+                returned_plain_json(
+                    &graph,
+                    query,
+                    &response,
+                    &service.node_keys,
+                    &service.edge_keys,
+                )
+            });
+        select.record(
+            &case.id,
+            format!("POST select {body}"),
+            judge_select(query, &evaluate_select(&graph, query), &returned),
+        );
+    }
+
+    drop(gateway);
+    service.stop().await;
+    finish([select]);
 }

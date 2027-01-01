@@ -129,12 +129,14 @@ suites `python-embedded-select` and `python-service-select` in
 `expected/select_answers.json` and judges rows as `src/select/compare.rs`
 does.
 
-**The gateway does not run select cases yet**, because it cannot send a
-select. That is decided in one place: `SELECT_SURFACES` in `src/surface.rs`,
-the list of surfaces that can. Select cases are in their own corpus and their
-own answers file, which no other surface suite reads, so nothing needs a
-known-failure entry or a not-expressible entry meanwhile. When a surface gains
-select, add it to the list and have its suite run `select_cases_for_surface`.
+The gateway runs it through its select endpoint, which takes structured
+arguments only: the suite `gateway-select` in
+`grm-flight-deck-gateway/tests/conformance_corpus.rs`.
+
+Which surfaces run select cases is decided in one place: `SELECT_SURFACES` in
+`src/surface.rs`. Every surface is on it now. A surface added later that
+cannot send a select stays off the list, and its suites then run no select
+cases and need no known-failure or not-expressible entries for them.
 
 ## Add a case
 

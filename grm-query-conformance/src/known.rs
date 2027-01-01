@@ -23,7 +23,7 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 38] = [
+pub const SUITES: [(&str, &str); 39] = [
     ("conformance", ENGINE),
     ("select", ENGINE),
     ("select-pages", ENGINE),
@@ -46,6 +46,7 @@ pub const SUITES: [(&str, &str); 38] = [
     ("gateway", "flight-deck-gateway"),
     ("gateway-explain", "flight-deck-gateway"),
     ("gateway-profile", "flight-deck-gateway"),
+    ("gateway-select", "flight-deck-gateway"),
     ("mcp-local", "mcp-local"),
     ("mcp-local-explain", "mcp-local"),
     ("mcp-local-profile", "mcp-local"),

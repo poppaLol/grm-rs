@@ -13,6 +13,7 @@ grm-service-api = { path = "../grm-service-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tonic = "0.12"
 tower-http = { version = "0.5", features = ["cors"] }
 
 [dev-dependencies]
@@ -20,4 +21,3 @@ grm-query-conformance = { path = "../grm-query-conformance" }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tempfile = "3"
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic = "0.12"
