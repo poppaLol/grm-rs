@@ -3075,3 +3075,206 @@ async fn workspace_traversal_root_filters_match_the_flat_find() {
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Starts a workspace service over a local socket with `root` as its
+/// workspace directory.
+async fn serve_local_workspaces(
+    root: &std::path::Path,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = svc::GrpcWorkspaceService::with_local_workspace_root(
+        root,
+        svc::ServiceSecurityConfig::anonymous_local(),
+    )
+    .into_server();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    (addr, shutdown_tx, server)
+}
+
+fn directory_entries(root: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn opening_a_missing_workspace_answers_not_found_and_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (addr, shutdown_tx, server) = serve_local_workspaces(temp.path()).await;
+    let mut client = proto::grm_service_client::GrmServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    for format in [
+        proto::DurabilityFormat::Binary,
+        proto::DurabilityFormat::Json,
+    ] {
+        let error = client
+            .open_workspace(proto::WorkspaceOpenRequest {
+                snapshot: None,
+                workspace: Some(proto::WorkspaceRef {
+                    id: "never-created".into(),
+                }),
+                format: format as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(
+            error.message(),
+            "workspace 'never-created' does not exist; use create mode"
+        );
+        assert!(!error.message().contains(&temp.path().display().to_string()));
+    }
+    assert_eq!(directory_entries(temp.path()), Vec::<String>::new());
+
+    // A workspace file that is there but cannot be read is not "not found".
+    fs::write(temp.path().join("damaged.bin"), b"not a workspace").unwrap();
+    let error = client
+        .open_workspace(proto::WorkspaceOpenRequest {
+            snapshot: None,
+            workspace: Some(proto::WorkspaceRef {
+                id: "damaged".into(),
+            }),
+            format: proto::DurabilityFormat::Binary as i32,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    let Err(error) = svc::GrpcWorkspaceClient::connect(
+        format!("http://{addr}"),
+        "never-created",
+        svc::GrpcWorkspaceMode::Open,
+    )
+    .await
+    else {
+        panic!("opening a missing workspace must fail");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("workspace 'never-created' does not exist; use create mode"),
+        "{error}"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn workspace_client_create_or_open_writes_what_create_then_open_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (addr, shutdown_tx, server) = serve_local_workspaces(temp.path()).await;
+    let endpoint = format!("http://{addr}");
+    let define = || {
+        proto::runtime_request::Request::DefineNode(proto::DefineNodeRequest {
+            name: "User".into(),
+            id_field: "userId".into(),
+            fields: Vec::new(),
+        })
+    };
+    let create_node =
+        || proto::runtime_request::Request::CreateNode(node_create_proto::<0>("User", []));
+
+    // Today's way: create, then open.
+    let mut created = svc::GrpcWorkspaceClient::connect(
+        endpoint.clone(),
+        "ws-two-steps",
+        svc::GrpcWorkspaceMode::Create,
+    )
+    .await
+    .unwrap();
+    created.execute_proto(define()).await.unwrap();
+    created.close().await.unwrap();
+    let mut opened = svc::GrpcWorkspaceClient::connect(
+        endpoint.clone(),
+        "ws-two-steps",
+        svc::GrpcWorkspaceMode::Open,
+    )
+    .await
+    .unwrap();
+    opened.execute_proto(create_node()).await.unwrap();
+    opened.close().await.unwrap();
+
+    // The same through create-or-open, twice.
+    let mut first = svc::GrpcWorkspaceClient::connect_create_or_open_with_format_and_tls(
+        endpoint.clone(),
+        "ws-one-step",
+        svc::DurabilityFormat::Binary,
+        None,
+    )
+    .await
+    .unwrap();
+    first.execute_proto(define()).await.unwrap();
+    first.close().await.unwrap();
+    let mut second = svc::GrpcWorkspaceClient::connect_create_or_open_with_format_and_tls(
+        endpoint.clone(),
+        "ws-one-step",
+        svc::DurabilityFormat::Binary,
+        None,
+    )
+    .await
+    .unwrap();
+    // The second connect opened the workspace the first one created.
+    second.execute_proto(create_node()).await.unwrap();
+    let found = second
+        .execute_proto(proto::runtime_request::Request::FindNodes(
+            find_all_nodes_proto("User"),
+        ))
+        .await
+        .unwrap();
+    let Some(proto::runtime_response::Response::FindNodes(found)) =
+        found.response.and_then(|response| response.response)
+    else {
+        panic!("expected a FindNodes response");
+    };
+    assert_eq!(found.nodes.len(), 1);
+    second.close().await.unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    let two_steps: Vec<String> = directory_entries(temp.path())
+        .into_iter()
+        .filter(|name| name.starts_with("ws-two-steps"))
+        .collect();
+    let one_step: Vec<String> = directory_entries(temp.path())
+        .into_iter()
+        .filter(|name| name.starts_with("ws-one-step"))
+        .collect();
+    assert!(!two_steps.is_empty());
+    assert_eq!(
+        two_steps
+            .iter()
+            .map(|name| name.replace("ws-two-steps", "ws"))
+            .collect::<Vec<_>>(),
+        one_step
+            .iter()
+            .map(|name| name.replace("ws-one-step", "ws"))
+            .collect::<Vec<_>>(),
+    );
+    for (two, one) in two_steps.iter().zip(&one_step) {
+        assert_eq!(
+            fs::read(temp.path().join(two)).unwrap(),
+            fs::read(temp.path().join(one)).unwrap(),
+            "{two} and {one} differ"
+        );
+    }
+}

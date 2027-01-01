@@ -340,6 +340,10 @@ pub enum WorkspaceServiceError {
     WorkspaceAlreadyExists {
         workspace: WorkspaceRef,
     },
+    /// Open named a workspace that has no files in the workspace directory.
+    WorkspaceNotFound {
+        workspace: WorkspaceRef,
+    },
     UnknownWorkspaceHandle {
         handle: WorkspaceHandle,
     },
@@ -363,6 +367,13 @@ impl fmt::Display for WorkspaceServiceError {
                 write!(
                     f,
                     "workspace '{}' already exists; use open mode",
+                    workspace.id
+                )
+            }
+            Self::WorkspaceNotFound { workspace } => {
+                write!(
+                    f,
+                    "workspace '{}' does not exist; use create mode",
                     workspace.id
                 )
             }
@@ -396,6 +407,7 @@ impl Error for WorkspaceServiceError {
             | Self::WorkspaceSaveFailed(error)
             | Self::WorkspaceReloadFailed(error) => Some(error),
             Self::WorkspaceAlreadyExists { .. }
+            | Self::WorkspaceNotFound { .. }
             | Self::UnknownWorkspaceHandle { .. }
             | Self::UnknownSnapshotHandle { .. }
             | Self::UnsupportedWorkspaceOperation(_) => None,
@@ -540,31 +552,10 @@ impl GrpcWorkspaceClient {
         let mut client = proto::grm_service_client::GrmServiceClient::new(channel);
         let format = proto_durability_format_code(format);
         let handle = match mode {
-            GrpcWorkspaceMode::Create => client
-                .create_workspace(proto::WorkspaceCreateRequest {
-                    mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
-                    workspace: Some(workspace.clone()),
-                    format,
-                    format_version,
-                })
-                .await?
-                .into_inner()
-                .handle
-                .ok_or(GrpcWorkspaceClientError::MissingField(
-                    "WorkspaceCreateResponse.handle",
-                ))?,
-            GrpcWorkspaceMode::Open => client
-                .open_workspace(proto::WorkspaceOpenRequest {
-                    snapshot: None,
-                    workspace: Some(workspace.clone()),
-                    format,
-                })
-                .await?
-                .into_inner()
-                .handle
-                .ok_or(GrpcWorkspaceClientError::MissingField(
-                    "WorkspaceOpenResponse.handle",
-                ))?,
+            GrpcWorkspaceMode::Create => {
+                Self::create_handle(&mut client, &workspace, format, format_version).await?
+            }
+            GrpcWorkspaceMode::Open => Self::open_handle(&mut client, &workspace, format).await?,
         };
 
         Ok(Self {
@@ -573,6 +564,83 @@ impl GrpcWorkspaceClient {
             handle,
             client,
         })
+    }
+
+    /// Connect to the workspace, creating it if it does not exist yet.
+    ///
+    /// This is a create request followed, only when the service answers that
+    /// the workspace already exists, by an open request: the same two requests
+    /// a caller would send by hand, each checked by the service as usual. Any
+    /// other answer to the create, a refusal of permission included, is
+    /// returned as it is. A workspace is created at storage format version 0.
+    pub async fn connect_create_or_open_with_format_and_tls(
+        endpoint: impl Into<String>,
+        workspace_id: impl Into<String>,
+        format: DurabilityFormat,
+        tls: Option<GrpcClientTlsOptions>,
+    ) -> GrpcWorkspaceClientResult<Self> {
+        let endpoint = endpoint.into();
+        let workspace = proto::WorkspaceRef {
+            id: workspace_id.into(),
+        };
+        let channel = grpc_channel(endpoint.clone(), tls.as_ref()).await?;
+        let mut client = proto::grm_service_client::GrmServiceClient::new(channel);
+        let format = proto_durability_format_code(format);
+        let handle = match Self::create_handle(&mut client, &workspace, format, 0).await {
+            Err(GrpcWorkspaceClientError::Status(status))
+                if status.code() == tonic::Code::AlreadyExists =>
+            {
+                Self::open_handle(&mut client, &workspace, format).await?
+            }
+            created => created?,
+        };
+
+        Ok(Self {
+            endpoint,
+            workspace,
+            handle,
+            client,
+        })
+    }
+
+    async fn create_handle(
+        client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
+        workspace: &proto::WorkspaceRef,
+        format: i32,
+        format_version: u32,
+    ) -> GrpcWorkspaceClientResult<proto::WorkspaceHandle> {
+        client
+            .create_workspace(proto::WorkspaceCreateRequest {
+                mode: proto::WorkspaceCreateMode::LocalAutocommit as i32,
+                workspace: Some(workspace.clone()),
+                format,
+                format_version,
+            })
+            .await?
+            .into_inner()
+            .handle
+            .ok_or(GrpcWorkspaceClientError::MissingField(
+                "WorkspaceCreateResponse.handle",
+            ))
+    }
+
+    async fn open_handle(
+        client: &mut proto::grm_service_client::GrmServiceClient<Channel>,
+        workspace: &proto::WorkspaceRef,
+        format: i32,
+    ) -> GrpcWorkspaceClientResult<proto::WorkspaceHandle> {
+        client
+            .open_workspace(proto::WorkspaceOpenRequest {
+                snapshot: None,
+                workspace: Some(workspace.clone()),
+                format,
+            })
+            .await?
+            .into_inner()
+            .handle
+            .ok_or(GrpcWorkspaceClientError::MissingField(
+                "WorkspaceOpenResponse.handle",
+            ))
     }
 
     pub fn endpoint(&self) -> &str {
@@ -1170,6 +1238,14 @@ impl InProcessWorkspaceService {
                     return Ok(WorkspaceOpenResponse {
                         handle,
                         workspace: Some(workspace_ref),
+                    });
+                }
+                // Nothing of this workspace is on disk, in either format: it
+                // was never created. A workspace whose files are there but
+                // cannot be read is left to fail as it always has.
+                if !self.local_workspace_exists(&workspace_ref)? {
+                    return Err(WorkspaceServiceError::WorkspaceNotFound {
+                        workspace: workspace_ref,
                     });
                 }
                 let workspace = grm_rs::Workspace::open_autocommit(request.format.into(), path)?;
@@ -5714,7 +5790,8 @@ fn workspace_status(error: WorkspaceServiceError) -> Status {
         WorkspaceServiceError::WorkspaceAlreadyExists { .. } => {
             Status::already_exists(error.to_string())
         }
-        WorkspaceServiceError::UnknownWorkspaceHandle { .. }
+        WorkspaceServiceError::WorkspaceNotFound { .. }
+        | WorkspaceServiceError::UnknownWorkspaceHandle { .. }
         | WorkspaceServiceError::UnknownSnapshotHandle { .. } => {
             Status::not_found(error.to_string())
         }

@@ -68,7 +68,7 @@ IdType = Literal["int", "uuid"]
 TraversalDirection = Literal["out", "outgoing", "in", "incoming", "both"]
 TraversalReturn = Literal["root", "end", "edge", "rel"]
 BatchResponseMode = Literal["summary", "detailed"]
-ServiceWorkspaceMode = Literal["create", "open"]
+ServiceWorkspaceMode = Literal["create", "open", "create-or-open"]
 WorkspaceFormat = Literal["json", "binary", "bin"]
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from grm_rs import Edge, ServiceSession, WorkspaceGraphSession
+from grm_rs import Edge, GrmError, ServiceSession, WorkspaceGraphSession
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +42,67 @@ def wait_for_service(
             last_error = exc
             time.sleep(0.25)
     raise RuntimeError(f"service did not become ready: {last_error}")
+
+
+def check_create_or_open_and_missing_workspace(endpoint: str, root: Path) -> None:
+    # Opening a workspace that was never created says so, and writes nothing.
+    before = sorted(path.name for path in root.iterdir())
+    try:
+        ServiceSession(endpoint=endpoint, workspace_ref="python-never-created")
+    except GrmError as exc:
+        message = str(exc)
+        assert "NotFound" in message, message
+        assert (
+            "workspace 'python-never-created' does not exist; use create mode"
+            in message
+        ), message
+        assert str(root) not in message, message
+    else:
+        raise AssertionError("opening a missing workspace must fail")
+    assert sorted(path.name for path in root.iterdir()) == before
+
+    # create-or-open creates the workspace the first time and opens it after.
+    first = ServiceSession(
+        endpoint=endpoint,
+        workspace_ref="python-create-or-open",
+        mode="create-or-open",
+    )
+    first.model_create(
+        "Note", "noteId", [{"name": "text", "type": "string", "required": True}]
+    )
+    first.node_create("Note", {"text": "kept"})
+    second = ServiceSession(
+        endpoint=endpoint,
+        workspace_ref="python-create-or-open",
+        mode="create-or-open",
+    )
+    assert [note["props"]["text"] for note in second.node_find("Note")] == ["kept"]
+    assert (root / "python-create-or-open.bin").exists()
+
+    # It never chooses a storage format version: only create does.
+    try:
+        ServiceSession(
+            endpoint=endpoint,
+            workspace_ref="python-create-or-open-versioned",
+            mode="create-or-open",
+            format_version=1,
+        )
+    except TypeError as exc:
+        assert "format_version can only be set with mode='create'" in str(exc)
+    else:
+        raise AssertionError("create-or-open must refuse a format version")
+    assert not (root / "python-create-or-open-versioned.bin").exists()
+
+    try:
+        ServiceSession(
+            endpoint=endpoint,
+            workspace_ref="python-bad-mode",
+            mode="maybe",  # type: ignore[arg-type]
+        )
+    except TypeError as exc:
+        assert "expected 'create', 'create-or-open', or 'open'" in str(exc)
+    else:
+        raise AssertionError("an unknown mode must be refused")
 
 
 def main() -> None:
@@ -161,6 +222,8 @@ def main() -> None:
             )
             assert len(reopened.node_find("User", {"name": "Ada"})) == 1
             assert (root / "python-service-smoke.bin").exists()
+
+            check_create_or_open_and_missing_workspace(endpoint, root)
 
             # Creating at storage format version 1 runs the recorded migration
             # in the service before the workspace is served.

@@ -412,9 +412,15 @@ class ServiceSession(_SyncGraphAdapter):
     ) -> None:
         """Connect to a service workspace.
 
+        ``mode="open"`` (the default) needs the workspace to exist and
+        ``mode="create"`` needs it not to. ``mode="create-or-open"`` asks the
+        service to create the workspace and, only if the service answers that
+        it already exists, to open it; the service checks each of the two
+        requests as usual, so the caller needs permission to create.
+
         ``format_version=1`` with ``mode="create"`` creates a storage format
         version 1 workspace; the service runs the recorded format migration
-        before serving it.
+        before serving it. The other modes take only ``format_version=0``.
         """
         self._native = _NativeServiceSession(
             endpoint=endpoint,

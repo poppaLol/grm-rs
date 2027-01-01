@@ -261,6 +261,23 @@ reopened = ServiceSession(
 assert len(reopened.node_find("User", {"name": "Ada"})) == 1
 ```
 
+`mode` says what the workspace must be when the session connects:
+
+| `mode` | The workspace | Otherwise |
+| --- | --- | --- |
+| `"open"` (default) | must exist | `GrmError` with gRPC status `NotFound`: `workspace '<ref>' does not exist; use create mode` |
+| `"create"` | must not exist | `GrmError` with gRPC status `AlreadyExists`: `workspace '<ref>' already exists; use open mode` |
+| `"create-or-open"` | is created if it is missing, opened if it is there | |
+
+`"create-or-open"` suits a setup script that may run more than once. It sends
+the create request and, only when the service answers `AlreadyExists`, the open
+request, so it needs the permission to create a workspace even when the
+workspace already exists; any other answer to the create is raised as it is. It
+creates at storage format version 0 and refuses another `format_version`.
+
+A workspace whose files exist but cannot be read is not reported as
+`NotFound`: it keeps the error that names what went wrong.
+
 For a local TLS service, use an `https://` endpoint and either pass trust
 material explicitly:
 
