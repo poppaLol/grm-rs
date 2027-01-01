@@ -5,6 +5,11 @@
 //! the typed comparison a find uses, sort the paths, project each to a row,
 //! drop repeated rows when `distinct` is set, then offset, then limit. The
 //! paths matched are bounded by the session's `max_select_paths`.
+//!
+//! An aggregated select (one with `aggregates`) matches its paths the same
+//! way and under the same bound, then groups them: see [`aggregate`].
+
+mod aggregate;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +36,8 @@ use crate::runtime::{
 use crate::{
     GrmError, Result, RuntimeNodeModel, RuntimeRelModel, RuntimeValueType, StoredNode, StoredRel,
 };
+
+use aggregate::{AggregatePlan, GroupOrderBy, GroupOrderKey, aggregate_rows, resolve_aggregates};
 
 type TypedFilter = (String, CompareOp, Value);
 
@@ -206,6 +213,16 @@ struct SelectPlan {
     positions: Vec<Position>,
     columns: Vec<SelectColumnInfo>,
     order: Vec<OrderKey>,
+    /// `Some` for an aggregated select, whose `order` is then empty.
+    aggregation: Option<Aggregation>,
+}
+
+/// What an aggregated select does with its matched paths.
+struct Aggregation {
+    /// The grouping columns: the request's `columns`.
+    group_columns: Vec<ReturnColumn>,
+    aggregates: Vec<AggregatePlan>,
+    order: Vec<GroupOrderKey>,
 }
 
 impl SessionState {
@@ -229,8 +246,18 @@ impl SessionState {
         // Rows that are neither sorted nor made distinct come back in match
         // order, so the first `offset + limit` paths are all the answer
         // needs and matching may stop there.
+        //
+        // An aggregated select never stops early. Its limit counts groups,
+        // and every matched path must be read to produce a group's totals:
+        // stopping at `offset + limit` paths would return totals over part
+        // of the data. So an aggregate is bounded only by `max_select_paths`,
+        // and going over it fails the select like any other.
         let enough = match request.limit {
-            Some(limit) if request.order.is_empty() && !request.distinct => {
+            Some(limit)
+                if request.order.is_empty()
+                    && !request.distinct
+                    && request.aggregates.is_empty() =>
+            {
                 Some(request.offset.unwrap_or(0).saturating_add(limit))
             }
             _ => None,
@@ -254,6 +281,21 @@ impl SessionState {
                 return Err(too_many_paths(self.max_select_paths, step, &request));
             }
         };
+
+        if let Some(aggregation) = &plan.aggregation {
+            // `paths` is every matched path: the match above had no `enough`.
+            // Offset and limit apply to the groups, after they are sorted.
+            let rows = aggregate_rows(
+                &paths,
+                &aggregation.group_columns,
+                &aggregation.aggregates,
+                &aggregation.order,
+            )?;
+            return Ok(SelectResponse {
+                columns: plan.columns,
+                rows: apply_offset_limit(rows, request.offset, request.limit),
+            });
+        }
 
         if !plan.order.is_empty() {
             paths = sort_paths(paths, &plan.order)?;
@@ -418,9 +460,13 @@ impl SessionState {
             names.define_alias(&step.end_alias, 2 + 2 * index)?;
         }
 
-        let (return_columns, columns) = resolve_columns(&request.columns, &names, &positions)?;
+        let aggregated = !request.aggregates.is_empty();
+        let (return_columns, mut columns) =
+            resolve_columns(&request.columns, &names, &positions, aggregated)?;
+        let aggregates = resolve_aggregates(&request.aggregates, &names, &positions, &mut columns)?;
 
         let mut order = Vec::with_capacity(request.order.len());
+        let mut group_order = Vec::new();
         for term in &request.order {
             let value = match &term.by {
                 SelectOrderBy::Column(name) => {
@@ -434,6 +480,15 @@ impl SessionState {
                                 .join(", ")
                         )));
                     };
+                    if index >= return_columns.len() {
+                        // The column of an aggregate, which comes after the
+                        // grouping columns.
+                        group_order.push(GroupOrderKey {
+                            by: GroupOrderBy::Aggregate(index - return_columns.len()),
+                            direction: session_sort_direction(term.direction),
+                        });
+                        continue;
+                    }
                     if return_columns[index].value == ColumnValue::Entity {
                         return Err(GrmError::Constraint(format!(
                             "cannot order by column '{name}': it holds whole nodes or edges; \
@@ -452,28 +507,58 @@ impl SessionState {
                     }
                 }
             };
-            if request.distinct
+            // One rule for both: a row that stands for several paths can
+            // only be ordered by what all of those paths agree on, which is
+            // what the row's own cells fix.
+            if (request.distinct || aggregated)
                 && !return_columns.iter().any(|column| {
                     column.var == value.var
                         && (column.value == ColumnValue::Entity || column.value == value.value)
                 })
             {
-                return Err(GrmError::Constraint(
+                return Err(GrmError::Constraint(if aggregated {
+                    "an aggregated select can only be ordered by what its rows hold: a column \
+                     or an aggregate by its name, or a field of a node or edge it is grouped by"
+                        .into()
+                } else {
                     "a distinct select can only be ordered by what its rows hold: a column, or \
                      a field of a node or edge that is a column"
-                        .into(),
-                ));
+                        .into()
+                }));
             }
-            order.push(OrderKey {
-                value,
-                direction: session_sort_direction(term.direction),
-            });
+            let direction = session_sort_direction(term.direction);
+            if aggregated {
+                group_order.push(GroupOrderKey {
+                    by: GroupOrderBy::Grouped(value),
+                    direction,
+                });
+            } else {
+                order.push(OrderKey { value, direction });
+            }
         }
+
+        // The engine's row return needs a column. An aggregated select with
+        // no grouping columns has none to give it, so it is given the root's
+        // id, which nothing reads: the aggregates read the matched paths.
+        let matched_columns = if return_columns.is_empty() {
+            vec![ReturnColumn {
+                var: root_var,
+                value: ColumnValue::Id,
+                name: None,
+            }]
+        } else {
+            return_columns.clone()
+        };
+        let aggregation = aggregated.then_some(Aggregation {
+            group_columns: return_columns,
+            aggregates,
+            order: group_order,
+        });
 
         let graph_query = GraphQuery {
             matches,
             where_: vec![],
-            ret: Return::Row(return_columns),
+            ret: Return::Row(matched_columns),
             limit: None,
             offset: None,
         };
@@ -484,6 +569,7 @@ impl SessionState {
             positions,
             columns,
             order,
+            aggregation,
         })
     }
 }
@@ -497,7 +583,10 @@ fn too_many_paths(max: usize, step: usize, request: &SelectRequest) -> GrmError 
             request.steps[step - 1].end_model
         ),
     };
-    let stops_early = if request.order.is_empty() && !request.distinct {
+    let stops_early = if !request.aggregates.is_empty() {
+        "offset and limit do not reduce it, because an aggregate reads every matched path to \
+         produce its rows"
+    } else if request.order.is_empty() && !request.distinct {
         "set a limit, which lets a select with no order stop at the rows it returns"
     } else {
         "offset and limit do not reduce it, because every path is matched before the rows are \
@@ -515,8 +604,10 @@ fn resolve_columns(
     requested: &[SelectColumn],
     names: &Names,
     positions: &[Position],
+    aggregated: bool,
 ) -> Result<(Vec<ReturnColumn>, Vec<SelectColumnInfo>)> {
-    if requested.is_empty() {
+    // An aggregated select may have no columns: it is then one group.
+    if requested.is_empty() && !aggregated {
         return Err(GrmError::Constraint(
             "a select needs at least one column".into(),
         ));
@@ -622,17 +713,24 @@ impl SeenRows {
     /// Whether `row` equals none of `kept`. A first row is remembered as the
     /// next kept row, so the caller must push it onto `kept`.
     fn is_first(&mut self, row: &[SelectCell], kept: &[Vec<SelectCell>]) -> bool {
+        self.position(row, kept).is_none()
+    }
+
+    /// The index in `kept` of the row equal to `row`, or `None` when there
+    /// is none. The row is then remembered as the next kept row, so the
+    /// caller must push it onto `kept`.
+    fn position(&mut self, row: &[SelectCell], kept: &[Vec<SelectCell>]) -> Option<usize> {
         let mut hasher = self.hasher.build_hasher();
         row.len().hash(&mut hasher);
         for cell in row {
             hash_cell(cell, &self.hasher, &mut hasher);
         }
         let same_hash = self.by_hash.entry(hasher.finish()).or_default();
-        if same_hash.iter().any(|&index| kept[index] == row) {
-            return false;
+        if let Some(&index) = same_hash.iter().find(|&&index| kept[index] == row) {
+            return Some(index);
         }
         same_hash.push(kept.len());
-        true
+        None
     }
 }
 

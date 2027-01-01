@@ -102,6 +102,105 @@
 //! or edge is a column. Otherwise two paths that collapse into one row could
 //! disagree about where that row sorts.
 //!
+//! # Aggregation
+//!
+//! A select with at least one entry in [`SelectRequest::aggregates`] is
+//! aggregated (ADR 0017, step 2). Its `columns` say what the rows are
+//! grouped by, and each aggregate is computed over the matched paths of a
+//! group. A plain select, with no aggregates, is unchanged by any of this.
+//!
+//! **Groups.** Two paths are in the same group when their cells for
+//! `columns` are equal by the equality `distinct` uses: a node or an edge by
+//! id, a value by typed equality, and null equal to null, so the paths that
+//! lack a grouping field form one group of their own. With no `columns`
+//! there is one group, and the result is exactly one row, also when nothing
+//! matches. With `columns`, a select that matches nothing has no rows.
+//!
+//! **Result.** One row per group: the cells of `columns`, then one cell per
+//! aggregate, in the order written. Column names must be unique across both.
+//! `distinct` changes nothing, since no two groups hold the same cells.
+//!
+//! **Functions.** A missing value is skipped by every function.
+//!
+//! | Function | Reads | Returns | Over no values |
+//! | --- | --- | --- | --- |
+//! | `Count`, no `var` | the paths | `int`: how many | `0` |
+//! | `Count` | a field, or a whole node or edge | `int`: how many paths hold it | `0` |
+//! | `CountDistinct` | a field, or a whole node or edge | `int`: how many different ones | `0` |
+//! | `Sum` | an `int`, `float`, `decimal` or `duration` field | the field's type | the zero of the type |
+//! | `Min`, `Max` | a field of any type | the field's type | null |
+//! | `Avg` | an `int` or `float` field | `float` | null |
+//!
+//! An id, and the `from` and `to` of an edge, are `int` fields here as they
+//! are in a column. A function given a field of a type it does not take is
+//! refused before anything is matched, with an error that names the field
+//! and its type. Nothing is converted to make a request work: `Sum` and
+//! `Avg` do not read a `string` that looks like a number, and `Avg` does not
+//! take a `decimal` or a `duration`, because its `float` result would not be
+//! exact.
+//!
+//! **Typed values.** Every result is the same whatever order the paths were
+//! matched in.
+//!
+//! - An `int` sum is exact. A total outside the `int` range fails the select
+//!   with an error that names the aggregate; it is never wrapped or clamped,
+//!   and no rows are returned. Only the total is checked, so values that
+//!   pass out of the range and back again on the way are summed correctly.
+//! - A `decimal` sum is exact, to any number of digits, and is written in
+//!   canonical form.
+//! - A `duration` sum is exact, to the nanosecond. A running total that
+//!   leaves the range a duration can be written in fails the select.
+//! - A `float` sum adds the values in ascending order, starting from `0.0`,
+//!   so it does not depend on match order. It is never negative zero. A
+//!   total that is not finite fails the select. A stored `float` is always
+//!   finite, so there is no NaN to add.
+//! - `Avg` of an `int` field divides the exact total by the count, as
+//!   floats, so it cannot overflow. `Avg` of a `float` field is the `float`
+//!   sum divided by the count.
+//! - `Min` and `Max` use the order an `order` term uses, including for
+//!   `date`, `datetime`, `bytes`, `decimal` and `duration`. Negative zero is
+//!   below positive zero.
+//! - `CountDistinct` tells values apart as `distinct` does: `0.0` and `-0.0`
+//!   are one value.
+//!
+//! **Order.** An order term of an aggregated select must be fixed by the
+//! row: a column or an aggregate by its name, or a field of a position that
+//! is a grouping column, whole or as that field. Nulls sort last ascending
+//! and first descending. With no order, groups come back in the order their
+//! first path was matched, which a caller should not rely on.
+//!
+//! **Bounds.** `offset` and `limit` count the rows returned, which are
+//! groups. They never reduce the work: every matched path is read to
+//! produce the totals, so an aggregated select never stops early, with or
+//! without a limit. The paths it may match are bounded by
+//! `max_select_paths` exactly as a plain select's are, at every step and
+//! after filters, and an aggregated select that goes over the bound fails
+//! with [`GrmError::LimitExceeded`](crate::GrmError::LimitExceeded). A
+//! total over part of the data is never returned. Since a group needs at
+//! least one path, the bound also limits the rows and the values
+//! `CountDistinct` holds.
+//!
+//! ```
+//! use grm_rs::{SelectAggregate, SelectColumn, SelectRequest, SelectStep};
+//!
+//! // Minutes and sessions per project: the case from GitHub issue 154.
+//! let request = SelectRequest {
+//!     model: "WorkSession".into(),
+//!     steps: vec![
+//!         SelectStep::out("SESSION_WORKED_ON_PROJECT", "Project")
+//!             .edge_alias("w")
+//!             .end_alias("p"),
+//!     ],
+//!     columns: vec![SelectColumn::field("p", "name")],
+//!     aggregates: vec![
+//!         SelectAggregate::sum("w", "minutes").named("minutes"),
+//!         SelectAggregate::count_rows().named("sessions"),
+//!     ],
+//!     ..Default::default()
+//! };
+//! assert_eq!(request.aggregates[0].written(), "sum(w.minutes)");
+//! ```
+//!
 //! # Example
 //!
 //! The case from GitHub issue 153: the name of each project a work session
@@ -225,7 +324,9 @@ pub struct SelectRequest {
     /// the root alone.
     #[serde(default)]
     pub steps: Vec<SelectStep>,
-    /// The columns of each row, in order. At least one.
+    /// The columns of each row, in order. At least one, unless the select
+    /// has `aggregates`, when the columns are what the rows are grouped by
+    /// and there may be none.
     pub columns: Vec<SelectColumn>,
     /// How the rows are ordered. Earlier terms decide first.
     #[serde(default)]
@@ -240,6 +341,11 @@ pub struct SelectRequest {
     /// Skip this many rows.
     #[serde(default)]
     pub offset: Option<usize>,
+    /// The aggregates of each row, in order. Empty, as it is by default,
+    /// means a plain select of one row per matched path. With at least one,
+    /// the select is aggregated: see [Aggregation](self#aggregation).
+    #[serde(default)]
+    pub aggregates: Vec<SelectAggregate>,
 }
 
 /// One step of a select's traversal: follow an edge to a node.
@@ -360,6 +466,162 @@ impl SelectColumn {
             (None, Some(field)) => format!("{}.{field}", self.var),
             (None, None) => self.var.clone(),
         }
+    }
+}
+
+/// One aggregate of an aggregated select: a function over the matched paths
+/// of a group. See [Aggregation](self#aggregation) for what each function
+/// takes, what it returns and how it treats missing values.
+///
+/// With no `name`, the column is called what the request wrote: `count(*)`,
+/// `count(w)`, `count(distinct p.name)`, `sum(w.minutes)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectAggregate {
+    pub function: SelectAggregateFunction,
+    /// The position whose records or field the function reads, by default
+    /// name or alias. `None` is allowed only for `Count`, and counts the
+    /// matched paths.
+    #[serde(default)]
+    pub var: Option<String>,
+    /// The field the function reads. `None` means the whole node or edge,
+    /// which only `Count` and `CountDistinct` accept.
+    #[serde(default)]
+    pub field: Option<String>,
+    /// The column's name in the result.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// What an aggregate computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectAggregateFunction {
+    /// How many matched paths, or how many of them hold the value.
+    Count,
+    /// How many different values, by the equality `distinct` uses.
+    CountDistinct,
+    /// The total of an `int`, `float`, `decimal` or `duration` field.
+    Sum,
+    /// The least value, by the order an `order` term uses.
+    Min,
+    /// The greatest value, by the order an `order` term uses.
+    Max,
+    /// The mean of an `int` or `float` field, as a `float`.
+    Avg,
+}
+
+impl SelectAggregateFunction {
+    /// The function's name as it is written in a default column name and in
+    /// an error.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Count | Self::CountDistinct => "count",
+            Self::Sum => "sum",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Avg => "avg",
+        }
+    }
+}
+
+impl SelectAggregate {
+    /// `function` over one field of the node or edge at `var`.
+    pub fn of(
+        function: SelectAggregateFunction,
+        var: impl Into<String>,
+        field: impl Into<String>,
+    ) -> Self {
+        Self {
+            function,
+            var: Some(var.into()),
+            field: Some(field.into()),
+            name: None,
+        }
+    }
+
+    /// The number of matched paths in the group: Cypher's `count(*)`.
+    pub fn count_rows() -> Self {
+        Self {
+            function: SelectAggregateFunction::Count,
+            var: None,
+            field: None,
+            name: None,
+        }
+    }
+
+    /// The number of paths in the group whose record at `var` holds `field`.
+    pub fn count(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::Count, var, field)
+    }
+
+    /// The number of different values of `field` in the group.
+    pub fn count_distinct(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::CountDistinct, var, field)
+    }
+
+    /// The number of different nodes or edges at `var` in the group.
+    pub fn count_distinct_records(var: impl Into<String>) -> Self {
+        Self {
+            function: SelectAggregateFunction::CountDistinct,
+            var: Some(var.into()),
+            field: None,
+            name: None,
+        }
+    }
+
+    /// The total of `field` over the group.
+    pub fn sum(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::Sum, var, field)
+    }
+
+    /// The least value of `field` in the group.
+    pub fn min(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::Min, var, field)
+    }
+
+    /// The greatest value of `field` in the group.
+    pub fn max(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::Max, var, field)
+    }
+
+    /// The mean of `field` over the group.
+    pub fn avg(var: impl Into<String>, field: impl Into<String>) -> Self {
+        Self::of(SelectAggregateFunction::Avg, var, field)
+    }
+
+    /// Name the column in the result.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// What the aggregate reads, as the request wrote it: `*`, `w` or
+    /// `w.minutes`.
+    pub fn input_text(&self) -> String {
+        match (&self.var, &self.field) {
+            (None, _) => "*".to_string(),
+            (Some(var), None) => var.clone(),
+            (Some(var), Some(field)) => format!("{var}.{field}"),
+        }
+    }
+
+    /// The aggregate as the request wrote it, such as `sum(w.minutes)`. This
+    /// is the column's default name, and how an error refers to it.
+    pub fn written(&self) -> String {
+        let distinct = match self.function {
+            SelectAggregateFunction::CountDistinct => "distinct ",
+            _ => "",
+        };
+        format!(
+            "{}({distinct}{})",
+            self.function.keyword(),
+            self.input_text()
+        )
+    }
+
+    /// The column's name in the result: the one given, or the default.
+    pub fn output_name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.written())
     }
 }
 

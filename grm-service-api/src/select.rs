@@ -85,6 +85,7 @@ impl TryFrom<SelectRequest> for grm_rs::SelectRequest {
             distinct: request.distinct,
             limit: convert_u64_option_to_usize(request.limit, "limit")?,
             offset: convert_u64_option_to_usize(request.offset, "offset")?,
+            aggregates: Vec::new(),
         })
     }
 }
@@ -93,6 +94,13 @@ impl TryFrom<grm_rs::SelectRequest> for SelectRequest {
     type Error = grm_rs::GrmError;
 
     fn try_from(request: grm_rs::SelectRequest) -> grm_rs::Result<Self> {
+        // The protobuf contract has no aggregates yet. Refuse one here, so
+        // it is never sent as the plain select it would be read as.
+        if !request.aggregates.is_empty() {
+            return Err(grm_rs::GrmError::NotSupported(
+                "an aggregated select cannot be sent to a service yet",
+            ));
+        }
         Ok(Self {
             model: request.model,
             alias: request.alias,

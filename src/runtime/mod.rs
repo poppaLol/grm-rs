@@ -75,8 +75,8 @@ pub use parser::{
     KeyValueArg, QueryTerm, SessionCommand, parse_command_line, parse_query_terms_from_strs,
 };
 pub use select::{
-    SelectCell, SelectColumn, SelectColumnInfo, SelectColumnKind, SelectOrder, SelectOrderBy,
-    SelectRequest, SelectResponse, SelectStep,
+    SelectAggregate, SelectAggregateFunction, SelectCell, SelectColumn, SelectColumnInfo,
+    SelectColumnKind, SelectOrder, SelectOrderBy, SelectRequest, SelectResponse, SelectStep,
 };
 pub use select_surface::{
     SelectArguments, SelectColumnArguments, SelectOrderArguments, SelectStepArguments,

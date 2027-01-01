@@ -557,6 +557,164 @@ fn format_duration_nanos(nanos: i128) -> String {
     out
 }
 
+/// The nanoseconds of a canonical duration payload such as `PT1.5S`, or
+/// `None` when it is not one.
+pub(crate) fn duration_payload_nanos(raw: &str) -> Option<i128> {
+    parse_duration_nanos(raw).ok()
+}
+
+/// The canonical duration value of a number of nanoseconds.
+pub(crate) fn duration_value_from_nanos(nanos: i128) -> Value {
+    tagged(PrimitiveKind::Duration, format_duration_nanos(nanos))
+}
+
+/// An exact running total of decimals, for a `decimal` sum.
+///
+/// A decimal has no fixed number of digits, so the total is kept as digits
+/// and never as a float or a fixed-width integer: no value is rounded and
+/// none can overflow. Positive and negative values are totalled apart and
+/// the difference is taken at the end, so the result does not depend on the
+/// order the values arrive in.
+#[derive(Debug, Default)]
+pub(crate) struct DecimalTotal {
+    positive: DecimalMagnitude,
+    negative: DecimalMagnitude,
+}
+
+/// A non-negative decimal: the digits of `value * 10^scale`, least
+/// significant first.
+#[derive(Debug, Default, Clone)]
+struct DecimalMagnitude {
+    digits: Vec<u8>,
+    scale: usize,
+}
+
+impl DecimalMagnitude {
+    /// Keep the value and write it with at least `scale` fraction digits.
+    fn rescale(&mut self, scale: usize) {
+        if scale > self.scale {
+            let pad = scale - self.scale;
+            self.digits.splice(0..0, std::iter::repeat_n(0, pad));
+            self.scale = scale;
+        }
+    }
+
+    fn add(&mut self, int: &str, frac: &str) {
+        self.rescale(frac.len());
+        let pad = self.scale - frac.len();
+        let addend = std::iter::repeat_n(0u8, pad)
+            .chain(frac.bytes().rev().map(|digit| digit - b'0'))
+            .chain(int.bytes().rev().map(|digit| digit - b'0'));
+        let mut carry = 0u8;
+        let mut index = 0;
+        for digit in addend {
+            if index == self.digits.len() {
+                self.digits.push(0);
+            }
+            let sum = self.digits[index] + digit + carry;
+            self.digits[index] = sum % 10;
+            carry = sum / 10;
+            index += 1;
+        }
+        while carry > 0 {
+            if index == self.digits.len() {
+                self.digits.push(0);
+            }
+            let sum = self.digits[index] + carry;
+            self.digits[index] = sum % 10;
+            carry = sum / 10;
+            index += 1;
+        }
+    }
+
+    /// The digits without high zeros.
+    fn significant(&self) -> &[u8] {
+        let len = self
+            .digits
+            .iter()
+            .rposition(|digit| *digit != 0)
+            .map_or(0, |last| last + 1);
+        &self.digits[..len]
+    }
+
+    /// Compare two magnitudes of the same scale.
+    fn cmp_same_scale(&self, other: &Self) -> Ordering {
+        let (left, right) = (self.significant(), other.significant());
+        left.len()
+            .cmp(&right.len())
+            .then_with(|| left.iter().rev().cmp(right.iter().rev()))
+    }
+
+    /// `self - smaller`, for a `smaller` of the same scale that is no
+    /// greater than `self`.
+    fn minus(&self, smaller: &Self) -> Self {
+        let mut digits = self.digits.clone();
+        let mut borrow = 0u8;
+        for (index, digit) in digits.iter_mut().enumerate() {
+            let take = smaller.digits.get(index).copied().unwrap_or(0) + borrow;
+            if *digit >= take {
+                *digit -= take;
+                borrow = 0;
+            } else {
+                *digit = *digit + 10 - take;
+                borrow = 1;
+            }
+        }
+        Self {
+            digits,
+            scale: self.scale,
+        }
+    }
+
+    /// The canonical text: no leading zeros but one, and no trailing
+    /// fraction zeros. Zero is `0`.
+    fn text(&self) -> String {
+        let digit_at =
+            |index: usize| char::from(b'0' + self.digits.get(index).copied().unwrap_or(0));
+        let top = self.significant().len().max(self.scale + 1);
+        let int = (self.scale..top).rev().map(digit_at).collect::<String>();
+        let frac = (0..self.scale).rev().map(digit_at).collect::<String>();
+        let frac = frac.trim_end_matches('0');
+        if frac.is_empty() {
+            int
+        } else {
+            format!("{int}.{frac}")
+        }
+    }
+}
+
+impl DecimalTotal {
+    /// Add a canonical decimal payload such as `-12.5`. `None` when `raw`
+    /// is not a decimal, and the total is then unchanged.
+    pub(crate) fn add(&mut self, raw: &str) -> Option<()> {
+        let (negative, int, frac) = decimal_parts(raw)?;
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if int.is_empty() || !digits(int) || !digits(frac) || raw.matches('.').count() > 1 {
+            return None;
+        }
+        if negative {
+            self.negative.add(int, frac);
+        } else {
+            self.positive.add(int, frac);
+        }
+        Some(())
+    }
+
+    /// The total as a canonical decimal value. The total of nothing is `0`.
+    pub(crate) fn value(&self) -> Value {
+        let mut positive = self.positive.clone();
+        let mut negative = self.negative.clone();
+        positive.rescale(negative.scale);
+        negative.rescale(positive.scale);
+        let text = match positive.cmp_same_scale(&negative) {
+            Ordering::Equal => "0".to_string(),
+            Ordering::Greater => positive.minus(&negative).text(),
+            Ordering::Less => format!("-{}", negative.minus(&positive).text()),
+        };
+        tagged(PrimitiveKind::Decimal, text)
+    }
+}
+
 pub fn typed_json_object(kind: PrimitiveKind, value: impl Into<String>) -> Value {
     let mut object = Map::new();
     object.insert(TYPE_FIELD.into(), Value::String(kind.keyword().into()));
@@ -610,5 +768,87 @@ mod tests {
             compare_typed_value_order(&broken, &broken),
             Some(Ordering::Equal)
         );
+    }
+
+    fn decimal_total(values: &[&str]) -> String {
+        let mut total = DecimalTotal::default();
+        for value in values {
+            total.add(value).expect("a decimal");
+        }
+        let value = total.value();
+        let text = typed_value_payload(&value).unwrap().to_string();
+        // Whatever the total, it is a value the input checks would accept.
+        assert!(
+            validate_value_for_kind(PrimitiveKind::Decimal, &value),
+            "{text}"
+        );
+        text
+    }
+
+    #[test]
+    fn a_decimal_total_is_exact_and_canonical() {
+        assert_eq!(decimal_total(&[]), "0");
+        assert_eq!(decimal_total(&["0"]), "0");
+        assert_eq!(decimal_total(&["0.1", "0.2"]), "0.3");
+        assert_eq!(decimal_total(&["1.5", "1.5"]), "3");
+        assert_eq!(decimal_total(&["0.75", "0.5", "1"]), "2.25");
+        assert_eq!(decimal_total(&["999.999", "0.001"]), "1000");
+        assert_eq!(decimal_total(&["1.5", "-1.5"]), "0");
+        assert_eq!(decimal_total(&["-1.5", "1"]), "-0.5");
+        assert_eq!(decimal_total(&["1", "-1.5"]), "-0.5");
+        assert_eq!(decimal_total(&["-0.001", "-0.009"]), "-0.01");
+        assert_eq!(decimal_total(&["100", "-0.01"]), "99.99");
+        assert_eq!(decimal_total(&["0.001", "-100"]), "-99.999");
+        // Far past what an i128 or a float holds, and to the last digit.
+        assert_eq!(
+            decimal_total(&[
+                "123456789012345678901234567890123456789012345678901234567890.000000000000000000000000000001",
+                "0.000000000000000000000000000009",
+                "-23456789012345678901234567890123456789012345678901234567890",
+            ]),
+            "100000000000000000000000000000000000000000000000000000000000.00000000000000000000000000001"
+        );
+    }
+
+    #[test]
+    fn a_decimal_total_does_not_depend_on_the_order_of_its_values() {
+        let values = [
+            "12.345",
+            "-0.005",
+            "1000000",
+            "-999999.99",
+            "0.00001",
+            "-12.34",
+        ];
+        let expected = decimal_total(&values);
+        assert_eq!(expected, "0.01001");
+        let mut rotated = values.to_vec();
+        for _ in 0..values.len() {
+            rotated.rotate_left(1);
+            assert_eq!(decimal_total(&rotated), expected);
+            let reversed = rotated.iter().rev().copied().collect::<Vec<_>>();
+            assert_eq!(decimal_total(&reversed), expected);
+        }
+    }
+
+    #[test]
+    fn a_decimal_total_refuses_what_is_not_a_decimal_and_keeps_its_total() {
+        let mut total = DecimalTotal::default();
+        total.add("2.5").unwrap();
+        for bad in ["", "-", "abc", "1e3", "1.2.3", ".5", "1,5", "٣"] {
+            assert!(total.add(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(typed_value_payload(&total.value()), Some("2.5"));
+    }
+
+    #[test]
+    fn durations_go_to_nanoseconds_and_back() {
+        for text in ["PT0S", "PT1.5S", "-PT0.000000001S", "PT86400S"] {
+            let nanos = duration_payload_nanos(text).unwrap();
+            let value = duration_value_from_nanos(nanos);
+            assert_eq!(typed_value_payload(&value), Some(text));
+            assert!(validate_value_for_kind(PrimitiveKind::Duration, &value));
+        }
+        assert!(duration_payload_nanos("1.5").is_none());
     }
 }

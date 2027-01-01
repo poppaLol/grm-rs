@@ -506,6 +506,9 @@ impl SelectArguments {
                     }
                 })
                 .collect(),
+            // No surface writes an aggregate yet: the structured arguments and
+            // the command line describe plain columns only.
+            aggregates: Vec::new(),
             order,
             distinct: self.distinct,
             limit: usize_argument(self.limit, "limit")?,

@@ -200,6 +200,7 @@ pub fn select_request(query: &SelectQuery) -> SelectRequest {
         distinct: query.distinct,
         limit: query.limit,
         offset: query.offset,
+        aggregates: Vec::new(),
     }
 }
 
