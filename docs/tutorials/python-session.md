@@ -62,7 +62,10 @@ session = ServiceSession(
 
 The schema, CRUD, traversal, batch, explain, and profile methods follow the
 same Python surface where supported. Binary service persistence is the default.
-Use `mode="open"` to resume the workspace on a later run. The service owns
+Use `mode="open"` to resume the workspace on a later run, or
+`mode="create-or-open"` in a script that should work on the first run and on
+every later one. Opening a workspace that was never created fails with
+`NotFound: workspace '<ref>' does not exist; use create mode`. The service owns
 persistence, so local `Session` save/load/import/export methods do not apply to
 `ServiceSession`.
 

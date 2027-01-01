@@ -764,16 +764,33 @@ impl PyServiceSession {
             .enable_all()
             .build()
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        let client = runtime
-            .block_on(GrpcWorkspaceClient::connect_with_format_version_and_tls(
-                endpoint.to_string(),
-                workspace_ref.to_string(),
-                mode,
-                format.into(),
-                format_version,
-                tls,
-            ))
-            .map_err(service_err)?;
+        let client = match mode {
+            PyServiceMode::CreateOrOpen if format_version != 0 => {
+                return Err(PyTypeError::new_err(
+                    "format_version can only be set with mode='create'; \
+                     opening never changes a workspace's format",
+                ));
+            }
+            PyServiceMode::CreateOrOpen => runtime.block_on(
+                GrpcWorkspaceClient::connect_create_or_open_with_format_and_tls(
+                    endpoint.to_string(),
+                    workspace_ref.to_string(),
+                    format.into(),
+                    tls,
+                ),
+            ),
+            PyServiceMode::Only(mode) => {
+                runtime.block_on(GrpcWorkspaceClient::connect_with_format_version_and_tls(
+                    endpoint.to_string(),
+                    workspace_ref.to_string(),
+                    mode,
+                    format.into(),
+                    format_version,
+                    tls,
+                ))
+            }
+        }
+        .map_err(service_err)?;
         Ok(Self { runtime, client })
     }
 
@@ -1592,12 +1609,21 @@ impl From<PyServiceWorkspaceFormat> for grm_service_api::DurabilityFormat {
     }
 }
 
-fn parse_service_mode(raw: &str) -> PyResult<GrpcWorkspaceMode> {
+/// How a `ServiceSession` reaches its workspace: one request, or a create
+/// that falls back to an open when the workspace is already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PyServiceMode {
+    Only(GrpcWorkspaceMode),
+    CreateOrOpen,
+}
+
+fn parse_service_mode(raw: &str) -> PyResult<PyServiceMode> {
     match raw {
-        "create" => Ok(GrpcWorkspaceMode::Create),
-        "open" => Ok(GrpcWorkspaceMode::Open),
+        "create" => Ok(PyServiceMode::Only(GrpcWorkspaceMode::Create)),
+        "open" => Ok(PyServiceMode::Only(GrpcWorkspaceMode::Open)),
+        "create-or-open" | "create_or_open" => Ok(PyServiceMode::CreateOrOpen),
         other => Err(PyTypeError::new_err(format!(
-            "unsupported mode '{other}', expected 'create' or 'open'"
+            "unsupported mode '{other}', expected 'create', 'create-or-open', or 'open'"
         ))),
     }
 }

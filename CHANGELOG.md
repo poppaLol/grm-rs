@@ -34,9 +34,22 @@ where.
   renumbered or changed, so older clients keep working. A service older than
   this answers a select with `INVALID_ARGUMENT`; the Rust client reports that
   as not supported.
+- **Python: `ServiceSession(mode="create-or-open")`.** It creates the
+  workspace if it is missing and opens it if it is there, as `grm-mcp` already
+  could, so a setup script can run more than once. It is a create request
+  followed, only on `AlreadyExists`, by an open request; the service checks
+  each as before and nothing different is written to the workspace's files.
+  The Rust client has it as
+  `GrpcWorkspaceClient::connect_create_or_open_with_format_and_tls`.
 
 ### Changed
 
+- **Opening a workspace that does not exist answers `NOT_FOUND`.** The service
+  said `INVALID_ARGUMENT: cannot load from file: failed to read binary session
+  file`, which read as a damaged file. It now says `workspace '<ref>' does not
+  exist; use create mode`, for every client. A workspace whose files exist but
+  cannot be read keeps its earlier error. `WorkspaceServiceError` has a new
+  variant, `WorkspaceNotFound`; code that matches every variant needs an arm.
 - **A select is bounded by the paths it may match.** `offset` and `limit`
   bound the rows a select returns, but every path was matched, filtered and
   sorted first, so nothing bounded the work or the memory of a select over a
