@@ -1,5 +1,6 @@
 import { fixtureFocusSnapshot, fixtureSecurityAuditStatus, fixtureSecurityStatus, fixtureSnapshot, fixtureVisualProjection } from "./fixtures";
 import { focusFromSnapshot } from "./focusTree";
+import { overviewFromSnapshot } from "./workspaceSummary";
 import type {
   ConnectionSettings,
   FlightDeckFocusResponse,
@@ -8,6 +9,7 @@ import type {
   FlightDeckSecurityStatus,
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
+  FlightDeckWorkspaceOverview,
   FocusRequest,
   GraphFilter,
   JsonValue
@@ -40,6 +42,30 @@ export async function fetchVisualProjection(
   }
 
   return await response.json() as FlightDeckVisualProjection;
+}
+
+/**
+ * Fetches what the workspace holds without any of its records: the schema and the aggregate
+ * counts. This is the whole of what connecting asks about the graph.
+ */
+export async function fetchWorkspaceOverview(
+  settings: ConnectionSettings,
+  signal?: AbortSignal
+): Promise<FlightDeckWorkspaceOverview> {
+  if (settings.useFixtureData) {
+    return { ...overviewFromSnapshot(fixtureSnapshot), workspace: settings.workspace.trim() || fixtureSnapshot.workspace, source: "fixture" };
+  }
+
+  const encodedWorkspace = encodeURIComponent(settings.workspace.trim());
+  const baseUrl = settings.serviceBaseUrl.trim().replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/api/workspaces/${encodedWorkspace}/summary`, { signal });
+
+  if (!response.ok) {
+    throw new Error(`workspace summary request failed: HTTP ${response.status}`);
+  }
+
+  const overview = await response.json() as FlightDeckWorkspaceOverview;
+  return { ...overview, source: "service" };
 }
 
 export async function fetchSnapshot(

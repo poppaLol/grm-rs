@@ -193,6 +193,8 @@ test("a selected model offers itself, and a selected relationship model the mode
 test("the store keeps one schema focus, with a trail, and gives the selection back", () => {
   const store = createFlightDeckGraphStore();
   store.loadSnapshot(LIBRARY);
+  // The Schema view: the store opens on the Summary page.
+  store.selectWorkspacePanel("query");
   store.setGraphView("schema");
   store.selectGraphItem({ kind: "edge", id: "schema-edge:WROTE:0" });
   assert.equal(schemaFocusIsShown(store.getState()), false);

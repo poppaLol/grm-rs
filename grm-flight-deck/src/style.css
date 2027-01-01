@@ -2189,3 +2189,414 @@ button.focus-crumb:hover {
     overflow: visible;
   }
 }
+
+/* The Summary page: where a workspace opens. Written and counted, not drawn. */
+.summary-workspace {
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  overflow: hidden;
+}
+
+.summary-view {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  background: #0a0d0e;
+  container-type: inline-size;
+}
+
+.summary-body {
+  display: grid;
+  gap: 1rem;
+  max-width: 68rem;
+  margin-inline: auto;
+  padding: 1.25rem 1.15rem 2rem;
+}
+
+.summary-header {
+  display: flex;
+  gap: 1rem;
+  align-items: start;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.summary-header > div {
+  min-width: 0;
+}
+
+.summary-header h2 {
+  margin-bottom: 0.3rem;
+  font-size: 1.35rem;
+  overflow-wrap: anywhere;
+}
+
+.summary-meta {
+  margin-bottom: 0;
+  color: #98aaa9;
+  font-size: 0.82rem;
+}
+
+.summary-lead {
+  max-width: 54rem;
+  margin-bottom: 0;
+  color: #dbe4e6;
+  font-size: 0.98rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.summary-lead .spinner {
+  display: inline-block;
+  margin-right: 0.4rem;
+  vertical-align: -0.1rem;
+}
+
+.summary-totals {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin: 0;
+}
+
+.summary-totals > div,
+.summary-choice,
+.summary-section > .summary-table,
+.summary-section > .summary-none {
+  border: 1px solid #263139;
+  border-radius: 6px;
+  background: #10171a;
+}
+
+.summary-totals > div {
+  min-width: 0;
+  padding: 0.7rem 0.8rem;
+}
+
+.summary-totals dt {
+  color: #98aaa9;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.summary-totals dd {
+  margin: 0.2rem 0 0;
+  color: #effaff;
+  font-size: 1.5rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-section {
+  min-width: 0;
+}
+
+.summary-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.9rem;
+  align-items: baseline;
+  margin-bottom: 0.5rem;
+}
+
+.summary-section-heading h3 {
+  margin: 0;
+}
+
+.summary-section-note {
+  margin: 0;
+  color: #98aaa9;
+  font-size: 0.78rem;
+}
+
+.summary-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+
+.summary-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+  padding: 0.8rem;
+}
+
+.summary-choice.over-budget {
+  border-color: #7a6331;
+}
+
+.summary-choice.over-budget h4 {
+  color: #f0c46f;
+}
+
+.summary-choice h4 {
+  margin: 0;
+  color: #e8edf0;
+  font-size: 0.9rem;
+}
+
+.summary-choice p {
+  margin-bottom: 0;
+  color: #c3d0d0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.summary-choice input,
+.summary-choice select {
+  width: 100%;
+  min-width: 0;
+}
+
+.summary-choice button {
+  display: inline-flex;
+  gap: 0.45rem;
+  align-items: center;
+  justify-content: center;
+  /* The buttons line up along the bottom of the three choices. */
+  margin-top: auto;
+}
+
+.summary-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  overflow: hidden;
+  font-size: 0.85rem;
+}
+
+.summary-table th,
+.summary-table td {
+  padding: 0.5rem 0.8rem;
+  border-top: 1px solid #1c262b;
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+
+.summary-table thead th {
+  border-top: 0;
+  color: #98aaa9;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.summary-table tbody th {
+  color: #e8edf0;
+  font-weight: 700;
+}
+
+.summary-table .number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.summary-table tr.empty th,
+.summary-table tr.empty td {
+  color: #98aaa9;
+}
+
+.summary-model-name {
+  display: inline-flex;
+  gap: 0.45rem;
+  align-items: center;
+  min-width: 0;
+  /* break-word, not anywhere: a name breaks only when it cannot fit, and the table gives its
+     column the width of the longest name instead of squeezing names mid-word. */
+  overflow-wrap: break-word;
+}
+
+.summary-link-model {
+  font: 0.78rem ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.summary-table tbody th.summary-link-model {
+  font-weight: 400;
+}
+
+.summary-arrow {
+  flex: none;
+  color: #62c6f2;
+}
+
+.summary-empty,
+.summary-none {
+  color: #98aaa9;
+  font-style: italic;
+}
+
+.summary-section > .summary-none {
+  margin: 0;
+  padding: 0.8rem;
+  font-size: 0.85rem;
+}
+
+.summary-tag {
+  border: 1px solid #34444b;
+  border-radius: 999px;
+  padding: 0 0.4rem;
+  color: #98aaa9;
+  font-size: 0.7rem;
+}
+
+.summary-share {
+  width: 11rem;
+  white-space: nowrap;
+}
+
+.summary-bar {
+  display: inline-block;
+  width: 5.5rem;
+  height: 0.45rem;
+  margin-right: 0.5rem;
+  border-radius: 999px;
+  background: #1c262b;
+  vertical-align: middle;
+  overflow: hidden;
+}
+
+.summary-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #62c6f2;
+}
+
+.summary-share-figure {
+  color: #c3d0d0;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.summary-fields li {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: baseline;
+  border: 1px solid #263139;
+  border-radius: 4px;
+  padding: 0.05rem 0.4rem;
+  background: #0b1012;
+  font: 0.75rem ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.summary-fields li.id {
+  border-color: #2f87ad;
+}
+
+.summary-fields li.optional .summary-field-name {
+  color: #a9b8b7;
+}
+
+.summary-field-type {
+  color: #98aaa9;
+}
+
+/* A narrow page: the three choices and the four totals stack, and each table row becomes a
+   small block, so nothing on the page needs to scroll sideways. */
+@container (max-width: 760px) {
+  .summary-body {
+    padding: 1rem 0.75rem 1.5rem;
+  }
+
+  .summary-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .summary-choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .summary-table,
+  .summary-table tbody,
+  .summary-table tr {
+    display: block;
+  }
+
+  .summary-table thead {
+    display: none;
+  }
+
+  .summary-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.3rem 0.8rem;
+    padding: 0.6rem 0.8rem;
+    border-top: 1px solid #1c262b;
+  }
+
+  .summary-table tbody tr:first-child {
+    border-top: 0;
+  }
+
+  .summary-table tbody th,
+  .summary-table tbody td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .summary-models .summary-share {
+    display: none;
+  }
+
+  .summary-models .summary-fields-cell,
+  .summary-links .summary-link-model {
+    grid-column: 1 / -1;
+  }
+
+  /* From and To share the row's first line; the count sits at its end. */
+  .summary-links tbody tr {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .summary-links .summary-link-model {
+    grid-row: 2;
+  }
+}
+
+/* On a narrow page the whole page scrolls, as it does for the other tabs. */
+@media (max-width: 980px) {
+  .summary-workspace,
+  .summary-view {
+    overflow: visible;
+  }
+}
+
+/* Where the graph would be while the records are not loaded. */
+.records-pending {
+  display: grid;
+  place-items: center;
+  min-height: 12rem;
+}
+
+.records-pending-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: center;
+  max-width: 34rem;
+  padding: 1rem;
+  color: #c3d0d0;
+  font-size: 0.9rem;
+}
+
+.records-pending-body p {
+  margin: 0;
+}

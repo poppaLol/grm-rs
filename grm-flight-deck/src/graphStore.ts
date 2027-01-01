@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import { filterSnapshot } from "./api";
 import { schemaNodeId } from "./schemaFocus";
+import { formatCount, schemaOnlySnapshot } from "./workspaceSummary";
 import type {
   ConnectionProfile,
   ConnectionSettings,
@@ -10,6 +11,7 @@ import type {
   FlightDeckQueryResponse,
   FlightDeckSnapshot,
   FlightDeckVisualProjection,
+  FlightDeckWorkspaceOverview,
   FocusRequest,
   FocusState,
   GraphView,
@@ -56,6 +58,12 @@ export const DEFAULT_GRAPH_FILTER: GraphFilter = {
 
 export type ConnectionStatusKind = "idle" | "loading" | "connected" | "failed";
 
+/**
+ * Where the workspace's records are. Connecting loads the overview only; the records are
+ * loaded when a view that draws them is opened: "none" until then.
+ */
+export type RecordsStatusKind = "none" | "loading" | "ready" | "failed";
+
 interface PersistedStore {
   version: 1;
   selectedProfileId: string;
@@ -68,7 +76,14 @@ export interface FlightDeckGraphStoreState {
   draftProfileName: string;
   settings: ConnectionSettings;
   filter: GraphFilter;
+  /** The schema and the aggregate counts, loaded on connecting. The Summary page is built from it. */
+  overview: FlightDeckWorkspaceOverview | null;
+  /** The loaded records. Null until a view that draws records has been opened. */
   snapshot: FlightDeckSnapshot | null;
+  recordsStatus: RecordsStatusKind;
+  recordsError: string;
+  /** The schema as a snapshot: the loaded one, or before any records are loaded the overview's, with no records in it. */
+  schemaSnapshot: FlightDeckSnapshot | null;
   normalizedSnapshot: NormalizedGraphSnapshot | null;
   visibleSnapshot: FlightDeckSnapshot | null;
   visualProjection: FlightDeckVisualProjection | null;
@@ -116,6 +131,12 @@ export interface FlightDeckGraphStore {
   applyGraphFilter: (filter: GraphFilter) => void;
   clearGraphFilter: () => void;
   beginSnapshotLoad: (useFixtureData: boolean) => void;
+  /** Connects: the workspace's overview has arrived. Opens the Summary page, with no records loaded. */
+  loadOverview: (overview: FlightDeckWorkspaceOverview) => void;
+  /** Replaces the overview of the connected workspace, keeping the view and any loaded records. */
+  refreshOverview: (overview: FlightDeckWorkspaceOverview) => void;
+  beginRecordsLoad: () => void;
+  failRecordsLoad: (message: string) => void;
   loadSnapshot: (snapshot: FlightDeckSnapshot) => void;
   loadVisualProjection: (projection: FlightDeckVisualProjection | null) => void;
   markConnectionFailed: (message: string) => void;
@@ -153,7 +174,11 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     draftProfileName: initialProfile?.name ?? "",
     settings: initialProfile?.settings ?? EMPTY_CONNECTION_SETTINGS,
     filter: DEFAULT_GRAPH_FILTER,
+    overview: null,
     snapshot: null,
+    recordsStatus: "none",
+    recordsError: "",
+    schemaSnapshot: null,
     normalizedSnapshot: null,
     visibleSnapshot: null,
     visualProjection: null,
@@ -166,7 +191,8 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     statusDetail: "",
     lastError: "",
     events: [idleEvent()],
-    activeWorkspacePanel: "query",
+    // The Summary page is where every workspace opens.
+    activeWorkspacePanel: "summary",
     graphView: "data",
     connectionDetailsOpen: false,
     explainVisible: false,
@@ -289,14 +315,51 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
         focus: null,
         schemaFocus: null,
         lastError: "",
-        status: useFixtureData ? "Loading fixture snapshot..." : "Connecting to service...",
+        status: useFixtureData ? "Reading fixture summary..." : "Connecting to service...",
         statusDetail: ""
       });
+    },
+    loadOverview: (overview) => {
+      setState({
+        ...state,
+        overview,
+        // Records of an earlier connection are not this workspace's.
+        snapshot: null,
+        normalizedSnapshot: null,
+        recordsStatus: "none",
+        recordsError: "",
+        selection: null,
+        focus: null,
+        schemaFocus: null,
+        connectionStatus: "connected",
+        status: `${overview.source} summary:`,
+        statusDetail: overviewStatusDetail(overview),
+        lastError: "",
+        lastExecutedQuery: null,
+        activeWorkspacePanel: "summary",
+        events: [idleEvent()]
+      });
+    },
+    refreshOverview: (overview) => {
+      if (state.connectionStatus !== "connected") return;
+      setState({
+        ...state,
+        overview,
+        ...(state.snapshot ? {} : { status: `${overview.source} summary:`, statusDetail: overviewStatusDetail(overview) })
+      });
+    },
+    beginRecordsLoad: () => {
+      setState({ ...state, recordsStatus: "loading", recordsError: "" });
+    },
+    failRecordsLoad: (message) => {
+      setState({ ...state, recordsStatus: "failed", recordsError: message });
     },
     loadSnapshot: (snapshot) => {
       setState({
         ...state,
         snapshot,
+        recordsStatus: "ready",
+        recordsError: "",
         normalizedSnapshot: normalizeSnapshot(snapshot),
         connectionStatus: "connected",
         status: `${snapshot.source} snapshot:`,
@@ -315,6 +378,9 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     markConnectionFailed: (message) => {
       setState({
         ...state,
+        overview: null,
+        recordsStatus: "none",
+        recordsError: "",
         snapshot: null,
         normalizedSnapshot: null,
         visibleSnapshot: null,
@@ -382,7 +448,7 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
       setState({ ...state, focus: null, selection: state.focus.returnSelection });
     },
     openSchemaFocus: (request) => {
-      if (!state.snapshot || !schemaNodeModels(state.snapshot).some((model) => model.name === request.model)) return;
+      if (!state.schemaSnapshot || !schemaNodeModels(state.schemaSnapshot).some((model) => model.name === request.model)) return;
       const root = { ...request, id: schemaNodeId(request.model) };
       const selection: GraphSelection = { kind: "node", id: root.id };
       const current = state.schemaFocus;
@@ -488,6 +554,8 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
       setState({
         ...state,
         snapshot,
+        recordsStatus: "ready",
+        recordsError: "",
         normalizedSnapshot: normalizeSnapshot(snapshot),
         filter: DEFAULT_GRAPH_FILTER,
         selection: null,
@@ -501,11 +569,13 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
       });
     },
     recordQueryExecution: () => {
-      if (!state.snapshot) {
+      // The Schema view is summarized from the schema, which is there before any records are.
+      const source = state.graphView === "schema" ? state.schemaSnapshot : state.snapshot;
+      if (!source) {
         return;
       }
       const context = queryExecutionContext(
-        state.snapshot,
+        source,
         state.visibleSnapshot,
         state.filter,
         state.graphView,
@@ -546,6 +616,9 @@ export function createFlightDeckGraphStore(storage?: StorageLike): FlightDeckGra
     clearWorkspace: () => {
       setState({
         ...state,
+        overview: null,
+        recordsStatus: "none",
+        recordsError: "",
         snapshot: null,
         normalizedSnapshot: null,
         visibleSnapshot: null,
@@ -612,8 +685,10 @@ export function schemaFocusIsShown(state: Pick<FlightDeckGraphStoreState, "schem
 
 function deriveState(state: FlightDeckGraphStoreState): FlightDeckGraphStoreState {
   const visibleSnapshot = state.snapshot ? filterSnapshot(state.snapshot, state.filter) : null;
+  const schemaSnapshot = state.snapshot ?? (state.overview ? schemaOnlySnapshot(state.overview) : null);
   // The focus view selects among the records it fetched, which the bounded snapshot may not hold.
-  const selectable = focusIsShown(state) && state.focus?.result ? state.focus.result.result : visibleSnapshot;
+  // Before any records are loaded, the Schema view's models can still be selected.
+  const selectable = focusIsShown(state) && state.focus?.result ? state.focus.result.result : visibleSnapshot ?? schemaSnapshot;
   const selection = keepSelectionIfVisible(state.selection, selectable);
   const selectedItem = selection ? selectedItemFromSnapshot(selection, selectable, state.visualProjection) : null;
   const events = state.snapshot
@@ -628,6 +703,7 @@ function deriveState(state: FlightDeckGraphStoreState): FlightDeckGraphStoreStat
   return {
     ...state,
     visibleSnapshot,
+    schemaSnapshot,
     normalizedSnapshot: state.snapshot ? normalizeSnapshot(state.snapshot) : null,
     selection,
     selectedItem,
@@ -867,6 +943,11 @@ function snapshotStatusDetail(snapshot: FlightDeckSnapshot): string {
   return `${loaded} / full ${full.nodeCount} nodes / ${full.edgeCount} edges / ${completeness}`;
 }
 
+function overviewStatusDetail(overview: FlightDeckWorkspaceOverview): string {
+  const full = overview.fullWorkspace;
+  return `${formatCount(full.nodeCount)} records / ${formatCount(full.edgeCount)} links / ${formatCount(full.nodeModelCount)} models`;
+}
+
 function schemaEdgeCountForSnapshot(snapshot: FlightDeckSnapshot | null): number {
   if (!snapshot) {
     return 0;
@@ -932,6 +1013,9 @@ function readPersistedStore(storage?: StorageLike): PersistedStore | null {
 
 function disconnectedWorkspace() {
   return {
+    overview: null,
+    recordsStatus: "none" as const,
+    recordsError: "",
     snapshot: null,
     normalizedSnapshot: null,
     visibleSnapshot: null,
