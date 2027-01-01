@@ -198,6 +198,51 @@ The traversal means:
 (User {name: "Alice"}) -[:AUTHORED]-> (Post)
 ```
 
+## Select Rows Of Columns
+
+`node.find` returns one node or one edge per row. `select` returns a row of
+several columns for every path the traversal matches, so the join is done for
+you. To list each post Alice authored with the year on the link:
+
+```text
+select User name="Alice" via=out:a=AUTHORED:p=Post return=root.name,title=p.title,a.year order=title:asc
+```
+
+```text
++-----------+-------------+--------+
+| root.name | title       | a.year |
++-----------+-------------+--------+
+| Alice     | Graph Notes | 2026   |
++-----------+-------------+--------+
+1 row
+```
+
+- Every position of the traversal has a name: `root`, then `edge1` and `end1`
+  for the first step, `edge2` and `end2` for the second, and `edge` and `end`
+  for the last step. Writing `<alias>=` before a model gives that position
+  your own name as well: `a=AUTHORED` and `p=Post` above, or `u=User` for the
+  root.
+- `return=` lists the columns. `p` is the whole node, `p.title` is one field
+  of it, and `title=p.title` names the column. An id is a field too (`p.id`),
+  and so are `from` and `to` on an edge.
+- A filter with no position is a filter on the root, as in `node.find`. Put a
+  position in front to filter anywhere else: `a.year>=2026`, `end.title~Graph`.
+- `order=` takes the name of a column, or `<position>.<field>` for a field
+  that is not a column. `distinct=true` drops repeated rows. `limit=` and
+  `offset=` page the rows, and `id=` picks one root.
+- There is one row per matched path, so the same values can come back more
+  than once unless `distinct=true` is set. A field a record does not hold is
+  an empty cell.
+
+`format=jsonl` prints one JSON object per row, from column name to value. A
+whole node or edge is the object `node.find` prints for it.
+
+The command line is read into a typed request where you type it, and its
+values are typed from the schema. In service mode the service is sent the
+typed request, never the text. A select may match at most a bounded number of
+paths (100,000 unless the session or the service says otherwise) and fails if
+it would match more; narrow it with a filter, or set a `limit` with no `order`.
+
 ## Render Graph-Shaped Output
 
 For traversal queries, you can ask for graph-shaped output:

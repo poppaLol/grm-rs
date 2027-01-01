@@ -668,7 +668,18 @@ fn parse_traversal_value(raw: &str) -> Result<TraversalStepRequest> {
             "via must use via=<out|in|both>:<LinkName|*>:<EndModel>".into(),
         ));
     }
-    let direction = match parts[0] {
+    traversal_step_from_parts(parts[0], parts[1], parts[2])
+}
+
+/// One traversal step from the three parts of a `via` value: the direction,
+/// the link (`*` for the one link that joins the two models) and the end
+/// model.
+pub(super) fn traversal_step_from_parts(
+    direction: &str,
+    link: &str,
+    end_model: &str,
+) -> Result<TraversalStepRequest> {
+    let direction = match direction {
         "out" | "outgoing" => TraversalDirection::Out,
         "in" | "incoming" => TraversalDirection::In,
         "both" => TraversalDirection::Both,
@@ -678,7 +689,7 @@ fn parse_traversal_value(raw: &str) -> Result<TraversalStepRequest> {
             ));
         }
     };
-    let edge_model = match parts[1] {
+    let edge_model = match link {
         "*" => None,
         "" => {
             return Err(GrmError::Constraint(
@@ -687,14 +698,14 @@ fn parse_traversal_value(raw: &str) -> Result<TraversalStepRequest> {
         }
         link => Some(link.to_string()),
     };
-    if parts[2].is_empty() {
+    if end_model.is_empty() {
         return Err(GrmError::Constraint("via end model cannot be empty".into()));
     }
 
     Ok(TraversalStepRequest {
         direction,
         edge_model,
-        end_model: parts[2].to_string(),
+        end_model: end_model.to_string(),
     })
 }
 
@@ -709,13 +720,13 @@ fn parse_traversal_return_value(raw: &str) -> Result<TraversalReturn> {
     }
 }
 
-fn parse_usize_value(raw: &str, field: &str) -> Result<usize> {
+pub(super) fn parse_usize_value(raw: &str, field: &str) -> Result<usize> {
     raw.trim()
         .parse::<usize>()
         .map_err(|_| GrmError::Constraint(format!("{field} must be a non-negative integer")))
 }
 
-fn parse_i64_value(raw: &str, field: &str) -> Result<i64> {
+pub(super) fn parse_i64_value(raw: &str, field: &str) -> Result<i64> {
     raw.trim()
         .parse::<i64>()
         .map_err(|_| GrmError::Constraint(format!("{field} must be an int id")))

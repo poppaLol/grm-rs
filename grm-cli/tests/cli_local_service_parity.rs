@@ -1084,3 +1084,114 @@ async fn service_mode_sees_a_model_defined_by_another_session() {
         "{stdout}"
     );
 }
+
+/// `select` prints the same rows in both modes, as a table and as `jsonl`.
+/// The command text is read into the typed request in the CLI in either
+/// mode, and the service is sent the typed request.
+#[tokio::test]
+async fn select_prints_the_same_rows_in_both_modes() {
+    let parity = Parity::after_setup(&[
+        "edge.create L from=2 to=3 on=2026-10-11",
+        "select S via=out:l=L:t=T return=root.name,label=t.label,l.note order=l.note:desc",
+        "select s=S s.when>=2026-10-10 via=out:L:T return=s,edge,end.label",
+        "select S via=out:L:T edge.on=2026-10-09 return=root.sid,edge.from,edge.to format=jsonl",
+        "select S via=out:L:T return=end distinct=true format=jsonl",
+        "select S id=2 return=root.when format=table",
+        "select S via=out:L:T return=label=end.label order=label:asc limit=1 offset=1",
+        "select S n>5 return=root.name",
+    ])
+    .await;
+    parity.assert_same();
+    assert_eq!(
+        parity.local.sections[1],
+        "\
++-----------+-------+--------+
+| root.name | label | l.note |
++-----------+-------+--------+
+|           | x     |        |
+| alpha     | x     | 4      |
++-----------+-------+--------+
+2 rows
+"
+    );
+    assert_eq!(
+        parity.local.sections[2],
+        "\
++------------------------+---------------------------+-----------+
+| s                      | edge                      | end.label |
++------------------------+---------------------------+-----------+
+| S(2) {when=2026-10-10} | L(2) 2->3 {on=2026-10-11} | x         |
++------------------------+---------------------------+-----------+
+1 row
+"
+    );
+    assert_eq!(
+        parity.local.sections[3],
+        "{\"edge.from\":1,\"edge.to\":3,\"root.sid\":1}\n"
+    );
+    assert_eq!(
+        parity.local.sections[4],
+        "{\"end\":{\"id\":3,\"kind\":\"node\",\"labels\":[\"T\"],\"model\":\"T\",\"props\":{\"label\":\"x\"}}}\n"
+    );
+    assert!(
+        parity.local.sections[5].contains("| 2026-10-10 |"),
+        "{}",
+        parity.local.sections[5]
+    );
+    assert!(
+        parity.local.sections[7].ends_with("0 rows\n"),
+        "{}",
+        parity.local.sections[7]
+    );
+}
+
+/// One mistake in a `select` gets one error, the same in both modes.
+#[tokio::test]
+async fn select_mistakes_get_the_same_error_in_both_modes() {
+    let parity = Parity::after_setup(&[
+        "select S when=nope return=root.name",
+        "select S via=out:L:T x.note=1 return=root",
+        "select S via=out:L:T edge.on=tomorrow return=root",
+        "select S return=root.nope",
+        "select S",
+        "select Nope return=root",
+        "select S return=root format=graph",
+        "select S nope=1 when=never return=root",
+        "select S via=in:L:T edge.note=many return=root",
+        "select S via=out:L:Nope return=root",
+        "select S via=out:a=L:a=T return=root",
+        "select S via=out:L:end=T return=root",
+        "select S return=root order=nope:asc",
+        "select S via=out:L:T return=root.name distinct=true order=end.label:asc",
+        "select S root.sid>1 return=root",
+        "select S return=root limit=x",
+    ])
+    .await;
+    parity.assert_same();
+    let starts = [
+        "constraint violation: predicate field 'when' for model 'S' must be date: ",
+        "constraint violation: unknown name 'x' in filter 'x.note'; this select defines: root, edge1, end1, edge, end\n",
+        "constraint violation: predicate field 'on' for link 'L' must be date: ",
+        "constraint violation: unknown field 'nope' for model 'S'\n",
+        "constraint violation: a select needs at least one column\n",
+        "constraint violation: unknown model 'Nope'\n",
+        "constraint violation: select format must be one of: default, table, jsonl\n",
+        "constraint violation: unknown field 'nope' for model 'S'\n",
+        "constraint violation: ",
+        "constraint violation: unknown traversal end model 'Nope'\n",
+        "constraint violation: duplicate alias 'a': each position of a select needs its own name\n",
+        "constraint violation: alias 'end' is a default name",
+        "constraint violation: unknown order column 'nope'",
+        "constraint violation: a distinct select can only be ordered by what its rows hold",
+        "constraint violation: backend id filter 'sid' only supports '='\n",
+        "constraint violation: limit must be a non-negative integer\n",
+    ];
+    for (index, start) in starts.iter().enumerate() {
+        assert!(
+            parity.local.sections[index].starts_with(start),
+            "{}: {}",
+            parity.commands[index],
+            parity.local.sections[index]
+        );
+    }
+}

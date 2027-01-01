@@ -107,6 +107,14 @@ pub enum SessionCommand {
         model_name: String,
         terms: Vec<QueryTerm>,
     },
+    /// `select <Root>|<alias>=<Root> [terms ...]`: a traversal that returns
+    /// rows of columns. `root` is the first argument as written; the terms
+    /// become a typed request in
+    /// [`SelectRequest::from_command_terms`](crate::SelectRequest::from_command_terms).
+    Select {
+        root: String,
+        terms: Vec<QueryTerm>,
+    },
     SessionExplainEdgeFind {
         model_name: String,
         terms: Vec<QueryTerm>,
@@ -213,6 +221,10 @@ pub fn parse_command_line(input: &str) -> Result<SessionCommand> {
         }),
         "edge.find" => Ok(SessionCommand::EdgeFind {
             model_name: required_positional(command, args, 0)?.to_string(),
+            terms: parse_query_terms(&args[1..], trimmed)?,
+        }),
+        "select" => Ok(SessionCommand::Select {
+            root: required_positional(command, args, 0)?.to_string(),
             terms: parse_query_terms(&args[1..], trimmed)?,
         }),
         "session.explain" => parse_session_introspection(command, args, trimmed, false),

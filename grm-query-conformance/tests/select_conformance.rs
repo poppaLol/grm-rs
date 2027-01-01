@@ -337,8 +337,8 @@ async fn a_distinct_select_of_one_entity_is_the_find() {
 }
 
 /// The list in `surface.rs` is the one place that decides which of the other
-/// surfaces run select cases: the gRPC service does, and the surfaces that
-/// cannot send a select yet run none.
+/// surfaces run select cases: a surface that can send a select runs the
+/// whole select corpus, and one that cannot yet runs none.
 #[test]
 fn the_other_surfaces_take_select_cases_from_one_list() {
     let graph = reference_graph();
@@ -359,5 +359,5 @@ fn the_other_surfaces_take_select_cases_from_one_list() {
             assert!(cases.is_empty(), "{surface}");
         }
     }
-    assert_eq!(SELECT_SURFACES, ["grpc-service"]);
+    assert_eq!(SELECT_SURFACES, ["grpc-service", "cli-service"]);
 }

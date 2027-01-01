@@ -27,6 +27,7 @@ use super::ops::{
     EdgeFindRequest, NodeFindRequest, PredicateOp, PropertyPredicate, RuntimeSchemaListResponse,
     TraversalDirection, TraversalReturn,
 };
+use super::select::SelectRequest;
 use super::value::{validate_value_for_kind, value_kind_requirement};
 use crate::{GrmError, Result};
 
@@ -272,15 +273,27 @@ fn sole_link_between<'a>(
     end: &str,
     direction: TraversalDirection,
 ) -> Option<&'a RuntimeRelModel> {
-    let forward = |link: &RuntimeRelModel| link.from_model == start && link.to_model == end;
-    let backward = |link: &RuntimeRelModel| link.to_model == start && link.from_model == end;
-    let mut links = schema.links().filter(|link| match direction {
-        TraversalDirection::Out => forward(link),
-        TraversalDirection::In => backward(link),
-        TraversalDirection::Both => forward(link) || backward(link),
-    });
+    let mut links = schema
+        .links()
+        .filter(|link| link_joins(link, start, end, direction));
     let link = links.next()?;
     links.next().is_none().then_some(link)
+}
+
+/// Whether `link` joins a `start` node to an `end` node in `direction`.
+fn link_joins(
+    link: &RuntimeRelModel,
+    start: &str,
+    end: &str,
+    direction: TraversalDirection,
+) -> bool {
+    let forward = link.from_model == start && link.to_model == end;
+    let backward = link.to_model == start && link.from_model == end;
+    match direction {
+        TraversalDirection::Out => forward,
+        TraversalDirection::In => backward,
+        TraversalDirection::Both => forward || backward,
+    }
 }
 
 impl NodeFindRequest {
@@ -356,6 +369,105 @@ impl EdgeFindRequest {
                 return Ok(());
             }
             link.type_text_filters_in_order(&mut self.predicates, &mut false)?;
+        }
+        Ok(())
+    }
+}
+
+impl FieldOwner<'_> {
+    /// Types the text filters of one position of a select, in the order the
+    /// engine checks them. `false` means the engine will refuse a filter
+    /// here (a field that is not declared, or a typed value that does not
+    /// fit), so nothing after it is typed and the engine reports it.
+    fn type_select_filters(
+        &self,
+        predicates: &mut [PropertyPredicate],
+        is_root: bool,
+    ) -> Result<bool> {
+        for predicate in predicates {
+            // The root's id may be given as a filter; it is not a declared
+            // field and its text is read as an id by the engine.
+            if is_root && (predicate.field == "id" || predicate.field == self.id_field) {
+                continue;
+            }
+            if self.field(&predicate.field).is_none() {
+                return Ok(false);
+            }
+            match &predicate.value {
+                Value::String(raw) => {
+                    predicate.value = self.type_filter_text(&predicate.field, raw)?;
+                }
+                typed => {
+                    if self.check_filter_value(&predicate.field, typed).is_err() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl SelectRequest {
+    /// Whether any filter value is still text, so that there is something for
+    /// [`SelectRequest::type_text_filters`] to type.
+    pub fn has_text_filters(&self) -> bool {
+        holds_text(&self.predicates)
+            || self
+                .steps
+                .iter()
+                .any(|step| holds_text(&step.edge_predicates) || holds_text(&step.end_predicates))
+    }
+
+    /// Types the filter values of a select that are still text, from the
+    /// declared field types. A select accepts typed values only, in a local
+    /// session and on the service alike, so every surface that holds a value
+    /// as text calls this before the request is run: command text, and the
+    /// plain strings the structured surfaces accept for a typed field.
+    ///
+    /// The root's filters use the root model, and each step's edge and end
+    /// filters use that step's link and end model. A value that is not text
+    /// is left for the engine's strict check.
+    ///
+    /// Models, links and fields the schema does not know are left as they
+    /// are, and so is everything after the first of them in the order the
+    /// engine checks a select (the root, then each step's edge and end), so
+    /// that the engine reports that mistake and not a later one.
+    pub fn type_text_filters(&mut self, schema: &impl SchemaModels) -> Result<()> {
+        let Some(root) = schema.node_model(&self.model) else {
+            return Ok(());
+        };
+        let owner = FieldOwner::model(root);
+        if owner.has_refused_id_filter(&self.predicates)
+            || self.predicates.iter().any(|predicate| {
+                predicate.field == "id"
+                    && (predicate.op != PredicateOp::Eq
+                        || matches!(&predicate.value, Value::String(raw) if parse_int_id(raw, "id").is_err()))
+            })
+            || !owner.type_select_filters(&mut self.predicates, true)?
+        {
+            return Ok(());
+        }
+        let mut current = root;
+        for step in &mut self.steps {
+            let Some(end) = schema.node_model(&step.end_model) else {
+                return Ok(());
+            };
+            let link = match &step.edge_model {
+                Some(name) => schema
+                    .link(name)
+                    .filter(|link| link_joins(link, &current.name, &end.name, step.direction)),
+                None => sole_link_between(schema, &current.name, &end.name, step.direction),
+            };
+            let Some(link) = link else {
+                return Ok(());
+            };
+            if !FieldOwner::link(link).type_select_filters(&mut step.edge_predicates, false)?
+                || !FieldOwner::model(end).type_select_filters(&mut step.end_predicates, false)?
+            {
+                return Ok(());
+            }
+            current = end;
         }
         Ok(())
     }

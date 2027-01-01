@@ -11,6 +11,7 @@ mod neo4j;
 mod ops;
 mod parser;
 pub mod select;
+pub mod select_surface;
 mod session;
 mod storage_layout;
 #[doc(hidden)]
@@ -33,11 +34,11 @@ pub use catalog::{
     SessionModelCatalog, parse_required_flag, validate_field_name, validate_model_name,
 };
 pub use cli_output::{
-    CliColors, RowShape, TableHeaderKind, write_edge_deleted, write_edge_model_defined,
-    write_edge_row, write_explain_heading, write_found_edges, write_found_edges_table,
-    write_found_nodes, write_found_nodes_table, write_link_list, write_model_list,
-    write_node_deleted, write_node_model_defined, write_node_row, write_plan_steps,
-    write_profile_heading, write_profile_totals, write_table,
+    CliColors, RowShape, SelectOutputFormat, TableHeaderKind, write_edge_deleted,
+    write_edge_model_defined, write_edge_row, write_explain_heading, write_found_edges,
+    write_found_edges_table, write_found_nodes, write_found_nodes_table, write_link_list,
+    write_model_list, write_node_deleted, write_node_model_defined, write_node_row,
+    write_plan_steps, write_profile_heading, write_profile_totals, write_select_rows, write_table,
 };
 pub use command_input::{
     binding_id_or_text, ensure_binding_available, parse_field_spec, parse_int_id,
@@ -77,6 +78,7 @@ pub use select::{
     SelectCell, SelectColumn, SelectColumnInfo, SelectColumnKind, SelectOrder, SelectOrderBy,
     SelectRequest, SelectResponse, SelectStep,
 };
+pub use select_surface::{SelectArguments, SelectOrderArguments, SelectStepArguments};
 pub use session::{
     CliSession, DEFAULT_MAX_SELECT_PATHS, SessionCompactSummary, SessionFindResult, SessionState,
     write_link_show, write_model_show,

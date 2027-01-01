@@ -14,9 +14,9 @@
 //!   `expected/select_answers.json`.
 //!
 //! The engine is reached through [`crate::engine::Engine::select`], and the
-//! gRPC workspace service through its Rust client. The other surfaces do not
-//! run select cases yet: see [`crate::surface::SELECT_SURFACES`], the one
-//! place that decides it.
+//! gRPC workspace service through its Rust client. Which of the other
+//! surfaces run select cases is decided in one place:
+//! [`crate::surface::SELECT_SURFACES`].
 
 pub mod answers;
 pub mod compare;

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::autocommit::{Autocommit, CHECKPOINT_INTERVAL};
 use super::batch::apply_session_batch;
 use super::cli_output::{
-    self, CliColors as SessionColors, RowShape, TableHeaderKind, format_profile_duration,
-    format_value, write_table,
+    self, CliColors as SessionColors, RowShape, SelectOutputFormat, TableHeaderKind,
+    format_profile_duration, format_value, write_table,
 };
 use super::command_input::{
     binding_id_or_text, ensure_binding_available, field_spec_from_runtime, parse_int_id,
@@ -43,8 +43,9 @@ use crate::runtime::{
     RuntimeEdgeDeleteOutcome, RuntimeEdgeFindResponse, RuntimeEdgeOutcome, RuntimeModelCount,
     RuntimeNodeDeleteOutcome, RuntimeNodeFindResponse, RuntimeNodeOutcome, RuntimeOperationOutcome,
     RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse, RuntimeSummaryResponse,
-    SchemaRequest, SchemaResponse, TraversalDirection, TraversalReturn, compare_typed_value_order,
-    compare_typed_values, validate_value_for_kind, value_kind_requirement,
+    SchemaRequest, SchemaResponse, SelectRequest, TraversalDirection, TraversalReturn,
+    compare_typed_value_order, compare_typed_values, validate_value_for_kind,
+    value_kind_requirement,
 };
 use crate::runtime::{KeyValueArg, QueryTerm, SessionCommand, parse_command_line};
 use crate::runtime::{parse_required_flag, validate_field_name, validate_model_name};
@@ -3476,6 +3477,9 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
                 self.require_model(&model_name)?;
                 self.handle_node_find_parsed(&model_name, &terms).await?
             }
+            SessionCommand::Select { root, terms } => {
+                self.handle_select_parsed(&root, terms).await?
+            }
             SessionCommand::SessionExplainNodeFind {
                 model_name,
                 terms,
@@ -3625,6 +3629,14 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         )?;
         writeln!(
             self.writer,
+            "  select [<alias>=]<RootModel> [via=<out|in|both>:[<alias>=]<LinkName|*>:[<alias>=]<EndModel> ...] [[<position>.]field=value|field!=value|field>value|field>=value|field<value|field<=value|field~value ...] return=[<name>=]<position>[.<field>][,...] [order=<column>|<position>.<field>:asc|desc[,...]] [distinct=true|false] [id=<id|binding>] [limit=<n>] [offset=<n>] [format=default|table|jsonl]"
+        )?;
+        writeln!(
+            self.writer,
+            "    positions: root, edge<n>, end<n>, edge and end (the last step), or an alias"
+        )?;
+        writeln!(
+            self.writer,
             "  node.update <ModelName> <id|binding> [field=value ...]"
         )?;
         writeln!(self.writer, "  node.delete <ModelName> <id|binding>")?;
@@ -3680,6 +3692,14 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         writeln!(
             self.writer,
             "  node.find User name~\"\" nick=\"a>b\"   (quote an empty value, or one with = ! < > ~ in it)"
+        )?;
+        writeln!(
+            self.writer,
+            "  select User via=out:a=Authored:p=Post return=root.name,title=p.title,a.year order=title:asc"
+        )?;
+        writeln!(
+            self.writer,
+            "  select u=User u.age>=21 via=out:Authored:Post end.title~GRM return=u,end distinct=true format=jsonl"
         )?;
         writeln!(self.writer, "  let alice = node.create User name=Alice")?;
         writeln!(
@@ -3969,6 +3989,23 @@ impl<R: BufRead, W: Write> CliSession<R, W> {
         let query = self.state.parse_node_find_terms(model_name, terms)?;
         let result = self.state.execute_node_query(model_name, &query).await?;
         self.render_query_result(result, query.format)
+    }
+
+    /// `select`: the command text becomes the typed request, its filter text
+    /// is typed from the schema, and the typed request is what runs.
+    async fn handle_select_parsed(&mut self, root: &str, mut terms: Vec<QueryTerm>) -> Result<()> {
+        let format = SelectOutputFormat::from_terms(&terms)?;
+        for term in terms.iter_mut().filter(|term| term.key == "id") {
+            term.value = binding_id_or_text(&self.bindings, &term.value);
+        }
+        let mut request = SelectRequest::from_command_terms(root, terms)?;
+        self.require_model(&request.model)?;
+        request.type_text_filters(self.state.catalog())?;
+        let response = self.state.select(request).await?;
+        if self.output_mode == SessionOutputMode::Script {
+            return Ok(());
+        }
+        cli_output::write_select_rows(&mut self.writer, &response, format, &self.colors)
     }
 
     fn handle_session_explain_node_find(

@@ -11,6 +11,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::catalog::{RuntimeNodeModel, RuntimeRelModel};
+use super::parser::QueryTerm;
+use super::select::{SelectCell, SelectColumnKind, SelectResponse};
 use super::value::typed_value_payload;
 use crate::{Result, StoredNode, StoredRel};
 
@@ -391,6 +393,106 @@ pub fn write_found_edges_table<W: Write>(
         })
         .collect::<Vec<_>>();
     write_table(writer, &headers, &header_kinds, &rows, colors)
+}
+
+/// How a `select` prints its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectOutputFormat {
+    /// A table with one column per column of the result. The default.
+    Table,
+    /// One JSON object per row, from column name to cell.
+    Jsonl,
+}
+
+impl SelectOutputFormat {
+    /// The format a `select` command's `format=` term asks for. A select
+    /// returns rows, not a graph, so `format=graph` is refused.
+    pub fn from_terms(terms: &[QueryTerm]) -> Result<Self> {
+        let raw = terms
+            .iter()
+            .rev()
+            .find(|term| term.key == "format")
+            .map(|term| term.value.as_str());
+        match raw {
+            None | Some("default" | "table") => Ok(Self::Table),
+            Some("jsonl") => Ok(Self::Jsonl),
+            _ => Err(crate::GrmError::Constraint(
+                "select format must be one of: default, table, jsonl".into(),
+            )),
+        }
+    }
+}
+
+/// One cell of a select as table text. A value prints as it does in a find's
+/// table and a null cell is empty. A whole node prints as `Model(id) {props}`
+/// and a whole edge as `Link(id) from->to {props}`.
+fn format_select_cell(cell: &SelectCell, kind: &SelectColumnKind, colors: &CliColors) -> String {
+    let model = match kind {
+        SelectColumnKind::Node { model } | SelectColumnKind::Edge { model } => model.as_str(),
+        SelectColumnKind::Value { .. } => "",
+    };
+    match cell {
+        SelectCell::Node(node) => format!(
+            "{}({}) {}",
+            colors.type_name(model),
+            node.id,
+            format_props(&node.props, colors)
+        ),
+        SelectCell::Edge(edge) => format!(
+            "{}({}) {}->{} {}",
+            colors.type_name(model),
+            edge.id,
+            edge.from,
+            edge.to,
+            format_props(&edge.props, colors)
+        ),
+        SelectCell::Value(value) => format_value(value, colors),
+        SelectCell::Null => String::new(),
+    }
+}
+
+/// Writes the rows of a `select`. The local session and the service-mode CLI
+/// both print a select through this.
+pub fn write_select_rows<W: Write>(
+    writer: &mut W,
+    response: &SelectResponse,
+    format: SelectOutputFormat,
+    colors: &CliColors,
+) -> Result<()> {
+    match format {
+        SelectOutputFormat::Jsonl => {
+            for row in response.rows_as_json_objects() {
+                writeln!(writer, "{row}")?;
+            }
+            Ok(())
+        }
+        SelectOutputFormat::Table => {
+            let headers = response
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>();
+            let header_kinds = vec![TableHeaderKind::Property; headers.len()];
+            let rows = response
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(&response.columns)
+                        .map(|(cell, column)| format_select_cell(cell, &column.kind, colors))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            write_table(writer, &headers, &header_kinds, &rows, colors)?;
+            let count = response.rows.len();
+            writeln!(
+                writer,
+                "{count} {}",
+                if count == 1 { "row" } else { "rows" }
+            )?;
+            Ok(())
+        }
+    }
 }
 
 /// Writes the heading of `session.explain <command> <target>`.

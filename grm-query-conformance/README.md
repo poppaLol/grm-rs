@@ -111,8 +111,15 @@ The gRPC workspace service runs the whole select corpus too: the suite
 `SelectRequest` through the Rust client and judges the typed rows that come
 back.
 
-**The CLI, the gateway, MCP and Python do not run select cases yet**, because
-they cannot send a select. That is decided in one place: `SELECT_SURFACES` in
+The service-mode CLI runs it as well, as `select` command text: the suite
+`cli-service-select` in `grm-cli/tests/conformance_corpus.rs`. The CLI reads
+the text into the typed request and types its filter values from the schema,
+so a case whose point is a string compared with a field of another kind
+cannot be written there; those cases are listed in `not_expressible.json`
+under `string-typed-from-schema`.
+
+**The gateway, MCP and Python do not run select cases yet**, because they
+cannot send a select. That is decided in one place: `SELECT_SURFACES` in
 `src/surface.rs`, the list of surfaces that can. Select cases are in their own
 corpus and their own answers file, which no other surface suite reads, so
 nothing needs a known-failure entry or a not-expressible entry meanwhile. When

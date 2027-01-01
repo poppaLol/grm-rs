@@ -9,6 +9,7 @@ use grm_query_conformance::corpus::{corpus, undecided};
 use grm_query_conformance::engine::Engine;
 use grm_query_conformance::evaluator::{Outcome, evaluate};
 use grm_query_conformance::graph::reference_graph;
+use grm_query_conformance::select::corpus::select_corpus;
 use grm_query_conformance::surface::{NotExpressible, command_line};
 use grm_query_conformance::value::Kind;
 use grm_query_conformance::value::Val;
@@ -238,12 +239,21 @@ fn every_not_expressible_group_names_suites_and_a_reason() {
     let reasons = [
         NotExpressible::DuplicateFilterKey,
         NotExpressible::GatewayReturnEdge,
+        NotExpressible::StringTypedFromSchema,
+        NotExpressible::SelectTextSeparator,
+        NotExpressible::SelectTextOrderTerm,
     ]
     .map(NotExpressible::reason);
     let graph = reference_graph();
+    // A case of either corpus: find ids begin `q-` and select ids `s-`.
     let cases = corpus(&graph)
         .into_iter()
         .map(|case| (case.id, case.description))
+        .chain(
+            select_corpus(&graph)
+                .into_iter()
+                .map(|case| (case.id, case.description)),
+        )
         .collect::<BTreeMap<_, _>>();
     for group in inexpressible::load().groups {
         assert!(

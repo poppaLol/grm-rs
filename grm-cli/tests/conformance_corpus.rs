@@ -1,18 +1,24 @@
 //! The query conformance corpus through the service-mode CLI: every query is
 //! typed as command text into one `grm session` that talks to a throwaway
 //! workspace service, and what it prints is compared with the reference
-//! evaluator's answer. See `grm-query-conformance`.
+//! evaluator's answer. The select corpus goes the same way, as `select`
+//! command text. See `grm-query-conformance`.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 use grm_query_conformance::compare::judge;
 use grm_query_conformance::corpus::corpus;
+use grm_query_conformance::engine::returned_json_objects;
 use grm_query_conformance::evaluator::evaluate;
 use grm_query_conformance::graph::reference_graph;
+use grm_query_conformance::select::compare::judge_select;
+use grm_query_conformance::select::corpus::select_corpus;
+use grm_query_conformance::select::evaluator::evaluate_select;
 use grm_query_conformance::service::{ServiceHarness, WORKSPACE};
 use grm_query_conformance::surface::{
-    SurfaceRun, command_line, finish, judge_explain, judge_profile, keys_from_json,
+    NotExpressible, SurfaceRun, command_line, finish, judge_explain, judge_profile, keys_from_json,
+    select_cases_for_surface, select_command_line, select_retypes_a_string,
 };
 use serde_json::{Value, json};
 
@@ -137,4 +143,70 @@ async fn service_mode_cli_matches_the_reference_evaluator() {
         );
     }
     finish([find, explain, profile]);
+}
+
+/// The rows of a `format=jsonl` select, one JSON object a line, or the error
+/// the session printed.
+fn selected_rows(section: &str) -> Result<Vec<Value>, String> {
+    section
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| section.trim().to_string())
+        })
+        .collect()
+}
+
+/// Every case of the select corpus as `select` command text in one
+/// service-mode session. The CLI reads the text into the typed request and
+/// types its filter values from the schema; the service is sent the typed
+/// request.
+#[tokio::test]
+async fn service_mode_cli_select_matches_the_reference_evaluator() {
+    let graph = reference_graph();
+    let service = ServiceHarness::start(&graph).await;
+
+    let cases = select_cases_for_surface(&graph, "cli-service");
+    assert_eq!(
+        cases.len(),
+        select_corpus(&graph).len(),
+        "the CLI runs the whole select corpus"
+    );
+    let mut select = SurfaceRun::new("cli-service-select");
+    let mut written = Vec::new();
+    let mut lines = Vec::new();
+    for case in cases {
+        let line = if select_retypes_a_string(&graph, &case.query) {
+            Err(NotExpressible::StringTypedFromSchema)
+        } else {
+            select_command_line(&case.query)
+        };
+        match line {
+            Ok(line) => {
+                lines.push(format!("{line} format=jsonl"));
+                written.push(case);
+            }
+            Err(why) => select.not_expressible(&case.id, &case.description, why),
+        }
+    }
+
+    let endpoint = service.endpoint.clone();
+    let commands = lines.clone();
+    let sections = tokio::task::spawn_blocking(move || run_session(&endpoint, commands))
+        .await
+        .expect("the session ran");
+
+    for (case, (line, section)) in written.iter().zip(lines.iter().zip(&sections)) {
+        let query = &case.query;
+        let expected = evaluate_select(&graph, query);
+        let returned = selected_rows(section).and_then(|rows| {
+            returned_json_objects(&graph, query, &rows, &service.node_keys, &service.edge_keys)
+        });
+        select.record(&case.id, line, judge_select(query, &expected, &returned));
+    }
+    service.stop().await;
+    finish([select]);
 }

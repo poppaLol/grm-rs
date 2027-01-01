@@ -27,8 +27,14 @@ where.
   `RuntimeRequest.select` inside `ExecuteWorkspace`, and
   `GrpcWorkspaceClient::select` sends it and returns typed rows. It needs the
   permissions a find over the same models needs, and is audited as that read.
-  It is not yet available from the CLI, Python, MCP or the Flight Deck
-  gateway, and the Neo4j backend refuses it as not supported.
+  It is not yet available from Python, MCP or the Flight Deck gateway, and
+  the Neo4j backend refuses it as not supported.
+- **`select` in the CLI.** `select [<alias>=]<RootModel> ... return=...`
+  prints the rows of a select as a table, or as one JSON object per row with
+  `format=jsonl`, in a local session and in service mode alike. The command
+  line is read into the typed request in the CLI, and its filter values are
+  typed from the schema there; the service is sent the typed request and no
+  text. `session.help` and the CLI tutorial describe the terms.
 - The protobuf contract gains the select messages and one new arm in each of
   `RuntimeRequest` and `RuntimeResponse` (number 22). Nothing existing is
   renumbered or changed, so older clients keep working. A service older than
