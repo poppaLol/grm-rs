@@ -24,6 +24,10 @@ from .typing import (
     NodeModelDescription,
     ProfileResult,
     PropertyInputMap,
+    SelectColumn,
+    SelectOrder,
+    SelectResult,
+    SelectStep,
     ServiceWorkspaceMode,
     TraversalReturn,
     TraversalStep,
@@ -268,7 +272,86 @@ class _SyncGraphAdapter:
         )
 
 
-class Session(_SyncGraphAdapter):
+class _SelectAdapter:
+    """``select`` for the workspace sessions: ``Session`` and ``ServiceSession``."""
+
+    _native: Any
+
+    def select(
+        self,
+        model_name: str,
+        filters: Optional[FilterMap] = None,
+        *,
+        columns: Sequence[SelectColumn],
+        steps: Optional[Sequence[SelectStep]] = None,
+        order: Optional[Sequence[SelectOrder]] = None,
+        distinct: bool = False,
+        alias: Optional[str] = None,
+        id: Optional[GraphId] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> SelectResult:
+        """Return rows of several columns from a traversal.
+
+        A find returns one node or one edge per row. A select returns a row of
+        ``columns`` for every path the traversal matches, so a join is one
+        call. The name of each project a session worked on, with the minutes
+        on the link that reaches it, most minutes first::
+
+            session.select(
+                "WorkSession",
+                steps=[{"dir": "out", "link": "WORKED_ON", "model": "Project",
+                        "edge_alias": "w", "end_alias": "p"}],
+                columns=[{"var": "p", "field": "name"},
+                         {"var": "w", "field": "minutes", "name": "minutes"}],
+                order=[{"column": "minutes", "direction": "desc"}],
+            )
+
+        The arguments are a typed request. There is no query text, and a
+        ``ServiceSession`` sends the service the typed request.
+
+        - Every position of the traversal has a name: ``root``, then
+          ``edge1`` and ``end1`` for the first step, ``edge2`` and ``end2`` for
+          the second, and ``edge`` and ``end`` for the last step. ``alias``
+          names the root, and ``edge_alias`` and ``end_alias`` on a step name
+          its edge and end node, beside those names.
+        - ``filters`` are filters on the root, keyed as ``node_find`` keys
+          them (``"age>="``, ``"title~"``). A step takes its own
+          ``edge_filters`` and ``end_filters``.
+        - A column is the whole node or edge at ``var``, or one ``field`` of
+          it. An id is a field too (``"id"``), and so are ``"from"`` and
+          ``"to"`` on an edge.
+        - An ``order`` term is ``{"column": name}`` for a column of the
+          result, or ``{"var": ..., "field": ...}`` for a field of any
+          position. Missing values sort last ascending and first descending.
+        - There is one row per matched path unless ``distinct`` is set.
+
+        The result is ``{"columns": [...], "rows": [[...], ...]}``. A cell is a
+        node or an edge as a find returns it, a value as it stands inside a
+        record, or ``None`` for a field the record does not hold.
+
+        A select may match a bounded number of paths (100,000 unless the
+        service sets another bound) and raises ``GrmError``, returning no
+        rows, if it would match more.
+        """
+        return cast(
+            SelectResult,
+            self._native.select(
+                model_name,
+                filters,
+                columns=columns,
+                steps=steps,
+                order=order,
+                distinct=distinct,
+                alias=alias,
+                id=id,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
+
+class Session(_SelectAdapter, _SyncGraphAdapter):
     def __init__(
         self,
         *,
@@ -396,7 +479,7 @@ class Session(_SyncGraphAdapter):
         )
 
 
-class ServiceSession(_SyncGraphAdapter):
+class ServiceSession(_SelectAdapter, _SyncGraphAdapter):
     def __init__(
         self,
         *,

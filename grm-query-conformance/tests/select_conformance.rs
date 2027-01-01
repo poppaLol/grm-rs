@@ -361,6 +361,13 @@ fn the_other_surfaces_take_select_cases_from_one_list() {
     }
     assert_eq!(
         SELECT_SURFACES,
-        ["grpc-service", "cli-service", "mcp-local", "mcp-grpc"]
+        [
+            "grpc-service",
+            "cli-service",
+            "mcp-local",
+            "mcp-grpc",
+            "python-embedded",
+            "python-service"
+        ]
     );
 }

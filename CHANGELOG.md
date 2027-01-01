@@ -27,8 +27,8 @@ where.
   `RuntimeRequest.select` inside `ExecuteWorkspace`, and
   `GrpcWorkspaceClient::select` sends it and returns typed rows. It needs the
   permissions a find over the same models needs, and is audited as that read.
-  It is not yet available from Python or the Flight Deck gateway, and the
-  Neo4j backend refuses it as not supported.
+  It is not yet available from the Flight Deck gateway, and the Neo4j backend
+  refuses it as not supported.
 - **`select` in the CLI.** `select [<alias>=]<RootModel> ... return=...`
   prints the rows of a select as a table, or as one JSON object per row with
   `format=jsonl`, in a local session and in service mode alike. The command
@@ -41,6 +41,14 @@ where.
   takes; it accepts no query text. A filter value given as a plain string is
   typed from the field's declared type, as the find tools do. `grm_tool_help`
   describes the arguments, the result and the bound on matched paths.
+- **Python: `Session.select` and `ServiceSession.select`.**
+  `session.select(model, filters, steps=[...], columns=[...], order=[...])`
+  returns `{"columns": [...], "rows": [[...], ...]}`. The arguments are the
+  typed request as plain dicts and lists, with the filter maps `node_find`
+  takes, Python's own typed values included; there is no query text. A whole
+  node or edge in a row is the dict a find returns. Both sessions report the
+  `select` capability, and the package ships the types (`SelectStep`,
+  `SelectColumn`, `SelectOrder`, `SelectResult`).
 - The protobuf contract gains the select messages and one new arm in each of
   `RuntimeRequest` and `RuntimeResponse` (number 22). Nothing existing is
   renumbered or changed, so older clients keep working. A service older than

@@ -140,6 +140,74 @@ class TraversalStep(TypedDict):
     model: str
 
 
+class _SelectStepRequired(TypedDict):
+    dir: TraversalDirection
+    model: str
+
+
+class SelectStep(_SelectStepRequired, total=False):
+    """One step of a select: follow a link to a node of ``model``.
+
+    ``link`` left out, or ``"*"``, means the one link that joins the two
+    models in that direction. ``edge_alias`` and ``end_alias`` name the step's
+    edge and end node, beside their default names ``edge<n>`` and ``end<n>``.
+    """
+
+    link: str
+    edge_alias: str
+    end_alias: str
+    edge_filters: FilterMap
+    end_filters: FilterMap
+
+
+class _SelectColumnRequired(TypedDict):
+    var: str
+
+
+class SelectColumn(_SelectColumnRequired, total=False):
+    """One column of a select: the whole node or edge at the position
+    ``var``, or one ``field`` of it. ``name`` names the column in the result;
+    left out, the column is called ``var`` or ``var.field``."""
+
+    field: str
+    name: str
+
+
+class SelectOrder(TypedDict, total=False):
+    """One order term of a select: either ``column``, the name of a column of
+    the result, or ``var`` and ``field``, a field of any position. ``direction``
+    is ``"asc"`` unless given."""
+
+    column: str
+    var: str
+    field: str
+    direction: Literal["asc", "desc"]
+
+
+class _SelectColumnInfoRequired(TypedDict):
+    name: str
+    kind: Literal["node", "edge", "value"]
+
+
+class SelectColumnInfo(_SelectColumnInfoRequired, total=False):
+    """One column of a select's result. A ``node`` or ``edge`` column has the
+    ``model`` it holds, and a ``value`` column the ``type`` of its values."""
+
+    model: str
+    type: FieldType
+
+
+# One cell of a select's result: a node or an edge as the dict a find returns,
+# a value as it stands inside a record, or None for a field the record does
+# not hold.
+SelectCell = Union[None, PropertyValue, Node, Edge]
+
+
+class SelectResult(TypedDict):
+    columns: List[SelectColumnInfo]
+    rows: List[List[SelectCell]]
+
+
 class BatchDefineNodeArgs(TypedDict):
     name: str
     id_field: str
@@ -445,6 +513,23 @@ class WorkspaceTraversalCapability(Protocol):
     ) -> List[GraphEntity]: ...
 
 
+class WorkspaceSelectCapability(Protocol):
+    def select(
+        self,
+        model_name: str,
+        filters: Optional[FilterMap] = None,
+        *,
+        columns: Sequence[SelectColumn],
+        steps: Optional[Sequence[SelectStep]] = None,
+        order: Optional[Sequence[SelectOrder]] = None,
+        distinct: bool = False,
+        alias: Optional[str] = None,
+        id: Optional[GraphId] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> SelectResult: ...
+
+
 class AtomicBatchCapability(Protocol):
     def batch(
         self,
@@ -532,6 +617,7 @@ class WorkspaceGraphSession(
     GraphSession,
     WorkspaceBatchCapability,
     WorkspaceTraversalCapability,
+    WorkspaceSelectCapability,
     WorkspaceExplainProfileCapability,
     Protocol,
 ):

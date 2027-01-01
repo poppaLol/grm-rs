@@ -23,7 +23,7 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 36] = [
+pub const SUITES: [(&str, &str); 38] = [
     ("conformance", ENGINE),
     ("select", ENGINE),
     ("select-pages", ENGINE),
@@ -57,9 +57,11 @@ pub const SUITES: [(&str, &str); 36] = [
     ("python-embedded", "python-embedded"),
     ("python-embedded-explain", "python-embedded"),
     ("python-embedded-profile", "python-embedded"),
+    ("python-embedded-select", "python-embedded"),
     ("python-service", "python-service"),
     ("python-service-explain", "python-service"),
     ("python-service-profile", "python-service"),
+    ("python-service-select", "python-service"),
 ];
 
 /// The surface a suite runs against, or `None` for an unknown suite.

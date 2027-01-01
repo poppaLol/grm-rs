@@ -25,6 +25,19 @@ def rejects_structured_graph_values(session: WorkspaceGraphSession) -> None:
     )
 
 
+def rejects_select_columns_as_text(session: WorkspaceGraphSession) -> None:
+    # A column is data, never text to be parsed.
+    session.select(
+        "User",
+        columns=["root.name"],  # pyright: ignore[reportArgumentType]
+    )
+    session.select(
+        "User",
+        columns=[{"var": "root"}],
+        order="name:asc",  # pyright: ignore[reportArgumentType]
+    )
+
+
 def rejects_non_atomic_portable_batch(session: GraphSession) -> None:
     session.batch([], atomic=False)  # pyright: ignore[reportCallIssue]
 

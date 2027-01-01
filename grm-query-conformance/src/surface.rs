@@ -29,9 +29,10 @@ use crate::{inexpressible, known};
 /// The surfaces that can send a `select`, by the names [`known::SUITES`]
 /// gives them. The gRPC workspace service takes one as a typed protobuf
 /// request, sent here through the Rust client (ADR 0017 step 1). The CLI
-/// takes one as command text ([`select_command_line`]) and MCP as structured
-/// arguments ([`select_arguments`]); each turns what it was given into the
-/// typed request before it runs or sends it. A surface that is not listed
+/// takes one as command text ([`select_command_line`]), and MCP and Python as
+/// structured arguments ([`select_arguments`]; the Python suite is a script
+/// and writes its own); each turns what it was given into the typed request
+/// before it runs or sends it. A surface that is not listed
 /// has no way to send one yet, so its suites must not run select cases, and
 /// must not list each one as a known failure either.
 ///
@@ -39,7 +40,14 @@ use crate::{inexpressible, known};
 /// [`select_cases_for_surface`]. Nothing else skips select cases: they live
 /// in their own corpus ([`crate::select::corpus::select_corpus`]) and their
 /// own answers file (`expected/select_answers.json`).
-pub const SELECT_SURFACES: [&str; 4] = ["grpc-service", "cli-service", "mcp-local", "mcp-grpc"];
+pub const SELECT_SURFACES: [&str; 6] = [
+    "grpc-service",
+    "cli-service",
+    "mcp-local",
+    "mcp-grpc",
+    "python-embedded",
+    "python-service",
+];
 
 /// Whether `surface` can send a select. See [`SELECT_SURFACES`].
 pub fn select_on_surface(surface: &str) -> bool {
