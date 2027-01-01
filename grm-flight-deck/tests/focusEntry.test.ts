@@ -107,6 +107,9 @@ test("a focus is shown over the Data view and the Design preview, and not over S
   const store = createFlightDeckGraphStore();
   assert.equal(focusIsShown(store.getState()), false);
   store.openFocus({ model: "Planet", id: "1", depth: 2, incoming: true });
+  // The store opens on the Summary page, which draws no records and so shows no focus.
+  assert.equal(focusIsShown(store.getState()), false);
+  store.selectWorkspacePanel("query");
   assert.equal(focusIsShown(store.getState()), true);
   store.selectWorkspacePanel("design");
   assert.equal(focusIsShown(store.getState()), true);

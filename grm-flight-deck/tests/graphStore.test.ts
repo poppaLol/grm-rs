@@ -533,11 +533,11 @@ test("clears graph selection when switching workspace view context", () => {
   assert.equal(store.getState().selectedItem, null);
 });
 
-test("starts in the query panel with connection details and insights hidden", () => {
+test("starts on the Summary page with connection details and insights hidden", () => {
   const store = createFlightDeckGraphStore(new MemoryStorage());
   const state = store.getState();
 
-  assert.equal(state.activeWorkspacePanel, "query");
+  assert.equal(state.activeWorkspacePanel, "summary");
   assert.equal(state.graphView, "data");
   assert.match(state.queryCommand, /^node\.find/);
   assert.equal(state.queryStatus, "idle");

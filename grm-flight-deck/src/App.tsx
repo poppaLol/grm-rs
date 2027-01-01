@@ -1,7 +1,7 @@
 import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Crosshair, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Save, Trash2, Unplug, X } from "lucide-react";
 
-import { executeQueryCommand, fetchFocus, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection } from "./api";
+import { executeQueryCommand, fetchFocus, fetchSecurityAuditStatus, fetchSecurityStatus, fetchSnapshot, fetchVisualProjection, fetchWorkspaceOverview } from "./api";
 import {
   createFlightDeckGraphStore,
   DEFAULT_GRAPH_FILTER,
@@ -15,6 +15,7 @@ import { drawingDecision } from "./drawingBudget";
 import { DrawingBudgetPanel } from "./DrawingBudgetPanel";
 import { GraphCanvas } from "./GraphCanvas";
 import { GraphErrorBoundary } from "./GraphErrorBoundary";
+import { SummaryView } from "./SummaryView";
 import { SelectionResizeHandle } from "./SelectionResizeHandle";
 import { readRenderDimension, writeRenderDimension, type RenderDimension } from "./DimensionToggle";
 import { colorForToken } from "./modelColors";
@@ -135,6 +136,28 @@ function SchemaList({
           );
         })}
       </ul>
+    </section>
+  );
+}
+
+/**
+ * Stands where the graph would be while the workspace's records are not loaded: connecting
+ * loads the schema and counts only, and the records follow when a view that draws them opens.
+ */
+function RecordsPending({ status, error, onRetry }: { status: "none" | "loading" | "ready" | "failed"; error: string; onRetry: () => void }) {
+  return (
+    <section className="graph-shell records-pending" aria-label="Records" data-testid="records-pending" data-status={status}>
+      {status === "failed" ? (
+        <div className="records-pending-body" role="alert">
+          <p>The records could not be loaded: {error}</p>
+          <button type="button" onClick={onRetry}>Try again</button>
+        </div>
+      ) : (
+        <div className="records-pending-body" role="status">
+          {status === "loading" && <span className="spinner" aria-hidden="true" />}
+          <p>{status === "loading" ? "Loading records" : "The records are loaded when this view is shown."}</p>
+        </div>
+      )}
     </section>
   );
 }
@@ -1190,6 +1213,10 @@ function configuredConnectionKindLabel(settings: ReturnType<typeof graphStore.ge
   }
 }
 
+// The tabs, in the order they are shown. Summary is first, and is where a workspace opens.
+const WORKSPACE_MODES = ["summary", "data", "schema", "audit", "design"] as const;
+type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
+
 export function App() {
   const storeState = useFlightDeckGraphStore(graphStore);
   const [securityStatus, setSecurityStatus] = useState<FlightDeckSecurityStatus | null>(null);
@@ -1208,6 +1235,7 @@ export function App() {
   // "Draw anyway" it lasts for this connection only, and is never stored.
   const [forceChosenAt, setForceChosenAt] = useState<number | null>(null);
   const loadControllerRef = useRef<AbortController | null>(null);
+  const recordsControllerRef = useRef<AbortController | null>(null);
   const queryControllerRef = useRef<AbortController | null>(null);
   const focusControllerRef = useRef<AbortController | null>(null);
   const [focusEntry, setFocusEntry] = useState({ model: "", id: "" });
@@ -1248,7 +1276,11 @@ export function App() {
     draftProfileName,
     settings,
     filter,
+    overview,
     snapshot,
+    schemaSnapshot,
+    recordsStatus,
+    recordsError,
     visibleSnapshot,
     selectedItem,
     status,
@@ -1281,8 +1313,8 @@ export function App() {
     return [...snapshot.nodeModels, ...snapshot.edgeModels].sort();
   }, [snapshot]);
   const schemaGraphSnapshot = useMemo(
-    () => schemaFilteredSnapshot(snapshot, schemaFilter),
-    [snapshot, schemaFilter]
+    () => schemaFilteredSnapshot(schemaSnapshot, schemaFilter),
+    [schemaSnapshot, schemaFilter]
   );
   const effectiveVisualProjection = useMemo(
     () => applyVisualProjectionOverlay(visualProjection, projectionOverlay),
@@ -1290,7 +1322,7 @@ export function App() {
   );
   const graphSnapshot = graphView === "schema" ? schemaGraphSnapshot : visibleSnapshot;
   const schemaSidebarSnapshot = graphView === "schema" ? schemaGraphSnapshot : visibleSnapshot;
-  const workspaceMode = activeWorkspacePanel === "query" ? graphView : activeWorkspacePanel;
+  const workspaceMode: WorkspaceMode = activeWorkspacePanel === "query" ? graphView : activeWorkspacePanel;
   const insightPanelsVisible = graphView === "data" && (explainVisible || profileVisible);
 
   useEffect(() => {
@@ -1311,6 +1343,7 @@ export function App() {
 
   useEffect(() => () => {
     loadControllerRef.current?.abort();
+    recordsControllerRef.current?.abort();
     queryControllerRef.current?.abort();
     focusControllerRef.current?.abort();
     fixtureAutoLoaded.current = false;
@@ -1320,6 +1353,9 @@ export function App() {
     loadControllerRef.current?.abort();
     loadControllerRef.current = null;
     setLoading(false);
+    setRefreshing(false);
+    recordsControllerRef.current?.abort();
+    recordsControllerRef.current = null;
     queryControllerRef.current?.abort();
     queryControllerRef.current = null;
     setQueryLoading(false);
@@ -1364,9 +1400,58 @@ export function App() {
     }
   };
 
-  // Reloads the snapshot and visual projection over the current connection. Unlike Connect it
-  // keeps the view and the selection (when the record is still there), and a failure keeps the
-  // snapshot already shown.
+  // Loads the workspace's records, for the views that draw them. Connecting does not: it reads
+  // the schema and counts only, and this runs when the Data or Design tab is first shown.
+  const loadRecords = async () => {
+    const current = graphStore.getState();
+    if (current.connectionStatus !== "connected" || current.recordsStatus === "loading") return;
+    recordsControllerRef.current?.abort();
+    const controller = new AbortController();
+    recordsControllerRef.current = controller;
+    graphStore.beginRecordsLoad();
+    try {
+      const loaded = await fetchSnapshot(current.settings, controller.signal);
+      if (controller.signal.aborted || recordsControllerRef.current !== controller) return;
+      graphStore.loadSnapshot(loaded);
+    } catch (error) {
+      if (controller.signal.aborted || recordsControllerRef.current !== controller) return;
+      graphStore.failRecordsLoad(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (recordsControllerRef.current === controller) recordsControllerRef.current = null;
+    }
+  };
+
+  // Reads the schema and counts again, for the Summary page. No records are fetched.
+  const refreshSummary = async () => {
+    if (connectionStatus !== "connected" || loading || refreshing) return;
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    setRefreshing(true);
+    try {
+      const [projection, read] = await Promise.allSettled([
+        fetchVisualProjection(settings, controller.signal),
+        fetchWorkspaceOverview(settings, controller.signal)
+      ]);
+      if (controller.signal.aborted || loadControllerRef.current !== controller) return;
+      if (read.status === "rejected") throw read.reason;
+      if (projection.status === "fulfilled") graphStore.loadVisualProjection(projection.value);
+      graphStore.refreshOverview(read.value);
+      setToast({ message: "Summary refreshed" });
+    } catch (error) {
+      if (controller.signal.aborted || loadControllerRef.current !== controller) return;
+      setToast({ message: `Refresh failed: ${error instanceof Error ? error.message : String(error)}`, error: true });
+    } finally {
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+        setRefreshing(false);
+      }
+    }
+  };
+
+  // Reloads the snapshot and visual projection over the current connection, and the schema and
+  // counts with them. Unlike Connect it keeps the view and the selection (when the record is
+  // still there), and a failure keeps the snapshot already shown.
   const refresh = async (using: ConnectionSettings = settings) => {
     if (connectionStatus !== "connected" || loading || refreshing) return;
     loadControllerRef.current?.abort();
@@ -1374,13 +1459,15 @@ export function App() {
     loadControllerRef.current = controller;
     setRefreshing(true);
     try {
-      const [projection, loaded] = await Promise.allSettled([
+      const [projection, loaded, read] = await Promise.allSettled([
         fetchVisualProjection(using, controller.signal),
-        fetchSnapshot(using, controller.signal)
+        fetchSnapshot(using, controller.signal),
+        fetchWorkspaceOverview(using, controller.signal)
       ]);
       if (controller.signal.aborted || loadControllerRef.current !== controller) return;
       if (loaded.status === "rejected") throw loaded.reason;
       if (projection.status === "fulfilled") graphStore.loadVisualProjection(projection.value);
+      if (read.status === "fulfilled") graphStore.refreshOverview(read.value);
       graphStore.loadSnapshot(loaded.value);
       setToast({ message: "Snapshot refreshed" });
     } catch (error) {
@@ -1443,16 +1530,16 @@ export function App() {
   // is nothing to fetch.
   const schemaFocusRequest = schemaFocus?.request;
   const schemaFocusResult = useMemo(
-    () => schemaFocusRequest && snapshot ? schemaFocusResponse(snapshot, schemaFocusRequest) : null,
-    [schemaFocusRequest, snapshot]
+    () => schemaFocusRequest && schemaSnapshot ? schemaFocusResponse(schemaSnapshot, schemaFocusRequest) : null,
+    [schemaFocusRequest, schemaSnapshot]
   );
   const schemaFocusState = useMemo<FocusState | null>(() => schemaFocus && schemaFocusResult
     ? { request: schemaFocus.request, trail: schemaFocus.trail, status: "ready", result: schemaFocusResult, error: "", returnSelection: schemaFocus.returnSelection }
     : null, [schemaFocus, schemaFocusResult]);
   // A refresh can bring a schema that no longer has the model.
   useEffect(() => {
-    if (schemaFocus && snapshot && !schemaFocusResult) graphStore.clearSchemaFocus();
-  }, [schemaFocus, snapshot, schemaFocusResult]);
+    if (schemaFocus && schemaSnapshot && !schemaFocusResult) graphStore.clearSchemaFocus();
+  }, [schemaFocus, schemaSnapshot, schemaFocusResult]);
   const openSchemaFocus = (request: FocusRequest) => {
     const bounds = sanitizeFocusBounds(request);
     setFocusBounds(bounds);
@@ -1520,8 +1607,8 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [focusShown, schemaFocusShown, connectionDetailsOpen]);
 
-  const selectWorkspaceMode = (mode: "data" | "schema" | "audit" | "design") => {
-    if (mode === "audit" || mode === "design") {
+  const selectWorkspaceMode = (mode: WorkspaceMode) => {
+    if (mode === "summary" || mode === "audit" || mode === "design") {
       graphStore.selectWorkspacePanel(mode);
       setSchemaPanelOpen(false);
       return;
@@ -1529,6 +1616,14 @@ export function App() {
     graphStore.selectWorkspacePanel("query");
     graphStore.setGraphView(mode);
     setSchemaPanelOpen(mode === "schema");
+  };
+
+  // From the Summary page: the focus view stands in front of the Data view, so that is where it
+  // opens. The focus is set first, so the Data view is never shown without it and its records
+  // are not loaded for a view that is not on screen.
+  const focusFromSummary = (model: string, id: string) => {
+    focusOn(model, id);
+    selectWorkspaceMode("data");
   };
 
   const collapseSchemaPanel = () => {
@@ -1542,8 +1637,12 @@ export function App() {
     setLoading(true);
     setDrawAnyway(false);
     setForceChosenAt(null);
+    recordsControllerRef.current?.abort();
+    recordsControllerRef.current = null;
     graphStore.beginSnapshotLoad(settings.useFixtureData);
 
+    // Connecting reads the schema and the aggregate counts, and no records: those are loaded
+    // when a view that draws them is opened (see loadRecords).
     const controller = new AbortController();
     loadControllerRef.current = controller;
     try {
@@ -1551,7 +1650,7 @@ export function App() {
         fetchSecurityStatus(settings, controller.signal),
         fetchSecurityAuditStatus(settings, controller.signal),
         fetchVisualProjection(settings, controller.signal),
-        fetchSnapshot(settings, controller.signal),
+        fetchWorkspaceOverview(settings, controller.signal),
         new Promise((resolve) => window.setTimeout(resolve, 200))
       ]);
       if (controller.signal.aborted || loadControllerRef.current !== controller) return;
@@ -1578,7 +1677,8 @@ export function App() {
           recentEvents: []
       });
       graphStore.loadVisualProjection(projection.status === "fulfilled" ? projection.value : null);
-      graphStore.loadSnapshot(loaded.value);
+      graphStore.loadOverview(loaded.value);
+      setSchemaPanelOpen(false);
       if (closeDialog) {
         graphStore.setConnectionDetailsOpen(false);
         setToast({ message: "Connected" });
@@ -1598,13 +1698,21 @@ export function App() {
   };
 
   useEffect(() => {
-    if (fixtureAutoLoaded.current || !selectedProfileId || !settings.useFixtureData || snapshot || loading) {
+    if (fixtureAutoLoaded.current || !selectedProfileId || !settings.useFixtureData || overview || loading) {
       return;
     }
 
     fixtureAutoLoaded.current = true;
     void load();
-  }, [selectedProfileId, settings.useFixtureData, snapshot, loading]);
+  }, [selectedProfileId, settings.useFixtureData, overview, loading]);
+
+  // The records are loaded when a view that draws them is on screen: the Data view (not while
+  // the focus view stands in front of it, which fetches its own) and the Design tab's preview.
+  const recordsWanted = connectionStatus === "connected" && !snapshot && recordsStatus === "none"
+    && (workspaceMode === "design" || (workspaceMode === "data" && !focusShown));
+  useEffect(() => {
+    if (recordsWanted) void loadRecords();
+  }, [recordsWanted]);
 
   useEffect(() => {
     setSelectionPanelOpen(Boolean(selectedItem));
@@ -1615,7 +1723,8 @@ export function App() {
   }, []);
 
   const executeQuery = async (mode: "query" | "explain" | "profile" = "query") => {
-    if (!selectedProfileId || !snapshot) {
+    // A typed query is answered by the service, so it needs a connection, not loaded records.
+    if (!selectedProfileId || connectionStatus !== "connected") {
       graphStore.rejectQueryCommand("Connect to a workspace before executing a query.");
       return;
     }
@@ -1721,8 +1830,12 @@ export function App() {
       />
     );
   };
-  const dataBudgetPanel = graphView === "data" ? drawingBudgetPanel(renderDimension, true) : null;
-  const designBudgetPanel = drawingBudgetPanel("2d", false);
+  // Until the records are loaded there is nothing to draw, or to hold against the budget.
+  const recordsPending = connectionStatus === "connected" && !snapshot
+    ? <RecordsPending status={recordsStatus} error={recordsError} onRetry={() => void loadRecords()} />
+    : null;
+  const dataBudgetPanel = graphView === "data" ? recordsPending ?? drawingBudgetPanel(renderDimension, true) : null;
+  const designBudgetPanel = recordsPending ?? drawingBudgetPanel("2d", false);
   // Behind either focus view, the view it was opened from keeps the selection it was left with.
   const parkedSelection = focusShown && focus ? focus.returnSelection : schemaFocus?.returnSelection ?? null;
 
@@ -1911,7 +2024,7 @@ export function App() {
 
       <div className="workspace-nav-row">
       <section className="workspace-nav" role="tablist" aria-label="Workspace mode">
-        {(["data", "schema", "audit", "design"] as const).map((mode, index, modes) => (
+        {WORKSPACE_MODES.map((mode, index, modes) => (
           <button
             key={mode}
             type="button"
@@ -1989,7 +2102,21 @@ export function App() {
       </div>
       </div>
 
-      {workspaceMode === "design" ? (
+      {workspaceMode === "summary" ? (
+        <div className="summary-workspace" role="tabpanel" id="workspace-panel-summary" aria-labelledby="workspace-tab-summary" tabIndex={0}>
+          <SummaryView
+            overview={overview}
+            limit={settings.limit}
+            connecting={loading}
+            visualProjection={effectiveVisualProjection}
+            onOpenData={() => selectWorkspaceMode("data")}
+            onOpenSchema={() => selectWorkspaceMode("schema")}
+            onFocusRecord={focusFromSummary}
+            onRefresh={() => void refreshSummary()}
+            refreshing={refreshing}
+          />
+        </div>
+      ) : workspaceMode === "design" ? (
         <div className="design-workspace" role="tabpanel" id="workspace-panel-design" aria-labelledby="workspace-tab-design" tabIndex={0}>
           <ProjectionOverlayControls
             projection={visualProjection}
@@ -2137,16 +2264,16 @@ export function App() {
                       }}>
                         <label>
                           Focus model
-                          <select value={focusEntry.model} onChange={(event) => setFocusEntry({ ...focusEntry, model: event.target.value })} disabled={!snapshot}>
+                          <select value={focusEntry.model} onChange={(event) => setFocusEntry({ ...focusEntry, model: event.target.value })} disabled={!schemaSnapshot}>
                             <option value="">Choose</option>
-                            {[...(snapshot?.nodeModels ?? [])].sort().map((model) => (
+                            {[...(schemaSnapshot?.nodeModels ?? [])].sort().map((model) => (
                               <option value={model} key={model}>{model}</option>
                             ))}
                           </select>
                         </label>
                         <label>
                           Record id
-                          <input value={focusEntry.id} onChange={(event) => setFocusEntry({ ...focusEntry, id: event.target.value })} placeholder="520" inputMode="numeric" disabled={!snapshot} />
+                          <input value={focusEntry.id} onChange={(event) => setFocusEntry({ ...focusEntry, id: event.target.value })} placeholder="520" inputMode="numeric" disabled={!schemaSnapshot} />
                         </label>
                         <button type="submit" disabled={connectionStatus !== "connected" || !focusEntry.model || focusEntry.id.trim() === ""} title="Show this record and what hangs off it as a tree">
                           Focus
@@ -2183,10 +2310,10 @@ export function App() {
                         value={schemaFilter}
                         onChange={(event) => graphStore.setSchemaFilter(event.target.value)}
                         placeholder="model, field, or edge direction"
-                        disabled={!snapshot}
+                        disabled={!schemaSnapshot}
                       />
                     </label>
-                    <button type="button" onClick={graphStore.recordQueryExecution} disabled={!snapshot}>
+                    <button type="button" onClick={graphStore.recordQueryExecution} disabled={!schemaSnapshot}>
                       Summarize
                     </button>
                   </>

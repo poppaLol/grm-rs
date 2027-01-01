@@ -75,6 +75,23 @@ export interface FlightDeckWorkspaceTotals {
   edgeCounts: Record<string, number>;
 }
 
+/**
+ * What a workspace holds, without any of its records: the schema and the aggregate counts.
+ * The gateway answers with it from the service's schema list and typed summary, and it is all
+ * the Summary page reads.
+ */
+export interface FlightDeckWorkspaceOverview {
+  workspace: string;
+  backend: string;
+  fullWorkspace: FlightDeckWorkspaceTotals;
+  nodeModels: string[];
+  edgeModels: string[];
+  schemaNodeModels: FlightDeckSchemaNodeModel[];
+  schemaEdgeModels: FlightDeckSchemaEdgeModel[];
+  schemaEdges: FlightDeckSchemaEdge[];
+  source: "service" | "fixture";
+}
+
 export interface FlightDeckSnapshotTotals {
   nodeCount: number;
   edgeCount: number;
@@ -319,7 +336,7 @@ export interface NormalizedGraphSnapshot {
   partialReason?: string;
 }
 
-export type WorkspacePanel = "query" | "audit" | "design";
+export type WorkspacePanel = "summary" | "query" | "audit" | "design";
 export type GraphView = "data" | "schema";
 export type QueryExecutionKind = "query" | "explain" | "profile";
 export type QueryEvidenceProvenance = "service" | "local_summary" | "unsupported";

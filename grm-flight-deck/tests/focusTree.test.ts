@@ -503,6 +503,8 @@ test("the fixture gives a roadmap item slices of mixed status, subordinate recor
 
 test("the store keeps a trail while drilling down and returns to the earlier selection", () => {
   const store = createFlightDeckGraphStore();
+  // The Data view: the store opens on the Summary page.
+  store.selectWorkspacePanel("query");
   store.loadSnapshot({ ...GRAPH, nodes: GRAPH.nodes.filter((entry) => entry.model !== "Criterion"), edges: [] });
   store.selectGraphItem({ kind: "node", id: "10" });
 
