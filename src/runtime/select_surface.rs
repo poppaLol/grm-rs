@@ -344,7 +344,7 @@ pub struct SelectArguments {
     pub steps: Vec<SelectStepArguments>,
     /// The columns of each row, in order. At least one.
     #[serde(default)]
-    pub columns: Vec<SelectColumn>,
+    pub columns: Vec<SelectColumnArguments>,
     /// How the rows are ordered. Earlier terms decide first.
     #[serde(default)]
     pub order: Vec<SelectOrderArguments>,
@@ -384,6 +384,19 @@ pub struct SelectStepArguments {
     /// Filters on the node at the end of this step, keyed as `filters` is.
     #[serde(default)]
     pub end_filters: BTreeMap<String, Value>,
+}
+
+/// One column as a structured surface takes it: the whole node or edge at
+/// the position `var`, or one `field` of it, with an optional `name` for the
+/// column in the result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectColumnArguments {
+    pub var: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// One order term as a structured surface takes it: either `column`, the
@@ -479,7 +492,20 @@ impl SelectArguments {
             id: self.id,
             predicates: filter_predicates(self.filters),
             steps,
-            columns: self.columns,
+            columns: self
+                .columns
+                .into_iter()
+                .map(|column| {
+                    let written = match column.field {
+                        Some(field) => SelectColumn::field(column.var, field),
+                        None => SelectColumn::var(column.var),
+                    };
+                    match column.name {
+                        Some(name) => written.named(name),
+                        None => written,
+                    }
+                })
+                .collect(),
             order,
             distinct: self.distinct,
             limit: usize_argument(self.limit, "limit")?,

@@ -304,6 +304,14 @@ fn structured_arguments_refuse_what_is_not_an_argument() {
     );
     assert!(error.contains("invalid select arguments"), "{error}");
     assert!(error.contains("query"), "{error}");
+    for misplaced in [
+        json!({"model": "A", "columns": [{"var": "root", "sum": "n"}]}),
+        json!({"model": "A", "steps": [{"dir": "out", "model": "B", "via": "out:L:B"}]}),
+        json!({"model": "A", "order": [{"column": "a", "desc": true}]}),
+    ] {
+        let error = message(SelectArguments::from_json(misplaced.clone()).unwrap_err());
+        assert!(error.contains("unknown field"), "{misplaced}: {error}");
+    }
 
     let order = |term: Value| {
         SelectArguments::from_json(json!({"model": "A", "order": [term]}))

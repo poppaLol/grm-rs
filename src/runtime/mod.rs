@@ -78,7 +78,9 @@ pub use select::{
     SelectCell, SelectColumn, SelectColumnInfo, SelectColumnKind, SelectOrder, SelectOrderBy,
     SelectRequest, SelectResponse, SelectStep,
 };
-pub use select_surface::{SelectArguments, SelectOrderArguments, SelectStepArguments};
+pub use select_surface::{
+    SelectArguments, SelectColumnArguments, SelectOrderArguments, SelectStepArguments,
+};
 pub use session::{
     CliSession, DEFAULT_MAX_SELECT_PATHS, SessionCompactSummary, SessionFindResult, SessionState,
     write_link_show, write_model_show,
