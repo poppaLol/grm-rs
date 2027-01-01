@@ -135,6 +135,111 @@ async fn updates_reject_id_and_endpoint_keys_in_both_modes() {
     );
 }
 
+/// Issue #216: one mistake gets one error, whichever mode is used. When a find
+/// has two mistakes, both modes report the one the engine meets first: it
+/// checks the root filters, then the `end.` filters, then the `edge.` filters,
+/// each in the order they were typed (an `edge.find` in the order of the field
+/// names). A traversal filter without a traversal is refused in the same words,
+/// and a link is called a link on create as it is on update and in a filter.
+#[tokio::test]
+async fn bad_filters_and_unknown_link_fields_report_the_same_error_in_both_modes() {
+    let parity = Parity::after_setup(&[
+        // 1. An unknown field together with a bad value: the first is reported.
+        "node.find S nope=1 n=abc",
+        "node.find S n=abc nope=1",
+        "edge.find L nope=1 note=abc",
+        "edge.find L note=abc nope=1",
+        "node.find S via=out:L:T end.nope=1 edge.note=abc",
+        "node.find S via=out:L:T edge.nope=1 end.label=x n=abc",
+        "node.find S nope=1 via=out:L:T end.nope=1",
+        "session.explain node.find S nope=1 n=abc",
+        "session.profile edge.find L nope=1 note=abc",
+        // A bad value alone is still reported as a bad value.
+        "node.find S n=abc",
+        "node.find S via=out:L:T edge.note=abc",
+        // 2. A traversal filter without a traversal.
+        "node.find S end.n=1",
+        "node.find S edge.note=1",
+        "node.find S return=root",
+        // 3. A link is a link.
+        "edge.create L from=1 to=3 on=2026-10-09 nope=1",
+        "edge.update L 1 nope=1",
+        "edge.find L nope=1",
+    ])
+    .await;
+    parity.assert_same();
+    const BAD_N: &str = "constraint violation: predicate field 'n' for model 'S' must be int: \
+                         expected int value, got 'abc'\n";
+    assert_eq!(
+        parity.local.sections,
+        [
+            "constraint violation: unknown field 'nope' for model 'S'\n",
+            BAD_N,
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+            "constraint violation: unknown field 'nope' for model 'T'\n",
+            BAD_N,
+            "constraint violation: unknown field 'nope' for model 'S'\n",
+            "constraint violation: unknown field 'nope' for model 'S'\n",
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+            BAD_N,
+            "constraint violation: predicate field 'note' for link 'L' must be int: \
+             expected int value, got 'abc'\n",
+            "constraint violation: traversal filters require at least one traversal step\n",
+            "constraint violation: traversal filters require at least one traversal step\n",
+            "constraint violation: return=root|end|edge is only supported with traversal steps\n",
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+            "constraint violation: unknown field 'nope' for link 'L'\n",
+        ]
+    );
+}
+
+/// Issue #216: what the engine refuses before it looks at any value is
+/// reported in both modes even when a value is bad as well.
+#[tokio::test]
+async fn a_refused_find_shape_is_reported_before_a_bad_value_in_both_modes() {
+    let parity = Parity::after_setup(&[
+        "node.find S end.n=1 n=abc",
+        "node.find S return=root n=abc",
+        "node.find S sid>1 n=abc",
+        "node.find S n=abc sid>1",
+        "edge.find L lid>1 note=abc",
+        "edge.find L note=abc lid!=1",
+        // A good id filter is not a mistake: a bad value beside it is reported.
+        "node.find S sid=1 n=abc",
+        "edge.find L lid=1 note=abc",
+        "node.find S sid=1 n=3",
+        "edge.find L lid=1 note=4",
+        // An id that is not one is refused before any value is looked at.
+        "node.find S sid=abc n=abc",
+        "node.find S n=abc sid=abc",
+        "edge.find L lid=abc note=abc",
+    ])
+    .await;
+    parity.assert_same();
+    assert_eq!(
+        parity.local.sections,
+        [
+            "constraint violation: traversal filters require at least one traversal step\n",
+            "constraint violation: return=root|end|edge is only supported with traversal steps\n",
+            "constraint violation: backend id filter 'sid' only supports '='\n",
+            "constraint violation: backend id filter 'sid' only supports '='\n",
+            "constraint violation: special filter 'lid' only supports '='\n",
+            "constraint violation: special filter 'lid' only supports '='\n",
+            "constraint violation: predicate field 'n' for model 'S' must be int: \
+             expected int value, got 'abc'\n",
+            "constraint violation: predicate field 'note' for link 'L' must be int: \
+             expected int value, got 'abc'\n",
+            "1 nodes matched model 'S'.\nNode S sid=1 {n=3 name=alpha when=2026-10-09}\n",
+            "1 edges matched link 'L'.\nEdge L lid=1 from=1 to=3 {note=4 on=2026-10-09}\n",
+            "constraint violation: sid must be an int id\n",
+            "constraint violation: sid must be an int id\n",
+            "constraint violation: lid must be an int id\n",
+        ]
+    );
+}
+
 /// Difference 2: an error the service answers with prints as the local session
 /// prints it, without the gRPC status, details and metadata around it.
 #[tokio::test]

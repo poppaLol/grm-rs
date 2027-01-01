@@ -22,9 +22,10 @@
 use serde_json::Value;
 
 use super::catalog::{RuntimeField, RuntimeNodeModel, RuntimeRelModel, SessionModelCatalog};
+use super::command_input::parse_int_id;
 use super::ops::{
     EdgeFindRequest, NodeFindRequest, PredicateOp, PropertyPredicate, RuntimeSchemaListResponse,
-    TraversalDirection,
+    TraversalDirection, TraversalReturn,
 };
 use super::value::{validate_value_for_kind, value_kind_requirement};
 use crate::{GrmError, Result};
@@ -35,6 +36,7 @@ use crate::{GrmError, Result};
 pub struct FieldOwner<'a> {
     kind: &'static str,
     name: &'a str,
+    id_field: &'a str,
     fields: &'a [RuntimeField],
 }
 
@@ -44,6 +46,7 @@ impl<'a> FieldOwner<'a> {
         Self {
             kind: "model",
             name: &model.name,
+            id_field: &model.id_field_name,
             fields: &model.fields,
         }
     }
@@ -53,6 +56,7 @@ impl<'a> FieldOwner<'a> {
         Self {
             kind: "link",
             name: &link.name,
+            id_field: &link.id_field_name,
             fields: &link.fields,
         }
     }
@@ -103,6 +107,46 @@ impl<'a> FieldOwner<'a> {
             predicate.value = self.type_filter_text(&predicate.field, raw)?;
         }
         Ok(())
+    }
+
+    /// Types the text filters of one owner for a find that is sent on to be
+    /// judged, so that the mistake reported is the one the engine would
+    /// report first. The engine checks filters in the order they are given:
+    /// once one names a field that is not declared, that is its error, and a
+    /// value after it that does not fit is left as text rather than reported
+    /// here. `deferred` carries that across the owners of one find. A filter
+    /// on the id field is not a declared field and is not a mistake.
+    fn type_text_filters_in_order(
+        &self,
+        predicates: &mut [PropertyPredicate],
+        deferred: &mut bool,
+    ) -> Result<()> {
+        for predicate in predicates {
+            let Value::String(raw) = &predicate.value else {
+                continue;
+            };
+            if self.field(&predicate.field).is_none() {
+                *deferred |= predicate.field != self.id_field;
+                continue;
+            }
+            match self.type_filter_text(&predicate.field, raw) {
+                Ok(value) => predicate.value = value,
+                Err(_) if *deferred => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a filter on the id field is one the engine refuses, which it
+    /// does before it looks at any value: an operator other than `=`, or
+    /// text that is not an integer id.
+    fn has_refused_id_filter(&self, predicates: &[PropertyPredicate]) -> bool {
+        predicates.iter().any(|predicate| {
+            predicate.field == self.id_field
+                && (predicate.op != PredicateOp::Eq
+                    || matches!(&predicate.value, Value::String(raw) if parse_int_id(raw, "id").is_err()))
+        })
     }
 
     fn declared(&self, field: &str) -> Result<&'a RuntimeField> {
@@ -256,17 +300,41 @@ impl NodeFindRequest {
     ///
     /// Models, links and fields the schema does not know are left as text so
     /// the service reports them.
+    ///
+    /// A value that does not fit its field is an error here only when it is
+    /// the first mistake the engine would report. The engine refuses a
+    /// traversal filter without a traversal, and an id filter with an
+    /// operator other than `=` or an id that is not one, before it looks at
+    /// any value; and it checks
+    /// the root filters, then the `end.` filters, then the `edge.` filters,
+    /// each in the order given, so a filter on an unknown field is reported
+    /// before a bad value that follows it. In those cases the value is left
+    /// as text and the request is sent on, so the same command gets the same
+    /// error from a local session and from a service.
     pub fn type_text_filters(&mut self, schema: &impl SchemaModels) -> Result<()> {
         let Some(models) = NodeFindModels::resolve(self, schema) else {
             return Ok(());
         };
-        FieldOwner::model(models.root).type_text_filters(&mut self.predicates)?;
+        let root = FieldOwner::model(models.root);
+        let traversal_parts_without_traversal = self.traversals.is_empty()
+            && (!self.end_predicates.is_empty()
+                || !self.edge_predicates.is_empty()
+                || self
+                    .return_mode
+                    .is_some_and(|mode| mode != TraversalReturn::End));
+        if traversal_parts_without_traversal || root.has_refused_id_filter(&self.predicates) {
+            return Ok(());
+        }
+        let mut deferred = false;
+        root.type_text_filters_in_order(&mut self.predicates, &mut deferred)?;
         let Some(end) = models.end else {
             return Ok(());
         };
-        FieldOwner::model(end).type_text_filters(&mut self.end_predicates)?;
+        FieldOwner::model(end)
+            .type_text_filters_in_order(&mut self.end_predicates, &mut deferred)?;
         if let Some(link) = models.last_link {
-            FieldOwner::link(link).type_text_filters(&mut self.edge_predicates)?;
+            FieldOwner::link(link)
+                .type_text_filters_in_order(&mut self.edge_predicates, &mut deferred)?;
         }
         Ok(())
     }
@@ -283,7 +351,11 @@ impl EdgeFindRequest {
     /// user gave; see [`NodeFindRequest::type_text_filters`].
     pub fn type_text_filters(&mut self, schema: &impl SchemaModels) -> Result<()> {
         if let Some(link) = schema.link(&self.model) {
-            FieldOwner::link(link).type_text_filters(&mut self.predicates)?;
+            let link = FieldOwner::link(link);
+            if link.has_refused_id_filter(&self.predicates) {
+                return Ok(());
+            }
+            link.type_text_filters_in_order(&mut self.predicates, &mut false)?;
         }
         Ok(())
     }
@@ -881,6 +953,98 @@ mod tests {
             "constraint violation: predicate field 'i' for link 'Joins' must be int: \
              expected int value, got 'abc'"
         );
+    }
+
+    /// The engine checks a find's filters in order and reports the first
+    /// mistake. Typing reports a value that does not fit only when nothing the
+    /// engine would refuse comes before it; otherwise the value stays text and
+    /// the request is sent on for the engine to answer.
+    #[test]
+    fn a_bad_value_is_reported_only_when_it_is_the_first_mistake() {
+        let schema = schema();
+        let bad_i = "constraint violation: predicate field 'i' for model 'Thing' must be int: \
+                     expected int value, got 'abc'";
+        let via = ("via", "out:Joins:Thing");
+        let typing = |terms: &[(&str, &str)]| {
+            let mut request = node_find("Thing", terms);
+            let outcome = request.type_text_filters(&schema);
+            (request, outcome.map_err(|error| error.to_string()))
+        };
+
+        // The bad value comes first: it is the error.
+        for terms in [
+            &[("i", "abc"), ("nope", "1")][..],
+            &[("i", "abc"), via, ("end.nope", "1")],
+            &[("thing_id", "1"), ("i", "abc")],
+        ] {
+            assert_eq!(typing(terms).1.unwrap_err(), bad_i, "{terms:?}");
+        }
+
+        // An unknown field comes first, on the root or on an earlier part of
+        // the traversal: nothing is reported, and what fits is still typed.
+        let (request, outcome) = typing(&[("nope", "1"), ("i", "abc"), ("f", "1.5")]);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(
+            values(&request.predicates),
+            [&json!("1"), &json!("abc"), &json!(1.5)]
+        );
+        for terms in [
+            &[via, ("nope", "1"), ("end.i", "abc")][..],
+            &[via, ("nope", "1"), ("edge.i", "abc")],
+            &[via, ("end.nope", "1"), ("edge.i", "abc")],
+            &[via, ("end.nope", "1"), ("end.i", "abc")],
+        ] {
+            assert_eq!(typing(terms).1, Ok(()), "{terms:?}");
+        }
+        // The edge filters are checked after the end filters.
+        assert_eq!(
+            typing(&[via, ("edge.nope", "1"), ("end.i", "abc")])
+                .1
+                .unwrap_err(),
+            bad_i
+        );
+
+        // What the engine refuses before it looks at a value: nothing is
+        // typed, wherever the bad value stands.
+        for terms in [
+            &[("end.i", "1"), ("i", "abc")][..],
+            &[("edge.i", "1"), ("i", "abc")],
+            &[("return", "root"), ("i", "abc")],
+            &[("i", "abc"), ("thing_id>", "1")],
+            &[("i", "abc"), ("thing_id", "one")],
+        ] {
+            let (request, outcome) = typing(terms);
+            assert_eq!(outcome, Ok(()), "{terms:?}");
+            assert!(request.has_text_filters(), "{terms:?}");
+        }
+
+        // The same for an edge find, whose filters are in field-name order.
+        let edge_find = |filters: &[(&str, &str)]| {
+            let mut request = EdgeFindRequest::from_adapter_filter_values(
+                "Joins",
+                filters
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), json!(value)))
+                    .collect(),
+            )
+            .unwrap();
+            request
+                .type_text_filters(&schema)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(edge_find(&[("a_nope", "1"), ("i", "abc")]), Ok(()));
+        assert_eq!(edge_find(&[("i", "abc"), ("join_id>", "1")]), Ok(()));
+        assert_eq!(edge_find(&[("i", "abc"), ("join_id", "one")]), Ok(()));
+        for filters in [
+            &[("i", "abc"), ("z_nope", "1")][..],
+            &[("i", "abc"), ("join_id", "1")],
+        ] {
+            assert_eq!(
+                edge_find(filters).unwrap_err(),
+                "constraint violation: predicate field 'i' for link 'Joins' must be int: \
+                 expected int value, got 'abc'"
+            );
+        }
     }
 
     #[test]

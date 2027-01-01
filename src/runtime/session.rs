@@ -1470,8 +1470,7 @@ impl SessionState {
             .catalog
             .get_rel_model(model_name)
             .ok_or(crate::GrmError::NotFound)?;
-        let props =
-            validate_update_props("relationship model", &model.name, &model.fields, &values)?;
+        let props = validate_update_props("link", &model.name, &model.fields, &values)?;
 
         let existing = self
             .find_relationships(
@@ -2707,13 +2706,11 @@ impl SessionState {
         if query.traversals.is_empty() {
             if !query.end_predicates.is_empty() || !query.edge_predicates.is_empty() {
                 return Err(crate::GrmError::Constraint(
-                    "traversal filters require at least one traversal step".into(),
+                    TRAVERSAL_FILTERS_NEED_A_TRAVERSAL.into(),
                 ));
             }
             if query.return_mode != SessionTraversalReturn::End {
-                return Err(crate::GrmError::Constraint(
-                    "return=root|end|edge is only supported with traversal steps".into(),
-                ));
+                return Err(crate::GrmError::Constraint(RETURN_NEEDS_A_TRAVERSAL.into()));
             }
         }
 
@@ -6240,6 +6237,13 @@ fn compare_optional_rels(
     }
 }
 
+/// What a find that filters on a traversal it does not make is told, whether
+/// it arrived as command text or as a typed request.
+const TRAVERSAL_FILTERS_NEED_A_TRAVERSAL: &str =
+    "traversal filters require at least one traversal step";
+const RETURN_NEEDS_A_TRAVERSAL: &str =
+    "return=root|end|edge is only supported with traversal steps";
+
 fn parse_node_find_query(
     filters: &BTreeMap<String, String>,
     model: &RuntimeNodeModel,
@@ -6313,13 +6317,11 @@ fn parse_node_find_terms(
     if query.traversals.is_empty() {
         if !query.end_predicates.is_empty() || !query.edge_predicates.is_empty() {
             return Err(crate::GrmError::Constraint(
-                "traversal filters require at least one via= traversal".into(),
+                TRAVERSAL_FILTERS_NEED_A_TRAVERSAL.into(),
             ));
         }
         if query.return_mode != SessionTraversalReturn::End {
-            return Err(crate::GrmError::Constraint(
-                "return=root|end|edge is only supported with via= traversal".into(),
-            ));
+            return Err(crate::GrmError::Constraint(RETURN_NEEDS_A_TRAVERSAL.into()));
         }
     }
     Ok(query)

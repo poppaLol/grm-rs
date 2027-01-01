@@ -102,6 +102,19 @@ where.
   date`). This applies to writes, filters and imports, for all six tagged
   types; which values are accepted is unchanged. Rust callers can build the
   same text with `value_kind_requirement`.
+- **One mistake, one error, in a local session and against a service.** A
+  find with two mistakes could report a different one in each CLI mode,
+  because the service-mode CLI typed the values before the service looked at
+  the fields. Every surface that types filter text now reports a bad value
+  only when it is the first mistake the engine would report: the engine
+  checks the root filters, then `end.`, then `edge.`, in the order given, so
+  `node.find P nope=1 i=abc` says `unknown field 'nope' for model 'P'`
+  everywhere. Two messages change so that each has one wording: a traversal
+  filter without a traversal is `traversal filters require at least one
+  traversal step` (the local session said `via= traversal`), likewise
+  `return=root|end|edge is only supported with traversal steps`; and an
+  unknown or ill-typed field of a link says `for link 'L'` on create and on a
+  structured update, where it said `for relationship model 'L'`.
 
 ## 0.4.0
 
