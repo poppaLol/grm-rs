@@ -179,7 +179,8 @@ print(result["counts"])
 ### Data Shape Notes
 
 - Field definitions are Python dicts with `name`, `type`, and `required`
-- Supported field types are `string`, `int`, `float`, and `bool`
+- Supported field types are `string`, `int`, `float`, `bool`, `bytes`, `decimal`, `date`, `datetime`, `duration`, and `uuid`
+- For the typed fields, pass Python's own `datetime.datetime` (with a timezone), `datetime.date`, `decimal.Decimal`, `uuid.UUID` or `bytes`; reads return tagged dicts such as `{"$grm_type": "date", "value": "2026-10-08"}`. See [Typed Values](../grm-python/README.md#typed-values)
 - `model_create(SomeClass)` and `node_create(instance)` are optional typed-object conveniences; pass `id_field="..."` or define `__grm_id_field__ = "..."` on the class
 - The Python method names mostly mirror the CLI commands with `_` instead of `.`, such as `model_create`, `node_find`, and `edge_update`
 - `session.batch(...)` accepts structured operation dicts for schema, node, and edge creates/updates/deletes; deletes require `allow_deletes=True`, and node creates can define batch-local refs for later edge endpoints

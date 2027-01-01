@@ -79,6 +79,46 @@ def check_create_or_open_and_missing_workspace(endpoint: str, root: Path) -> Non
     assert [note["props"]["text"] for note in second.node_find("Note")] == ["kept"]
     assert (root / "python-create-or-open.bin").exists()
 
+    # Python's own typed values go to the service as the typed values it
+    # stores, exactly as they do in an embedded session.
+    import datetime as dt
+    from decimal import Decimal
+
+    second.model_create(
+        "Reading",
+        "readingId",
+        [
+            {"name": "at", "type": "datetime", "required": True},
+            {"name": "amount", "type": "decimal", "required": True},
+        ],
+    )
+    plus_one = dt.timezone(dt.timedelta(hours=1))
+    reading = second.node_create(
+        "Reading",
+        {
+            "at": dt.datetime(2026, 10, 8, 7, 58, tzinfo=plus_one),
+            "amount": Decimal("7.50"),
+        },
+    )
+    assert reading["props"] == {
+        "at": {"$grm_type": "datetime", "value": "2026-10-08T06:58:00Z"},
+        "amount": {"$grm_type": "decimal", "value": "7.5"},
+    }, reading["props"]
+    found = second.node_find(
+        "Reading",
+        {
+            "at": dt.datetime(2026, 10, 8, 6, 58, tzinfo=dt.timezone.utc),
+            "amount<=": Decimal("7.5"),
+        },
+    )
+    assert [node["id"] for node in found] == [reading["id"]]
+    try:
+        second.node_find("Reading", {"at": dt.datetime(2026, 10, 8, 6, 58)})
+    except TypeError as exc:
+        assert "naive datetime" in str(exc)
+    else:
+        raise AssertionError("a naive datetime must be refused")
+
     # It never chooses a storage format version: only create does.
     try:
         ServiceSession(

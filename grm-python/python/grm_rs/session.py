@@ -23,7 +23,7 @@ from .typing import (
     Node,
     NodeModelDescription,
     ProfileResult,
-    PropertyMap,
+    PropertyInputMap,
     ServiceWorkspaceMode,
     TraversalReturn,
     TraversalStep,
@@ -127,14 +127,14 @@ class _SyncGraphAdapter:
 
     @overload
     def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     @overload
     def node_create(self, model_name: object) -> Node: ...
 
     def node_create(
-        self, model_name: Union[str, object], values: Optional[PropertyMap] = None
+        self, model_name: Union[str, object], values: Optional[PropertyInputMap] = None
     ) -> Node:
         if isinstance(model_name, str):
             return cast(Node, self._native.node_create(model_name, values))
@@ -151,7 +151,7 @@ class _SyncGraphAdapter:
         model_name: str,
         from_id: GraphId,
         to_id: GraphId,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
 
     @overload
@@ -162,7 +162,7 @@ class _SyncGraphAdapter:
         model_name: Union[str, object],
         from_id: Optional[GraphId] = None,
         to_id: Optional[GraphId] = None,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge:
         if isinstance(model_name, str):
             if from_id is None or to_id is None:
@@ -203,7 +203,7 @@ class _SyncGraphAdapter:
         return cast(List[LinkModelDescription], self._native.link_list())
 
     def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node:
         return cast(Node, self._native.node_update(model_name, node_id, values))
 
@@ -242,7 +242,7 @@ class _SyncGraphAdapter:
         )
 
     def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge:
         return cast(Edge, self._native.edge_update(model_name, edge_id, values))
 

@@ -14,17 +14,18 @@ use grm_rs::{
     EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
     ExplainRequest, FieldSpec, FieldValueType, GraphClient, KernelValue, MigrationOperator,
     Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
-    NodeUpdateRequest, OrderDirection, OrderSpec, ProfileRequest, PropertyPredicate, QueryRequest,
-    QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest, RuntimeResponse,
-    RuntimeSchemaListResponse, RuntimeValueType, SessionBatchParams, SessionFindResult,
-    SessionState, StoredNode, StoredRel, TraversalDirection, TraversalReturn, TraversalStepRequest,
-    WorkspaceCreateOptions,
+    NodeUpdateRequest, OrderDirection, OrderSpec, PrimitiveKind, ProfileRequest, PropertyPredicate,
+    QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
+    RuntimeResponse, RuntimeSchemaListResponse, RuntimeValueType, SessionBatchParams,
+    SessionFindResult, SessionState, StoredNode, StoredRel, TraversalDirection, TraversalReturn,
+    TraversalStepRequest, WorkspaceCreateOptions,
 };
 use grm_service_api::{GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceMode};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyModule};
+use pyo3::sync::GILOnceCell;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyFloat, PyList, PyModule, PyString};
 use serde_json::{json, Value};
 
 create_exception!(_grm_rs, PyGrmError, pyo3::exceptions::PyException);
@@ -1329,7 +1330,7 @@ impl PyNeo4jSession {
                 &self.state,
                 NodeCreateRequest {
                     model: model_name.to_string(),
-                    props: extract_json_map(values)?,
+                    props: extract_backend_json_map(values)?,
                 },
             ),
         )?;
@@ -1345,7 +1346,7 @@ impl PyNeo4jSession {
     ) -> PyResult<PyObject> {
         let mut request = NodeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
-            extract_json_map(filters)?,
+            extract_backend_json_map(filters)?,
         )
         .map_err(grm_err)?;
         request
@@ -1383,7 +1384,7 @@ impl PyNeo4jSession {
                     model: model_name.to_string(),
                     from: from_id,
                     to: to_id,
-                    props: extract_json_map(values)?,
+                    props: extract_backend_json_map(values)?,
                 },
             ),
         )?;
@@ -1406,7 +1407,7 @@ impl PyNeo4jSession {
                 NodeUpdateRequest {
                     model: model_name.to_string(),
                     id: node_id,
-                    props: extract_json_map(values)?,
+                    props: extract_backend_json_map(values)?,
                 },
             ),
         )?;
@@ -1436,7 +1437,7 @@ impl PyNeo4jSession {
     ) -> PyResult<PyObject> {
         let mut request = EdgeFindRequest::from_adapter_filter_values(
             model_name.to_string(),
-            extract_json_map(filters)?,
+            extract_backend_json_map(filters)?,
         )
         .map_err(grm_err)?;
         request
@@ -1466,7 +1467,7 @@ impl PyNeo4jSession {
                 EdgeUpdateRequest {
                     model: model_name.to_string(),
                     id: edge_id,
-                    props: extract_json_map(values)?,
+                    props: extract_backend_json_map(values)?,
                 },
             ),
         )?;
@@ -1497,7 +1498,7 @@ impl PyNeo4jSession {
         allow_deletes: bool,
     ) -> PyResult<PyObject> {
         let params_value = Value::Object(serde_json::Map::from_iter([
-            ("ops".to_string(), py_any_to_json_value(ops)?),
+            ("ops".to_string(), py_any_to_backend_json_value(ops)?),
             ("atomic".to_string(), Value::Bool(atomic)),
             ("response".to_string(), Value::String(response.to_string())),
             ("allow_deletes".to_string(), Value::Bool(allow_deletes)),
@@ -1755,13 +1756,34 @@ fn extract_string_map(input: Option<&Bound<'_, PyDict>>) -> PyResult<BTreeMap<St
         let key = key
             .extract::<String>()
             .map_err(|_| PyTypeError::new_err("mapping keys must be strings"))?;
-        values.insert(key, python_value_to_string(&value)?);
+        let text = match native_typed_text(&value)? {
+            Some((kind, text)) => canonical_typed_text(kind, &text)?,
+            None => python_value_to_string(&value)?,
+        };
+        values.insert(key, text);
     }
 
     Ok(values)
 }
 
+/// The properties or filters of a workspace session request. A value may be
+/// one of Python's own typed values; see [`native_typed_text`].
 fn extract_json_map(input: Option<&Bound<'_, PyDict>>) -> PyResult<BTreeMap<String, Value>> {
+    extract_json_map_with(input, NativeValues::Typed)
+}
+
+/// The properties or filters of a request to a backend that takes no native
+/// Python typed values.
+fn extract_backend_json_map(
+    input: Option<&Bound<'_, PyDict>>,
+) -> PyResult<BTreeMap<String, Value>> {
+    extract_json_map_with(input, NativeValues::NotSupported)
+}
+
+fn extract_json_map_with(
+    input: Option<&Bound<'_, PyDict>>,
+    natives: NativeValues,
+) -> PyResult<BTreeMap<String, Value>> {
     let mut values = BTreeMap::new();
     let Some(input) = input else {
         return Ok(values);
@@ -1771,7 +1793,7 @@ fn extract_json_map(input: Option<&Bound<'_, PyDict>>) -> PyResult<BTreeMap<Stri
         let key = key
             .extract::<String>()
             .map_err(|_| PyTypeError::new_err("mapping keys must be strings"))?;
-        values.insert(key, py_any_to_json_value(&value)?);
+        values.insert(key, py_to_json_value(&value, natives)?);
     }
 
     Ok(values)
@@ -1933,13 +1955,36 @@ fn py_dict_to_json_object(input: Option<&Bound<'_, PyDict>>) -> PyResult<Value> 
         let key = key
             .extract::<String>()
             .map_err(|_| PyTypeError::new_err("query parameter keys must be strings"))?;
-        values.insert(key, py_any_to_json_value(&value)?);
+        values.insert(key, py_any_to_backend_json_value(&value)?);
     }
 
     Ok(Value::Object(values))
 }
 
+/// What a conversion does with one of Python's own typed values: a
+/// `datetime`, `date`, `Decimal`, `UUID` or `bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeValues {
+    /// A workspace session: the value becomes the tagged typed value GRM
+    /// stores, in the canonical form the core requires.
+    Typed,
+    /// A backend with no such values: they are refused. A `Decimal` is still
+    /// read as the float it always was here.
+    NotSupported,
+}
+
+/// A value of a workspace session request, which may hold Python's own typed
+/// values at any depth (a batch carries its properties inside its operations).
 fn py_any_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
+    py_to_json_value(value, NativeValues::Typed)
+}
+
+/// A value for a backend that takes no native Python typed values.
+fn py_any_to_backend_json_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
+    py_to_json_value(value, NativeValues::NotSupported)
+}
+
+fn py_to_json_value(value: &Bound<'_, PyAny>, natives: NativeValues) -> PyResult<Value> {
     if value.is_none() {
         return Ok(Value::Null);
     }
@@ -1948,6 +1993,18 @@ fn py_any_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if let Ok(value) = value.extract::<i64>() {
         return Ok(Value::from(value));
+    }
+    // A plain float or str is the common case and is never a typed value.
+    let plain = value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyString>();
+    if !plain {
+        match natives {
+            NativeValues::Typed => {
+                if let Some((kind, text)) = native_typed_text(value)? {
+                    return canonical_typed_value(kind, &text);
+                }
+            }
+            NativeValues::NotSupported => refuse_native_typed_value(value)?,
+        }
     }
     if let Ok(value) = value.extract::<f64>() {
         return Ok(Value::from(value));
@@ -1961,20 +2018,192 @@ fn py_any_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
             let key = key
                 .extract::<String>()
                 .map_err(|_| PyTypeError::new_err("JSON object keys must be strings"))?;
-            values.insert(key, py_any_to_json_value(&value)?);
+            values.insert(key, py_to_json_value(&value, natives)?);
         }
         return Ok(Value::Object(values));
     }
     if let Ok(list) = value.downcast::<PyList>() {
         let mut values = Vec::with_capacity(list.len());
         for item in list {
-            values.push(py_any_to_json_value(&item)?);
+            values.push(py_to_json_value(&item, natives)?);
         }
         return Ok(Value::Array(values));
     }
-    Err(PyTypeError::new_err(
-        "JSON values must be None, bool, int, float, string, dict, or list",
-    ))
+    Err(PyTypeError::new_err(match natives {
+        NativeValues::Typed => {
+            "graph values must be None, bool, int, float, str, datetime, date, Decimal, UUID, \
+             bytes, dict, or list"
+        }
+        NativeValues::NotSupported => {
+            "JSON values must be None, bool, int, float, string, dict, or list"
+        }
+    }))
+}
+
+/// The Python classes whose instances are typed values, looked up once.
+struct NativeTypes {
+    datetime: PyObject,
+    date: PyObject,
+    timedelta: PyObject,
+    utc: PyObject,
+    decimal: PyObject,
+    uuid: PyObject,
+}
+
+static NATIVE_TYPES: GILOnceCell<NativeTypes> = GILOnceCell::new();
+
+fn native_types(py: Python<'_>) -> PyResult<&'static NativeTypes> {
+    NATIVE_TYPES.get_or_try_init(py, || {
+        let datetime = py.import_bound("datetime")?;
+        Ok(NativeTypes {
+            datetime: datetime.getattr("datetime")?.unbind(),
+            date: datetime.getattr("date")?.unbind(),
+            timedelta: datetime.getattr("timedelta")?.unbind(),
+            utc: datetime.getattr("timezone")?.getattr("utc")?.unbind(),
+            decimal: py.import_bound("decimal")?.getattr("Decimal")?.unbind(),
+            uuid: py.import_bound("uuid")?.getattr("UUID")?.unbind(),
+        })
+    })
+}
+
+/// Reads one of Python's own typed values as the GRM type it stands for and
+/// the text of that value, or `None` when `value` is not one.
+///
+/// | Python | GRM | Text |
+/// | --- | --- | --- |
+/// | `datetime.datetime` with a UTC offset | `datetime` | the same instant in UTC |
+/// | `datetime.date` | `date` | `YYYY-MM-DD` |
+/// | `decimal.Decimal`, finite | `decimal` | plain digits, no exponent, no trailing zeros |
+/// | `uuid.UUID` | `uuid` | lower-case hyphenated |
+/// | `bytes` | `bytes` | standard base64 with padding |
+///
+/// Nothing is guessed. A datetime without a UTC offset names no instant, a NaN
+/// or an infinite Decimal is no number, and a `timedelta` has no mapping here;
+/// each is refused with a `TypeError` that says so. The text is not yet the
+/// stored value: [`canonical_typed_value`] has the core parse it, so the
+/// canonical form is the core's and not a second one written here.
+fn native_typed_text(value: &Bound<'_, PyAny>) -> PyResult<Option<(PrimitiveKind, String)>> {
+    let py = value.py();
+    if let Ok(bytes) = value.downcast::<PyBytes>() {
+        let encoded = py
+            .import_bound("base64")?
+            .call_method1("b64encode", (bytes,))?
+            .call_method1("decode", ("ascii",))?
+            .extract::<String>()?;
+        return Ok(Some((PrimitiveKind::Bytes, encoded)));
+    }
+    let types = native_types(py)?;
+    // A datetime is also a date, so it is looked for first.
+    if value.is_instance(types.datetime.bind(py))? {
+        if value.call_method0("utcoffset")?.is_none() {
+            return Err(PyTypeError::new_err(
+                "naive datetime values are not accepted: a datetime without a timezone names \
+                 no instant, and GRM will not guess one. Give it a timezone first, for example \
+                 value.replace(tzinfo=datetime.timezone.utc) if it is already in UTC, or \
+                 value.astimezone() if it is in this machine's local time",
+            ));
+        }
+        let text = value
+            .call_method1("astimezone", (types.utc.bind(py),))?
+            .call_method0("isoformat")?
+            .extract::<String>()?;
+        return Ok(Some((PrimitiveKind::DateTime, text)));
+    }
+    if value.is_instance(types.date.bind(py))? {
+        let text = value.call_method0("isoformat")?.extract::<String>()?;
+        return Ok(Some((PrimitiveKind::Date, text)));
+    }
+    if value.is_instance(types.decimal.bind(py))? {
+        if !value.call_method0("is_finite")?.extract::<bool>()? {
+            return Err(PyTypeError::new_err(
+                "Decimal values must be finite: NaN and Infinity are not decimal values",
+            ));
+        }
+        let plain = value
+            .call_method1("__format__", ("f",))?
+            .extract::<String>()?;
+        return Ok(Some((PrimitiveKind::Decimal, plain_decimal_text(&plain))));
+    }
+    if value.is_instance(types.uuid.bind(py))? {
+        return Ok(Some((
+            PrimitiveKind::Uuid,
+            value.str()?.extract::<String>()?,
+        )));
+    }
+    if value.is_instance(types.timedelta.bind(py))? {
+        return Err(PyTypeError::new_err(
+            "timedelta values are not accepted: give a duration as its tagged value, for \
+             example {\"$grm_type\": \"duration\", \"value\": \"PT1.5S\"}",
+        ));
+    }
+    Ok(None)
+}
+
+/// Writes the fixed-point digits Python gives for a finite `Decimal` the one
+/// way the core accepts a decimal: no trailing zeros after the point, no point
+/// without digits after it, and no sign on zero. The number is unchanged;
+/// `Decimal("7.50")` and `Decimal("7.5")` are the same decimal value.
+fn plain_decimal_text(fixed: &str) -> String {
+    let (negative, digits) = match fixed.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, fixed),
+    };
+    let digits = match digits.split_once('.') {
+        Some((whole, fraction)) => {
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        None => digits.to_string(),
+    };
+    let is_zero = digits.chars().all(|c| c == '0' || c == '.');
+    if negative && !is_zero {
+        format!("-{digits}")
+    } else {
+        digits
+    }
+}
+
+/// The tagged typed value the core makes of `text`. The core is the only
+/// judge of the canonical form, so text it will not take is refused here.
+fn canonical_typed_value(kind: PrimitiveKind, text: &str) -> PyResult<Value> {
+    grm_rs::parse_typed_value(kind, text).map_err(|error| {
+        PyTypeError::new_err(format!(
+            "cannot write this Python value as a GRM {}: {error} (got '{text}')",
+            kind.keyword()
+        ))
+    })
+}
+
+/// The canonical text of a typed value, for the places that take a filter as
+/// text and type it from the field.
+fn canonical_typed_text(kind: PrimitiveKind, text: &str) -> PyResult<String> {
+    let value = canonical_typed_value(kind, text)?;
+    match value.get("value").and_then(Value::as_str) {
+        Some(text) => Ok(text.to_string()),
+        None => Err(PyRuntimeError::new_err("a typed value is missing its text")),
+    }
+}
+
+/// Refuses Python's own typed values for a backend that has no mapping for
+/// them. A `Decimal` is let through: this backend has always read it as a
+/// float.
+fn refuse_native_typed_value(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    let py = value.py();
+    let types = native_types(py)?;
+    let native = value.is_instance_of::<PyBytes>()
+        || value.is_instance(types.date.bind(py))?
+        || value.is_instance(types.uuid.bind(py))?
+        || value.is_instance(types.timedelta.bind(py))?;
+    if native {
+        return Err(grm_err(grm_rs::GrmError::NotSupported(
+            "Python datetime, date, UUID and bytes values are not supported by this backend",
+        )));
+    }
+    Ok(())
 }
 
 fn python_value_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -2144,6 +2373,79 @@ mod tests {
     use super::*;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Server;
+
+    #[test]
+    fn a_decimal_is_written_the_one_way_the_core_accepts() {
+        for (fixed, plain) in [
+            ("7.50", "7.5"),
+            ("7.5", "7.5"),
+            ("1000", "1000"),
+            ("1000.000", "1000"),
+            ("-12.340", "-12.34"),
+            ("0.00", "0"),
+            ("-0", "0"),
+            ("-0.00", "0"),
+            ("0.000001", "0.000001"),
+            ("-0.5", "-0.5"),
+        ] {
+            assert_eq!(plain_decimal_text(fixed), plain, "{fixed}");
+            // The core takes that text as it is: nothing is left to normalise.
+            let value = grm_rs::parse_typed_value(PrimitiveKind::Decimal, plain).unwrap();
+            assert_eq!(value["value"], plain);
+        }
+    }
+
+    #[test]
+    fn a_backend_without_native_typed_values_refuses_them() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let datetime = py.import_bound("datetime").unwrap();
+            let utc = datetime
+                .getattr("timezone")
+                .unwrap()
+                .getattr("utc")
+                .unwrap();
+            let natives = [
+                datetime
+                    .getattr("date")
+                    .unwrap()
+                    .call1((2026, 10, 8))
+                    .unwrap(),
+                datetime
+                    .getattr("datetime")
+                    .unwrap()
+                    .call1((2026, 10, 8, 6, 58, 0, 0, utc))
+                    .unwrap(),
+                py.import_bound("uuid")
+                    .unwrap()
+                    .call_method0("uuid4")
+                    .unwrap(),
+                PyBytes::new_bound(py, b"grm").into_any(),
+            ];
+            for native in natives {
+                let error = py_any_to_backend_json_value(&native).unwrap_err();
+                assert!(
+                    error.to_string().contains("not supported by this backend"),
+                    "{error}"
+                );
+                // A workspace session takes the same value.
+                assert!(py_any_to_json_value(&native).unwrap().is_object());
+            }
+            // Unchanged there: a Decimal is read as a float, as it always was.
+            let decimal = py
+                .import_bound("decimal")
+                .unwrap()
+                .getattr("Decimal")
+                .unwrap()
+                .call1(("7.50",))
+                .unwrap();
+            assert_eq!(py_any_to_backend_json_value(&decimal).unwrap(), json!(7.5));
+            assert_eq!(
+                py_any_to_json_value(&decimal).unwrap(),
+                json!({"$grm_type": "decimal", "value": "7.5"})
+            );
+        });
+    }
 
     #[test]
     fn service_session_routes_supported_python_surface_through_grpc() {

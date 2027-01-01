@@ -15,7 +15,7 @@ from .typing import (
     NativeQueryRow,
     Node,
     NodeModelDescription,
-    PropertyMap,
+    PropertyInputMap,
 )
 
 
@@ -111,14 +111,14 @@ class AsyncNeo4jSession:
 
     @overload
     async def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     @overload
     async def node_create(self, model_name: object) -> Node: ...
 
     async def node_create(
-        self, model_name: Union[str, object], values: Optional[PropertyMap] = None
+        self, model_name: Union[str, object], values: Optional[PropertyInputMap] = None
     ) -> Node:
         return await asyncio.to_thread(
             partial(self._session.node_create, model_name, values),
@@ -138,7 +138,7 @@ class AsyncNeo4jSession:
         model_name: str,
         from_id: int,
         to_id: int,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
 
     @overload
@@ -149,14 +149,14 @@ class AsyncNeo4jSession:
         model_name: Union[str, object],
         from_id: Optional[int] = None,
         to_id: Optional[int] = None,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge:
         return await asyncio.to_thread(
             partial(self._session.edge_create, model_name, from_id, to_id, values),
         )
 
     async def node_update(
-        self, model_name: str, node_id: int, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: int, values: Optional[PropertyInputMap] = None
     ) -> Node:
         return await asyncio.to_thread(
             partial(self._session.node_update, model_name, node_id, values),
@@ -173,7 +173,7 @@ class AsyncNeo4jSession:
         )
 
     async def edge_update(
-        self, model_name: str, edge_id: int, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: int, values: Optional[PropertyInputMap] = None
     ) -> Edge:
         return await asyncio.to_thread(
             partial(self._session.edge_update, model_name, edge_id, values),

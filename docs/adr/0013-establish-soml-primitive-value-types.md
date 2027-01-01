@@ -60,6 +60,15 @@ types:
 `int` and `float` retain their current public names for compatibility. Their
 width and finite-value semantics are now explicit.
 
+Where normalization happens: only where a value is given as text to be typed,
+that is command text and a plain-string filter on a structured surface. There
+a `datetime` written with any explicit offset is converted to UTC. A value
+that arrives already tagged with its type (`{"$grm_type": "datetime",
+"value": ...}` over MCP, Python or the gRPC service) must already be in
+canonical form and is refused, not rewritten, if it is not. The Python
+bindings convert Python's own `datetime`, `date`, `Decimal`, `UUID` and
+`bytes` to that canonical form before sending them.
+
 The first implementation slice does not need to deliver every new type at
 once. It must, however, use this table as the compatibility target and must not
 introduce a conflicting public representation.

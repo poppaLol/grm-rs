@@ -233,6 +233,121 @@ workspace snapshots. Use `export_json`, `export_dict`, and `import_json` for
 portable `grm.interchange` graph files; `import_json` currently imports into an
 empty session only.
 
+## Typed Values
+
+A field is declared with one of ten types. Four are Python's plain values:
+`string` (`str`), `int` (`int`), `float` (`float`) and `bool` (`bool`). The
+other six are *typed values*: `bytes`, `decimal`, `date`, `datetime`,
+`duration` and `uuid`.
+
+GRM stores a typed value as its type and one canonical text, and a read always
+returns it as a tagged dict of exactly that:
+
+```python
+{"$grm_type": "datetime", "value": "2026-10-08T06:58:00Z"}
+```
+
+### Writing and filtering
+
+`Session` and `ServiceSession` take Python's own value wherever a property or
+a filter value is given, in `node_create`, `node_update`, `edge_create`,
+`edge_update`, `node_find`, `edge_find`, the explain and profile calls and
+`batch`:
+
+| Field type | Python value | Stored text |
+| --- | --- | --- |
+| `datetime` | `datetime.datetime` with a timezone | the same instant in UTC, `Z` suffix, only the fractional digits that are not trailing zeros |
+| `date` | `datetime.date` | `YYYY-MM-DD` |
+| `decimal` | `decimal.Decimal`, finite | plain digits: no exponent, no trailing zeros, no sign on zero |
+| `uuid` | `uuid.UUID` | lower-case, hyphenated |
+| `bytes` | `bytes` | standard base64 with padding |
+| `duration` | none: use the tagged dict | seconds, as `PT90S` or `-PT1.5S` |
+
+```python
+import datetime as dt
+from decimal import Decimal
+from grm_rs import Session
+
+session = Session()
+session.model_create(
+    "Reading",
+    "readingId",
+    [
+        {"name": "at", "type": "datetime", "required": True},
+        {"name": "amount", "type": "decimal", "required": True},
+    ],
+)
+reading = session.node_create(
+    "Reading",
+    {
+        # 07:58 at +01:00 is stored as the instant 06:58 UTC.
+        "at": dt.datetime(2026, 10, 8, 7, 58, tzinfo=dt.timezone(dt.timedelta(hours=1))),
+        "amount": Decimal("7.50"),
+    },
+)
+assert reading["props"] == {
+    "at": {"$grm_type": "datetime", "value": "2026-10-08T06:58:00Z"},
+    "amount": {"$grm_type": "decimal", "value": "7.5"},
+}
+since = dt.datetime(2026, 10, 1, tzinfo=dt.timezone.utc)
+assert session.node_find("Reading", {"at>=": since, "amount<": Decimal("8")}) == [reading]
+```
+
+The conversion is exact and guesses nothing:
+
+- **A datetime must have a timezone.** An aware datetime (one whose
+  `utcoffset()` is not `None`) is converted to UTC; the offset it was written
+  with is not kept. A naive datetime names no instant, so it is refused with a
+  `TypeError` and never assumed to be UTC or local time. Use
+  `value.replace(tzinfo=datetime.timezone.utc)` if it is already in UTC, or
+  `value.astimezone()` if it is in the machine's local time.
+- **A Decimal keeps its number, not its written precision.** `Decimal("7.50")`
+  and `Decimal("7.5")` are the same stored value, `7.5`. `NaN` and `Infinity`
+  are refused with a `TypeError`.
+- **A native value is already typed.** It is never re-read as another type: a
+  `Decimal` given for a `float` field, or a `date` for a `string` field, is
+  refused. (Before native values were accepted, a `Decimal` was silently read
+  as a `float`.)
+- `datetime.timedelta` and `datetime.time` are refused; write a duration as
+  its tagged dict.
+
+### Tagged dicts
+
+A tagged dict is accepted wherever a native value is, and is the only form for
+`duration`. It must already be in canonical form: the structured surfaces
+check a tagged value and never rewrite it, so
+`{"$grm_type": "datetime", "value": "2026-10-08T07:58:00+01:00"}` and a
+decimal `"7.50"` are refused. Prefer the native value, which is always written
+canonically. What a read returns can be passed back unchanged.
+
+A plain `str` is different again. In a **filter** it is the text of the value
+and is read as the field's declared type, by the rule the CLI and MCP share,
+so `{"day": "2026-10-08"}` finds a `date`. In a **write** a typed field takes a
+native value or a tagged dict, not a `str`.
+
+### Reading
+
+Reads return tagged dicts, not native values. To get Python values back:
+
+```python
+import base64, datetime as dt, uuid
+from decimal import Decimal
+
+at = dt.datetime.fromisoformat(reading["props"]["at"]["value"].replace("Z", "+00:00"))
+amount = Decimal(reading["props"]["amount"]["value"])
+# date: dt.date.fromisoformat(v); uuid: uuid.UUID(v); bytes: base64.b64decode(v)
+```
+
+`datetime.fromisoformat` reads every stored datetime from Python 3.11 on. On
+3.9 and 3.10 it takes only three or six fractional digits, so parse the text
+another way there. A stored datetime can carry up to nine fractional digits
+(written by another client); Python's `datetime` keeps six.
+
+The type aliases are in `grm_rs.typing`: `PropertyMap` is what a read returns,
+`PropertyInputMap` and `FilterMap` are what a write or a filter takes.
+`Neo4jSession` does not take native typed values: it refuses `datetime`,
+`date`, `UUID` and `bytes` as not supported by that backend.
+
 ## Service-Backed Session
 
 `ServiceSession` routes supported operations through the gRPC workspace service

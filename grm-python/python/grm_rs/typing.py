@@ -1,10 +1,14 @@
 """Public type contracts for GRM Python sessions."""
 
+import datetime
+import decimal
+import uuid
 from typing import (
     Any,
     Dict,
     List,
     Literal,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -50,8 +54,17 @@ JsonScalar = Union[None, GraphValue]
 JsonValue = Union[JsonScalar, List["JsonValue"], Dict[str, "JsonValue"]]
 JsonObject = Dict[str, JsonValue]
 GraphId = int
+# What a read returns: a typed value comes back as its tagged dict.
 PropertyMap = Dict[str, PropertyValue]
-FilterMap = Dict[str, PropertyValue]
+# What a write or a filter also takes: Python's own value for a typed field.
+# A datetime must carry a UTC offset; a naive one is refused. The Neo4j
+# sessions refuse all of these as not supported by that backend.
+NativeTypedValue = Union[
+    datetime.datetime, datetime.date, decimal.Decimal, uuid.UUID, bytes
+]
+PropertyInput = Union[PropertyValue, NativeTypedValue]
+PropertyInputMap = Mapping[str, PropertyInput]
+FilterMap = Mapping[str, PropertyInput]
 FieldType = Literal[
     "string",
     "int",
@@ -146,7 +159,7 @@ class _BatchNodeCreateRequired(TypedDict):
 
 
 class BatchNodeCreateArgs(_BatchNodeCreateRequired, total=False):
-    props: PropertyMap
+    props: PropertyInputMap
     ref: str
 
 
@@ -156,7 +169,7 @@ class _BatchNodeUpdateRequired(TypedDict):
 
 
 class BatchNodeUpdateArgs(_BatchNodeUpdateRequired, total=False):
-    props: PropertyMap
+    props: PropertyInputMap
 
 
 class BatchNodeDeleteArgs(TypedDict):
@@ -181,7 +194,7 @@ BatchEdgeCreateArgsWithProps = TypedDict(
         "model": str,
         "from": BatchEndpoint,
         "to": BatchEndpoint,
-        "props": PropertyMap,
+        "props": PropertyInputMap,
     },
 )
 BatchEdgeCreateArgs = Union[
@@ -195,7 +208,7 @@ class _BatchEdgeUpdateRequired(TypedDict):
 
 
 class BatchEdgeUpdateArgs(_BatchEdgeUpdateRequired, total=False):
-    props: PropertyMap
+    props: PropertyInputMap
 
 
 class BatchEdgeDeleteArgs(TypedDict):
@@ -369,7 +382,7 @@ class WorkspaceSchemaCapability(
 class GraphCreateCapability(Protocol):
     @overload
     def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     @overload
@@ -381,7 +394,7 @@ class GraphCreateCapability(Protocol):
         model_name: str,
         from_id: GraphId,
         to_id: GraphId,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
 
     @overload
@@ -390,13 +403,13 @@ class GraphCreateCapability(Protocol):
 
 class GraphCrudCapability(GraphCreateCapability, Protocol):
     def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     def node_delete(self, model_name: str, node_id: GraphId) -> None: ...
 
     def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge: ...
 
     def edge_delete(self, model_name: str, edge_id: GraphId) -> None: ...
@@ -585,7 +598,7 @@ class AsyncNeo4jGraphSession(Protocol):
 
     @overload
     async def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     @overload
@@ -596,7 +609,7 @@ class AsyncNeo4jGraphSession(Protocol):
     ) -> List[Node]: ...
 
     async def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
 
     async def node_delete(self, model_name: str, node_id: GraphId) -> None: ...
@@ -607,7 +620,7 @@ class AsyncNeo4jGraphSession(Protocol):
         model_name: str,
         from_id: int,
         to_id: int,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
 
     @overload
@@ -618,7 +631,7 @@ class AsyncNeo4jGraphSession(Protocol):
     ) -> List[Edge]: ...
 
     async def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge: ...
 
     async def edge_delete(self, model_name: str, edge_id: GraphId) -> None: ...

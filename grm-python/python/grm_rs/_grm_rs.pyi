@@ -17,7 +17,7 @@ from .typing import (
     Node,
     NodeModelDescription,
     ProfileResult,
-    PropertyMap,
+    PropertyInputMap,
     ServiceWorkspaceMode,
     TraversalReturn,
     TraversalStep,
@@ -70,10 +70,10 @@ class Session:
     def link_show(self, name: str) -> Optional[LinkModelDescription]: ...
     def link_list(self) -> List[LinkModelDescription]: ...
     def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_delete(self, model_name: str, node_id: GraphId) -> None: ...
     def node_find(
@@ -120,10 +120,10 @@ class Session:
         model_name: str,
         from_id: GraphId,
         to_id: GraphId,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
     def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge: ...
     def edge_delete(self, model_name: str, edge_id: GraphId) -> None: ...
     def edge_find(
@@ -186,10 +186,10 @@ class ServiceSession:
     def model_list(self) -> List[NodeModelDescription]: ...
     def link_list(self) -> List[LinkModelDescription]: ...
     def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_delete(self, model_name: str, node_id: GraphId) -> None: ...
     def node_find(
@@ -236,10 +236,10 @@ class ServiceSession:
         model_name: str,
         from_id: GraphId,
         to_id: GraphId,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
     def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge: ...
     def edge_delete(self, model_name: str, edge_id: GraphId) -> None: ...
     def edge_find(
@@ -280,13 +280,13 @@ class Neo4jSession:
     def model_list(self) -> List[NodeModelDescription]: ...
     def link_list(self) -> List[LinkModelDescription]: ...
     def node_create(
-        self, model_name: str, values: Optional[PropertyMap] = None
+        self, model_name: str, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_find(
         self, model_name: str, filters: Optional[FilterMap] = None
     ) -> List[GraphEntity]: ...
     def node_update(
-        self, model_name: str, node_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...
     def node_delete(self, model_name: str, node_id: GraphId) -> None: ...
     def edge_create(
@@ -294,13 +294,13 @@ class Neo4jSession:
         model_name: str,
         from_id: int,
         to_id: int,
-        values: Optional[PropertyMap] = None,
+        values: Optional[PropertyInputMap] = None,
     ) -> Edge: ...
     def edge_find(
         self, model_name: str, filters: Optional[FilterMap] = None
     ) -> List[Edge]: ...
     def edge_update(
-        self, model_name: str, edge_id: GraphId, values: Optional[PropertyMap] = None
+        self, model_name: str, edge_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Edge: ...
     def edge_delete(self, model_name: str, edge_id: GraphId) -> None: ...
     def batch(
