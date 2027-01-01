@@ -313,6 +313,90 @@ async fn soml_primitive_values_validate_compare_and_reopen() {
         .unwrap_err();
     assert!(err.to_string().contains("must be uuid"));
 
+    // A typed value that is refused says why: the wrong type, a value that
+    // does not parse, or one that is valid but not in canonical form.
+    let node_id = created.id;
+    for (field, value, expected) in [
+        (
+            "observed_at",
+            json!({"$grm_type": "datetime", "value": "2026-10-08T07:58:00+01:00"}),
+            "field 'observed_at' for model 'Evidence' must be a canonical datetime: \
+             got \"2026-10-08T07:58:00+01:00\", expected \"2026-10-08T06:58:00Z\"",
+        ),
+        (
+            "observed_at",
+            json!({"$grm_type": "datetime", "value": "2026-10-08T06:58:00.000Z"}),
+            "field 'observed_at' for model 'Evidence' must be a canonical datetime: \
+             got \"2026-10-08T06:58:00.000Z\", expected \"2026-10-08T06:58:00Z\"",
+        ),
+        (
+            "amount",
+            json!({"$grm_type": "decimal", "value": "7.50"}),
+            "field 'amount' for model 'Evidence' must be decimal: \
+             expected canonical finite decimal value, got '7.50'",
+        ),
+        (
+            "observed_at",
+            json!({"$grm_type": "datetime", "value": "2026-10-08 06:58"}),
+            "field 'observed_at' for model 'Evidence' must be datetime: \
+             expected RFC3339 datetime with explicit offset, got '2026-10-08 06:58'",
+        ),
+        (
+            "observed_at",
+            json!({"$grm_type": "date", "value": "2026-10-08"}),
+            "field 'observed_at' for model 'Evidence' must be datetime, got date",
+        ),
+        // A value that is not tagged at all keeps the short message.
+        (
+            "observed_at",
+            json!("2026-10-08T06:58:00Z"),
+            "field 'observed_at' for model 'Evidence' must be datetime",
+        ),
+    ] {
+        let expected = format!("constraint violation: {expected}");
+        let mut create_props = props.clone();
+        create_props.insert(field.into(), value.clone());
+        let err = state
+            .apply_node_create(grm_rs::NodeCreateRequest {
+                model: "Evidence".into(),
+                props: create_props,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected, "create {field} {value}");
+        let err = state
+            .apply_node_update(grm_rs::NodeUpdateRequest {
+                model: "Evidence".into(),
+                id: node_id,
+                props: BTreeMap::from([(field.to_string(), value.clone())]),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected, "update {field} {value}");
+        // A plain string in a filter is text for the adapters to type, not a
+        // typed value; every other case is refused with the same reason.
+        if value.is_string() {
+            continue;
+        }
+        let err = state
+            .node_find_response(NodeFindRequest {
+                model: "Evidence".into(),
+                predicates: vec![PropertyPredicate {
+                    field: field.into(),
+                    op: PredicateOp::Eq,
+                    value: value.clone(),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            expected.replace("violation: field", "violation: predicate field"),
+            "find {field} {value}"
+        );
+    }
+
     for format in [DurabilityFormat::Json, DurabilityFormat::Binary] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(match format {

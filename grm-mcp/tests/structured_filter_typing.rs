@@ -394,7 +394,10 @@ async fn a_datetime_string_with_an_offset_is_read_as_that_instant() {
                 .await
                 .expect_err("a tagged datetime that is not canonical is refused");
             assert!(
-                error.contains("predicate field 'at' for model 'Event' must be datetime"),
+                error.contains(
+                    "predicate field 'at' for model 'Event' must be a canonical datetime: \
+                     got \"2026-12-20T10:00:00+01:00\", expected \"2026-12-20T09:00:00Z\""
+                ),
                 "{mode:?}: {error}"
             );
         }

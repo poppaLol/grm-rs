@@ -53,7 +53,7 @@ pub use runtime::{
     TraversalReturn, TraversalStepRequest, Workspace, WorkspaceCreateOptions, apply_session_batch,
     compare_typed_value_order, compare_typed_values, parse_typed_value, split_filter_key,
     typed_json_object, typed_value_kind, typed_value_payload, upgrade_storage_format,
-    validate_value_for_kind,
+    validate_value_for_kind, value_kind_requirement,
 };
 #[cfg(feature = "neo4j")]
 pub use runtime::{

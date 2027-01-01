@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::value::{PrimitiveKind, parse_typed_value, validate_value_for_kind};
+use super::value::{
+    PrimitiveKind, parse_typed_value, validate_value_for_kind, value_kind_requirement,
+};
 use super::value_typing::FieldOwner;
 use crate::{BackendIdType, GrmError, Result};
 
@@ -342,13 +344,13 @@ fn validate_props_for_fields(
             Some(value) if validate_value_for_kind(field.value_type.into(), value) => {
                 props.insert(field.name.clone(), value.clone());
             }
-            Some(_) => {
+            Some(value) => {
                 return Err(GrmError::Constraint(format!(
-                    "field '{}' for {} '{}' must be {}",
+                    "field '{}' for {} '{}' {}",
                     field.name,
                     kind,
                     model_name,
-                    field.value_type.keyword()
+                    value_kind_requirement(field.value_type.into(), value)
                 )));
             }
             None if field.required => {

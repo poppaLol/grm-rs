@@ -107,6 +107,39 @@ pub fn validate_value_for_kind(kind: PrimitiveKind, value: &Value) -> bool {
     }
 }
 
+/// What a refused value had to be, for an error message: `must be <type>`
+/// and, for a tagged value, the reason it is not one.
+///
+/// A tagged value is checked and never rewritten, so a value that is valid
+/// but not in canonical form is refused; the message then shows the form that
+/// would have been accepted. Call this only for a value
+/// [`validate_value_for_kind`] has refused.
+///
+/// - tagged as another type: `must be datetime, got date`
+/// - does not parse: `must be decimal: <why>, got '7.50'`
+/// - parses to another spelling:
+///   `must be a canonical datetime: got "...+01:00", expected "...Z"`
+/// - anything else: `must be datetime`
+pub fn value_kind_requirement(kind: PrimitiveKind, value: &Value) -> String {
+    let keyword = kind.keyword();
+    let Some((actual, raw)) = typed_value_parts(value) else {
+        return format!("must be {keyword}");
+    };
+    if actual != keyword {
+        return format!("must be {keyword}, got {actual}");
+    }
+    match parse_typed_value(kind, raw) {
+        Ok(canonical) => match typed_value_payload(&canonical) {
+            Some(expected) if expected != raw => {
+                format!("must be a canonical {keyword}: got \"{raw}\", expected \"{expected}\"")
+            }
+            _ => format!("must be {keyword}"),
+        },
+        Err(GrmError::Constraint(detail)) => format!("must be {keyword}: {detail}, got '{raw}'"),
+        Err(other) => format!("must be {keyword}: {other}, got '{raw}'"),
+    }
+}
+
 pub fn compare_typed_values(left: &Value, op: CompareOp, right: &Value) -> bool {
     if !values_have_same_kind(left, right) {
         return false;

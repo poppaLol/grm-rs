@@ -44,7 +44,7 @@ use crate::runtime::{
     RuntimeNodeDeleteOutcome, RuntimeNodeFindResponse, RuntimeNodeOutcome, RuntimeOperationOutcome,
     RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse, RuntimeSummaryResponse,
     SchemaRequest, SchemaResponse, TraversalDirection, TraversalReturn, compare_typed_value_order,
-    compare_typed_values, validate_value_for_kind,
+    compare_typed_values, validate_value_for_kind, value_kind_requirement,
 };
 use crate::runtime::{KeyValueArg, QueryTerm, SessionCommand, parse_command_line};
 use crate::runtime::{parse_required_flag, validate_field_name, validate_model_name};
@@ -3196,11 +3196,11 @@ fn validate_interchange_value_type(
     }
 
     Err(crate::GrmError::Constraint(format!(
-        "field '{}' for imported {} model '{}' must be {}",
+        "field '{}' for imported {} model '{}' {}",
         field.name,
         kind,
         model_name,
-        field.value_type.keyword()
+        value_kind_requirement(field.value_type.into(), value)
     )))
 }
 
@@ -5841,11 +5841,11 @@ fn validate_update_props(
         };
         if !validate_value_for_kind(field.value_type.into(), value) {
             return Err(crate::GrmError::Constraint(format!(
-                "field '{}' for {} '{}' must be {}",
+                "field '{}' for {} '{}' {}",
                 field.name,
                 kind,
                 model_name,
-                field.value_type.keyword()
+                value_kind_requirement(field.value_type.into(), value)
             )));
         }
         props.insert(key.clone(), value.clone());

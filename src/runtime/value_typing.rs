@@ -26,7 +26,7 @@ use super::ops::{
     EdgeFindRequest, NodeFindRequest, PredicateOp, PropertyPredicate, RuntimeSchemaListResponse,
     TraversalDirection,
 };
-use super::value::validate_value_for_kind;
+use super::value::{validate_value_for_kind, value_kind_requirement};
 use crate::{GrmError, Result};
 
 /// The declared fields of one node model or link, with the name they are
@@ -74,17 +74,18 @@ impl<'a> FieldOwner<'a> {
     }
 
     /// Checks a filter value that arrived already typed. It must be exactly a
-    /// value of the field's declared type; nothing is converted.
+    /// value of the field's declared type; nothing is converted. A tagged
+    /// value that is refused is told why.
     pub fn check_filter_value(&self, field: &str, value: &Value) -> Result<Value> {
         let declared = self.declared(field)?;
         if validate_value_for_kind(declared.value_type.into(), value) {
             return Ok(value.clone());
         }
         Err(GrmError::Constraint(format!(
-            "predicate field '{field}' for {} '{}' must be {}",
+            "predicate field '{field}' for {} '{}' {}",
             self.kind,
             self.name,
-            declared.value_type.keyword()
+            value_kind_requirement(declared.value_type.into(), value)
         )))
     }
 
@@ -624,28 +625,68 @@ mod tests {
         // kind, a value tagged as another type, and a spelling that is not
         // canonical are all refused. A datetime with an offset is the case
         // where text is accepted (and normalised) but a typed value is not.
-        for (field, value) in [
-            ("i", json!("42")),
-            ("i", json!(4.5)),
-            ("f", json!(2)),
-            ("b", json!("true")),
-            ("s", json!(42)),
-            ("d", json!("2024-06-01")),
-            ("d", tagged("datetime", "2024-06-01T02:04:05Z")),
-            ("dt", tagged("datetime", "2024-06-01T04:04:05+02:00")),
-            ("dec", tagged("decimal", "12.50")),
-            ("u", tagged("uuid", "123E4567-E89B-12D3-A456-426614174000")),
-            ("by", tagged("bytes", "AQ")),
-            ("dur", tagged("duration", "PT1.50S")),
-            ("s", Value::Null),
+        // A tagged value is told why: it is tagged as another type, it is
+        // valid but not canonical (the accepted spelling is shown), or it does
+        // not parse.
+        for (field, value, reason) in [
+            ("i", json!("42"), ""),
+            ("i", json!(4.5), ""),
+            ("f", json!(2), ""),
+            ("b", json!("true"), ""),
+            ("s", json!(42), ""),
+            ("d", json!("2024-06-01"), ""),
+            ("s", Value::Null, ""),
+            (
+                "d",
+                tagged("datetime", "2024-06-01T02:04:05Z"),
+                ", got datetime",
+            ),
+            (
+                "s",
+                tagged("uuid", "123e4567-e89b-12d3-a456-426614174000"),
+                ", got uuid",
+            ),
+            (
+                "dec",
+                tagged("decimal", "12.50"),
+                ": expected canonical finite decimal value, got '12.50'",
+            ),
+            (
+                "u",
+                tagged("uuid", "123E4567-E89B-12D3-A456-426614174000"),
+                ": expected canonical uuid value, got '123E4567-E89B-12D3-A456-426614174000'",
+            ),
+            (
+                "by",
+                tagged("bytes", "AQ"),
+                ": expected canonical base64 bytes value, got 'AQ'",
+            ),
+            (
+                "dur",
+                tagged("duration", "PT1.50S"),
+                ": expected canonical duration value like PT0S or -PT1.5S, got 'PT1.50S'",
+            ),
         ] {
             assert_eq!(
                 message(owner.check_filter_value(field, &value)),
                 format!(
-                    "predicate field '{field}' for model 'Thing' must be {}",
+                    "predicate field '{field}' for model 'Thing' must be {}{reason}",
                     keyword(field)
                 ),
                 "{field} {value}"
+            );
+        }
+        for (raw, canonical) in [
+            ("2024-06-01T04:04:05+02:00", "2024-06-01T02:04:05Z"),
+            ("2024-06-01T02:04:05.000Z", "2024-06-01T02:04:05Z"),
+            ("2024-06-01T02:04:05.120Z", "2024-06-01T02:04:05.12Z"),
+        ] {
+            assert_eq!(
+                message(owner.check_filter_value("dt", &tagged("datetime", raw))),
+                format!(
+                    "predicate field 'dt' for model 'Thing' must be a canonical datetime: \
+                     got \"{raw}\", expected \"{canonical}\""
+                ),
             );
         }
     }
