@@ -8,12 +8,14 @@ use grm_query_conformance::engine::{node_find_request, returned_rows, select_req
 use grm_query_conformance::evaluator::evaluate;
 use grm_query_conformance::graph::{KEY, reference_graph};
 use grm_query_conformance::query::Ret;
+use grm_query_conformance::select::aggregate_corpus::aggregate_corpus;
 use grm_query_conformance::select::compare::judge_select;
 use grm_query_conformance::select::corpus::select_corpus;
 use grm_query_conformance::select::evaluator::evaluate_select;
 use grm_query_conformance::service::ServiceHarness;
 use grm_query_conformance::surface::{
-    SurfaceRun, finish, judge_explain, judge_profile, select_cases_for_surface,
+    SurfaceRun, aggregate_cases_for_surface, finish, judge_explain, judge_profile,
+    select_cases_for_surface,
 };
 use grm_rs::{ExplainRequest, ProfileRequest, QueryRequest};
 use serde_json::Value;
@@ -120,4 +122,45 @@ async fn grpc_service_select_matches_the_reference_evaluator() {
     client.close().await.expect("close the client");
     service.stop().await;
     finish([select]);
+}
+
+/// Every case of the aggregate corpus through the service: the aggregates
+/// travel as typed protobuf messages, and the totals come back as typed
+/// value cells, judged against the select evaluator.
+#[tokio::test]
+async fn grpc_service_aggregated_select_matches_the_reference_evaluator() {
+    let graph = reference_graph();
+    let service = ServiceHarness::start(&graph).await;
+    let mut client = service.client().await;
+
+    let cases = aggregate_cases_for_surface(&graph, "grpc-service");
+    assert_eq!(
+        cases.len(),
+        aggregate_corpus(&graph).len(),
+        "the service runs the whole aggregate corpus"
+    );
+    let mut aggregate = SurfaceRun::new("grpc-select-aggregate");
+    for case in cases {
+        let query = &case.query;
+        let expected = evaluate_select(&graph, query);
+        let returned = match client.select(select_request(query)).await {
+            Ok(response) => returned_rows(
+                &graph,
+                query,
+                response,
+                &service.node_keys,
+                &service.edge_keys,
+            ),
+            Err(err) => Err(err.to_string()),
+        };
+        aggregate.record(
+            &case.id,
+            &case.description,
+            judge_select(query, &expected, &returned),
+        );
+    }
+
+    client.close().await.expect("close the client");
+    service.stop().await;
+    finish([aggregate]);
 }

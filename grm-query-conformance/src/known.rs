@@ -23,11 +23,13 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 39] = [
+pub const SUITES: [(&str, &str); 42] = [
     ("conformance", ENGINE),
     ("select", ENGINE),
     ("select-pages", ENGINE),
     ("select-find", ENGINE),
+    ("select-aggregate", ENGINE),
+    ("select-aggregate-rows", ENGINE),
     ("pages", ENGINE),
     ("limit-prefix", ENGINE),
     ("filter-narrows", ENGINE),
@@ -39,6 +41,7 @@ pub const SUITES: [(&str, &str); 39] = [
     ("grpc-explain", "grpc-service"),
     ("grpc-profile", "grpc-service"),
     ("grpc-select", "grpc-service"),
+    ("grpc-select-aggregate", "grpc-service"),
     ("cli-service", "cli-service"),
     ("cli-service-explain", "cli-service"),
     ("cli-service-profile", "cli-service"),

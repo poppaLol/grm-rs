@@ -75,6 +75,106 @@ impl Column {
     }
 }
 
+/// What an aggregate computes (ADR 0017 step 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateFn {
+    Count,
+    CountDistinct,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl AggregateFn {
+    pub const ALL: [AggregateFn; 6] = [
+        AggregateFn::Count,
+        AggregateFn::CountDistinct,
+        AggregateFn::Sum,
+        AggregateFn::Min,
+        AggregateFn::Max,
+        AggregateFn::Avg,
+    ];
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            AggregateFn::Count | AggregateFn::CountDistinct => "count",
+            AggregateFn::Sum => "sum",
+            AggregateFn::Min => "min",
+            AggregateFn::Max => "max",
+            AggregateFn::Avg => "avg",
+        }
+    }
+}
+
+/// One aggregate: a function over the paths of a group. `var: None` is the
+/// count of paths; `field: None` is the whole node or edge at `var`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aggregate {
+    pub function: AggregateFn,
+    pub var: Option<String>,
+    pub field: Option<String>,
+    pub name: Option<String>,
+}
+
+impl Aggregate {
+    /// The count of paths.
+    pub fn count_paths() -> Self {
+        Self {
+            function: AggregateFn::Count,
+            var: None,
+            field: None,
+            name: None,
+        }
+    }
+
+    pub fn of(function: AggregateFn, var: &str, field: &str) -> Self {
+        Self {
+            function,
+            var: Some(var.to_string()),
+            field: Some(field.to_string()),
+            name: None,
+        }
+    }
+
+    /// `function` over the whole node or edge at `var`.
+    pub fn whole(function: AggregateFn, var: &str) -> Self {
+        Self {
+            function,
+            var: Some(var.to_string()),
+            field: None,
+            name: None,
+        }
+    }
+
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// The aggregate as it is written, such as `sum(edge.w)`,
+    /// `count(distinct end.grp)` and `count(*)`.
+    pub fn written(&self) -> String {
+        let input = match (&self.var, &self.field) {
+            (None, _) => "*".to_string(),
+            (Some(var), None) => var.clone(),
+            (Some(var), Some(field)) => format!("{var}.{field}"),
+        };
+        let distinct = if self.function == AggregateFn::CountDistinct {
+            "distinct "
+        } else {
+            ""
+        };
+        format!("{}({distinct}{input})", self.function.keyword())
+    }
+
+    /// The column's name in the result: the one given, or what was written.
+    pub fn output_name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.written())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrderBy {
@@ -120,6 +220,11 @@ pub struct SelectQuery {
     pub distinct: bool,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    /// The aggregates. Empty for a plain select, and then left out of the
+    /// JSON form, so the records and ids of the plain select corpus are what
+    /// they were before aggregates existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggregates: Vec<Aggregate>,
 }
 
 impl SelectQuery {
@@ -134,6 +239,20 @@ impl SelectQuery {
             distinct: false,
             limit: None,
             offset: None,
+            aggregates: Vec::new(),
+        }
+    }
+
+    /// An aggregated select: `columns` are what the paths are grouped by.
+    pub fn aggregated(
+        root: &str,
+        steps: Vec<SelectStep>,
+        columns: Vec<Column>,
+        aggregates: Vec<Aggregate>,
+    ) -> Self {
+        Self {
+            aggregates,
+            ..Self::new(root, steps, columns)
         }
     }
 
@@ -201,6 +320,17 @@ impl SelectQuery {
             })
             .collect::<Vec<_>>();
         text.push_str(&format!(" columns={}", columns.join(",")));
+        if !self.aggregates.is_empty() {
+            let aggregates = self
+                .aggregates
+                .iter()
+                .map(|aggregate| match &aggregate.name {
+                    Some(name) => format!("{} as {name:?}", aggregate.written()),
+                    None => aggregate.written(),
+                })
+                .collect::<Vec<_>>();
+            text.push_str(&format!(" aggregates={}", aggregates.join(",")));
+        }
         if self.distinct {
             text.push_str(" distinct");
         }

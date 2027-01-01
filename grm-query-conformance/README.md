@@ -138,6 +138,50 @@ Which surfaces run select cases is decided in one place: `SELECT_SURFACES` in
 cannot send a select stays off the list, and its suites then run no select
 cases and need no known-failure or not-expressible entries for them.
 
+## Aggregated select
+
+A select with aggregates groups its matched paths and returns one row per
+group (ADR 0017 step 2). It uses the select kit: the neutral form gains
+`aggregates` (left out of the JSON of a plain select, so the plain corpus and
+its ids are untouched), and the same evaluator and judge handle it. It has a
+corpus of its own, about 1,090 cases in `src/select/aggregate_corpus.rs`, and
+its own answers file, `expected/select_aggregate_answers.json`.
+`tests/select_aggregate_evaluator_rules.rs` checks the evaluator against
+answers worked out by hand, and `tests/select_aggregate_conformance.rs` runs
+the corpus.
+
+The rules the evaluator encodes, after the paths are enumerated and filtered:
+
+- Two paths are in one group when their cells for the grouping columns are
+  the same row, by the rule `distinct` uses. The paths that lack a grouping
+  field form a group. With no grouping columns there is one group and one
+  row, also when nothing matched; with them, nothing matched is no rows.
+- A row is the grouping cells, then the aggregates in the order written.
+- Every function skips nulls. `count` of nothing to read counts paths.
+  `count distinct` counts different cells.
+- `sum` takes int, float, decimal and duration, and `avg` int and float;
+  any other kind is refused. The sum of no values is the zero of the kind,
+  and `avg`, `min` and `max` of none are null.
+- An int total is exact, and refused when outside the int range; a running
+  total that leaves the range and returns is not. Decimal and duration
+  totals are exact. A float total adds in ascending order from `0.0`, so it
+  is the same for every path order, and is refused when not finite.
+- `min` and `max` use the order an order term uses, with `-0.0` below `0.0`.
+  Over ids they rank as an order term ranks ids. The total of ids is a
+  backend's own number: undecided, and not in the corpus.
+- An order term is a grouping column or an aggregate by name, or a field
+  fixed by a grouping column. Offset and limit count groups.
+
+The engine suites are `select-aggregate` (engine against evaluator) and
+`select-aggregate-rows` (the groups are the rows of the distinct select of
+the grouping columns, their counts add up to the rows of the plain select,
+and a page holds rows of the unpaged result). The gRPC workspace service
+runs the whole aggregate corpus as `grpc-select-aggregate`.
+
+Which other surfaces run aggregate cases is decided by `AGGREGATE_SURFACES`
+in `src/surface.rs`, a list of its own because a surface may send a plain
+select before it can send an aggregate. Today it is the gRPC service only.
+
 ## Add a case
 
 Cases are generated, not listed. In `corpus()` in `src/corpus.rs`, push a
@@ -150,8 +194,9 @@ git diff --stat grm-query-conformance/expected
 ```
 
 Select cases are added the same way, in `select_corpus()` in
-`src/select/corpus.rs`; the same command refreshes
-`expected/select_answers.json`.
+`src/select/corpus.rs`, and aggregated ones in `aggregate_corpus()` in
+`src/select/aggregate_corpus.rs`; the same command refreshes
+`expected/select_answers.json` and `expected/select_aggregate_answers.json`.
 
 A case id is a hash of the query, so adding cases does not rename the others.
 Existing lines in `expected/answers.json` should change only when the graph or
@@ -171,7 +216,7 @@ system picks on the loopback interface and a fresh temporary directory.
 
 | Surface | Suites | Input | Where |
 | --- | --- | --- | --- |
-| gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile`, and `grpc-select` for the select corpus | typed protobuf request | `tests/service_grpc.rs` |
+| gRPC workspace service | `grpc`, `grpc-explain`, `grpc-profile`, `grpc-select` for the select corpus and `grpc-select-aggregate` for the aggregate corpus | typed protobuf request | `tests/service_grpc.rs` |
 | service-mode CLI | `cli-service`, `cli-service-explain`, `cli-service-profile` | command text | `grm-cli/tests/conformance_corpus.rs` |
 | Flight Deck gateway | `gateway`, `gateway-explain`, `gateway-profile` | command text, posted to the query endpoint | `grm-flight-deck-gateway/tests/conformance_corpus.rs` |
 | MCP, local mode | `mcp-local`, `mcp-local-explain`, `mcp-local-profile` | `grm_node_find` arguments; command text for explain and profile | `grm-mcp/tests/conformance_corpus.rs` |
@@ -255,5 +300,6 @@ fixed checks are taken off the list.
 Check ids are `<suite>/<case id>`. The engine's suites are `conformance` and
 the property suites `pages`, `limit-prefix`, `filter-narrows`, `root-of-edge`,
 `mirror`, `partition` and `profile-rows`, and for select `select`,
-`select-pages` and `select-find`; the surface suites are in the table
+`select-pages`, `select-find`, `select-aggregate` and
+`select-aggregate-rows`; the surface suites are in the table
 above. `SUITES` in `src/known.rs` is the whole list.

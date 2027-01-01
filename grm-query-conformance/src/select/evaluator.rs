@@ -31,14 +31,18 @@
 //!
 //! With `distinct`, an order term must be fixed by the row: a column, or a
 //! field of a position whose whole node or edge is a column.
+//!
+//! Aggregation (ADR 0017 step 2). A select with aggregates replaces steps 3
+//! to 5: the filtered paths are put into groups, and there is one row per
+//! group. The rules are written out on [`aggregated_table`].
 
 use std::cmp::Ordering;
 
-use crate::evaluator::{Outcome, check_filters, compare, connects, matches};
+use crate::evaluator::{Outcome, check_filters, compare, connects, duration_nanos, matches};
 use crate::graph::{EdgeModel, Field, Graph};
 use crate::query::Dir;
-use crate::select::query::{Cell, OrderBy, Row, SelectQuery};
-use crate::value::Val;
+use crate::select::query::{AggregateFn, Cell, OrderBy, Row, SelectQuery};
+use crate::value::{Kind, Val};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectOutcome {
@@ -79,10 +83,42 @@ enum Pick {
 }
 
 /// A sort key. Ids rank by where the graph lists the record.
+#[derive(Clone)]
 enum Key {
     Missing,
     Value(Val),
     Rank(usize),
+}
+
+/// Keys in ascending order. A missing value is greater than a present one,
+/// so it comes last ascending and, because descending reverses the whole
+/// comparison, first descending.
+fn compare_keys(left: &Key, right: &Key) -> Ordering {
+    match (left, right) {
+        (Key::Value(left), Key::Value(right)) => compare(left, right).unwrap_or(Ordering::Equal),
+        (Key::Rank(left), Key::Rank(right)) => left.cmp(right),
+        (Key::Missing, Key::Missing) => Ordering::Equal,
+        (Key::Missing, _) => Ordering::Greater,
+        (_, Key::Missing) => Ordering::Less,
+        _ => Ordering::Equal,
+    }
+}
+
+/// What an order term sorts by.
+enum OrderTerm {
+    /// A value read from a path.
+    Path(usize, Pick),
+    /// The result of the aggregate at this index.
+    Aggregate(usize),
+}
+
+/// One aggregate, resolved: its function, and what it reads from a path.
+/// `None` is the count of paths.
+struct Aggregation {
+    function: AggregateFn,
+    reads: Option<(usize, Pick)>,
+    /// The declared kind of the field it reads, when it reads a field.
+    kind: Option<Kind>,
 }
 
 pub fn evaluate_select(graph: &Graph, query: &SelectQuery) -> SelectOutcome {
@@ -214,7 +250,8 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
     };
 
     // Columns.
-    if query.columns.is_empty() {
+    let aggregated = !query.aggregates.is_empty();
+    if query.columns.is_empty() && !aggregated {
         return error("a select needs a column");
     }
     let mut columns: Vec<(String, usize, Pick)> = Vec::new();
@@ -234,11 +271,72 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
         columns.push((name, position, picked));
     }
 
+    // Aggregates. Their columns come after the grouping columns, and a name
+    // is used once across both.
+    let mut aggregations: Vec<Aggregation> = Vec::new();
+    let mut aggregate_names: Vec<String> = Vec::new();
+    for aggregate in &query.aggregates {
+        let function = aggregate.function;
+        let (reads, kind) = match (&aggregate.var, &aggregate.field) {
+            (None, None) if function == AggregateFn::Count => (None, None),
+            (None, _) => return error("only a count may read nothing, and it reads no field"),
+            (Some(var), None) => {
+                if !matches!(function, AggregateFn::Count | AggregateFn::CountDistinct) {
+                    return error("only a count reads a whole node or edge");
+                }
+                (Some((position_of(var)?, Pick::Whole)), None)
+            }
+            (Some(var), Some(field)) => {
+                let position = position_of(var)?;
+                let picked = pick(&positions[position], field)?;
+                // An id is an int; a declared field has its declared kind.
+                let kind = match &picked {
+                    Pick::Field(name) => positions[position]
+                        .fields
+                        .iter()
+                        .find(|known| known.name == name)
+                        .map(|known| known.kind),
+                    _ => Some(Kind::Int),
+                };
+                (Some((position, picked)), kind)
+            }
+        };
+        let takes = match function {
+            AggregateFn::Sum => &[Kind::Int, Kind::Float, Kind::Decimal, Kind::Duration][..],
+            AggregateFn::Avg => &[Kind::Int, Kind::Float][..],
+            _ => &Kind::ALL[..],
+        };
+        if kind.is_some_and(|kind| !takes.contains(&kind)) {
+            return error(format!(
+                "{} does not take a {} field",
+                function.keyword(),
+                kind.map_or("", Kind::keyword)
+            ));
+        }
+        let name = aggregate.output_name();
+        if name.is_empty() {
+            return error("an aggregate has an empty name");
+        }
+        if columns.iter().any(|(known, _, _)| *known == name) || aggregate_names.contains(&name) {
+            return error(format!("two columns are called {name}"));
+        }
+        aggregate_names.push(name);
+        aggregations.push(Aggregation {
+            function,
+            reads,
+            kind,
+        });
+    }
+
     // Order terms.
-    let mut order: Vec<(usize, Pick, bool)> = Vec::new();
+    let mut order: Vec<(OrderTerm, bool)> = Vec::new();
     for term in &query.order {
         let (position, picked) = match &term.by {
             OrderBy::Column(name) => {
+                if let Some(index) = aggregate_names.iter().position(|known| known == name) {
+                    order.push((OrderTerm::Aggregate(index), term.desc));
+                    continue;
+                }
                 let Some((_, position, picked)) =
                     columns.iter().find(|(known, _, _)| known == name)
                 else {
@@ -257,10 +355,16 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
         let fixed_by_the_row = columns.iter().any(|(_, column_position, column_pick)| {
             *column_position == position && (*column_pick == Pick::Whole || *column_pick == picked)
         });
-        if query.distinct && !fixed_by_the_row {
-            return error("a distinct select is ordered by something its rows do not hold");
+        // A row that stands for several paths, because the select is
+        // distinct or aggregated, is ordered only by what those paths share.
+        if (query.distinct || aggregated) && !fixed_by_the_row {
+            return error(if aggregated {
+                "an aggregated select is ordered by something its rows do not hold"
+            } else {
+                "a distinct select is ordered by something its rows do not hold"
+            });
         }
-        order.push((position, picked, term.desc));
+        order.push((OrderTerm::Path(position, picked), term.desc));
     }
 
     // 1. Every path: the root node, then an edge and a node for each step.
@@ -335,20 +439,16 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
         }
     };
     let by_order = |left: &Vec<usize>, right: &Vec<usize>| {
-        for (position, picked, desc) in &order {
-            // A missing value is greater than a present one, so it comes last
-            // ascending and, because descending reverses the whole
-            // comparison, first descending.
-            let ascending = match (key(left, *position, picked), key(right, *position, picked)) {
-                (Key::Value(left), Key::Value(right)) => {
-                    compare(&left, &right).unwrap_or(Ordering::Equal)
-                }
-                (Key::Rank(left), Key::Rank(right)) => left.cmp(&right),
-                (Key::Missing, Key::Missing) => Ordering::Equal,
-                (Key::Missing, _) => Ordering::Greater,
-                (_, Key::Missing) => Ordering::Less,
-                _ => Ordering::Equal,
+        for (term, desc) in &order {
+            // Only an aggregated select has a term that is not read from a
+            // path, and it does not sort its paths.
+            let OrderTerm::Path(position, picked) = term else {
+                continue;
             };
+            let ascending = compare_keys(
+                &key(left, *position, picked),
+                &key(right, *position, picked),
+            );
             let ordering = if *desc {
                 ascending.reverse()
             } else {
@@ -360,7 +460,9 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
         }
         Ordering::Equal
     };
-    paths.sort_by(by_order);
+    if !aggregated {
+        paths.sort_by(by_order);
+    }
 
     // 4. Project each path to a row.
     let cell = |path: &[usize], position: usize, picked: &Pick| -> Cell {
@@ -386,6 +488,28 @@ fn evaluate_inner(graph: &Graph, query: &SelectQuery) -> Result<Table, Outcome> 
             }
         }
     };
+    if aggregated {
+        let mut names = columns
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        names.extend(aggregate_names);
+        let group_by = columns
+            .iter()
+            .map(|(_, position, picked)| (*position, picked.clone()))
+            .collect::<Vec<_>>();
+        return aggregated_table(
+            query,
+            &paths,
+            names,
+            &group_by,
+            &aggregations,
+            &order,
+            &cell,
+            &key,
+        );
+    }
+
     let mut kept: Vec<(&Vec<usize>, Row)> = Vec::new();
     for path in &paths {
         let row = columns
@@ -439,4 +563,348 @@ pub fn same_row(left: &[Cell], right: &[Cell]) -> bool {
             .iter()
             .zip(right)
             .all(|(left, right)| same_cell(left, right))
+}
+
+/// One row of an aggregated select: its cells, the sort key of each of its
+/// aggregates, and the first path of its group.
+type GroupRow<'a> = (Row, Vec<Key>, Option<&'a Vec<usize>>);
+
+/// The table of an aggregated select, from its filtered paths.
+///
+/// 1. Group the paths: two paths are in one group when their cells for the
+///    grouping columns are the same row, by [`same_row`]. Groups are in the
+///    order of their first path. With no grouping columns there is exactly
+///    one group, also when there are no paths.
+/// 2. One row per group: the grouping cells, then each aggregate over the
+///    group's paths.
+/// 3. Stable sort the rows by the order terms. An order term is a grouping
+///    value, read from the group's first path, or an aggregate.
+/// 4. Offset, then limit. They count rows, which are groups.
+///
+/// An aggregate reads one cell from each path of the group and skips the
+/// null ones:
+///
+/// - `count` with nothing to read is the number of paths; otherwise the
+///   number of cells. `count distinct` is the number of different cells.
+/// - `sum` is the exact total of ints (an error outside the int range), of
+///   decimals and of durations; the total of floats added in ascending
+///   order starting from `0.0` (an error when not finite). The sum of no
+///   cells is the zero of the field's kind.
+/// - `min` and `max` are the least and greatest cell by the order an order
+///   term uses, with `-0.0` below `0.0`; null over no cells. Ids rank as
+///   they do in an order term.
+/// - `avg` is the exact int total, or the float total, divided by the number
+///   of cells, as a float; null over no cells.
+#[allow(clippy::too_many_arguments)]
+fn aggregated_table(
+    query: &SelectQuery,
+    paths: &[Vec<usize>],
+    columns: Vec<String>,
+    group_by: &[(usize, Pick)],
+    aggregations: &[Aggregation],
+    order: &[(OrderTerm, bool)],
+    cell: &dyn Fn(&[usize], usize, &Pick) -> Cell,
+    key: &dyn Fn(&[usize], usize, &Pick) -> Key,
+) -> Result<Table, Outcome> {
+    // 1. Group the paths.
+    let mut groups: Vec<(Row, Vec<&Vec<usize>>)> = Vec::new();
+    if group_by.is_empty() {
+        groups.push((Row::new(), paths.iter().collect()));
+    } else {
+        for path in paths {
+            let cells = group_by
+                .iter()
+                .map(|(position, picked)| cell(path, *position, picked))
+                .collect::<Row>();
+            match groups.iter_mut().find(|(known, _)| same_row(known, &cells)) {
+                Some((_, members)) => members.push(path),
+                None => groups.push((cells, vec![path])),
+            }
+        }
+    }
+
+    // 2. One row per group, with the sort key of each aggregate beside it.
+    let mut rows: Vec<GroupRow<'_>> = Vec::new();
+    for (mut row, members) in groups {
+        let mut keys = Vec::new();
+        for aggregation in aggregations {
+            let (result, result_key) = aggregate(aggregation, &members, cell, key)?;
+            row.push(result);
+            keys.push(result_key);
+        }
+        rows.push((row, keys, members.first().copied()));
+    }
+
+    // 3. Stable sort the rows.
+    let term_key = |(_, keys, first): &GroupRow<'_>, term: &OrderTerm| match term {
+        OrderTerm::Aggregate(index) => keys[*index].clone(),
+        OrderTerm::Path(position, picked) => {
+            first.map_or(Key::Missing, |path| key(path, *position, picked))
+        }
+    };
+    let by_order = |left: &GroupRow<'_>, right: &GroupRow<'_>| {
+        for (term, desc) in order {
+            let ascending = compare_keys(&term_key(left, term), &term_key(right, term));
+            let ordering = if *desc {
+                ascending.reverse()
+            } else {
+                ascending
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    };
+    rows.sort_by(by_order);
+
+    let mut runs: Vec<Vec<Row>> = Vec::new();
+    for (index, entry) in rows.iter().enumerate() {
+        let tied =
+            index > 0 && (order.is_empty() || by_order(&rows[index - 1], entry) == Ordering::Equal);
+        if tied {
+            runs.last_mut()
+                .expect("a run is open")
+                .push(entry.0.clone());
+        } else {
+            runs.push(vec![entry.0.clone()]);
+        }
+    }
+
+    // 4. Offset, then limit.
+    let page = rows
+        .iter()
+        .skip(query.offset.unwrap_or(0))
+        .take(query.limit.unwrap_or(usize::MAX))
+        .map(|(row, _, _)| row.clone())
+        .collect();
+    Ok(Table {
+        columns,
+        groups: runs,
+        rows: page,
+    })
+}
+
+/// One aggregate over the paths of a group: its cell, and the key an order
+/// term sorts it by.
+fn aggregate(
+    aggregation: &Aggregation,
+    members: &[&Vec<usize>],
+    cell: &dyn Fn(&[usize], usize, &Pick) -> Cell,
+    key: &dyn Fn(&[usize], usize, &Pick) -> Key,
+) -> Result<(Cell, Key), Outcome> {
+    let value = |value: Val| (Cell::Value(value.clone()), Key::Value(value));
+    let Some((position, picked)) = &aggregation.reads else {
+        return Ok(value(Val::Int(members.len() as i64)));
+    };
+    // The cell each path gives, without the nulls.
+    let cells = members
+        .iter()
+        .map(|path| cell(path, *position, picked))
+        .filter(|cell| *cell != Cell::Null)
+        .collect::<Vec<_>>();
+    let is_id = matches!(picked, Pick::Id | Pick::From | Pick::To);
+    let ints = || {
+        cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::Value(Val::Int(int)) => i128::from(*int),
+                other => panic!("an int field holds {other:?}"),
+            })
+            .sum::<i128>()
+    };
+    // Ascending by the total order of floats, then added from zero.
+    let floats = || {
+        let mut floats = cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::Value(Val::Float(float)) => *float,
+                other => panic!("a float field holds {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        floats.sort_by(f64::total_cmp);
+        let total = floats.iter().fold(0.0, |total, float| total + float);
+        if total.is_finite() {
+            Ok(total)
+        } else {
+            error("a float total is not finite")
+        }
+    };
+
+    Ok(match aggregation.function {
+        AggregateFn::Count => value(Val::Int(cells.len() as i64)),
+        AggregateFn::CountDistinct => {
+            let mut different: Vec<&Cell> = Vec::new();
+            for cell in &cells {
+                if !different.iter().any(|known| same_cell(known, cell)) {
+                    different.push(cell);
+                }
+            }
+            value(Val::Int(different.len() as i64))
+        }
+        AggregateFn::Min | AggregateFn::Max => {
+            // The path whose key is least or greatest. Two zeros of
+            // different sign compare equal, and the negative one is lesser.
+            let wanted = if aggregation.function == AggregateFn::Min {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut best: Option<(&Vec<usize>, Key)> = None;
+            for path in members {
+                let candidate = key(path, *position, picked);
+                if matches!(candidate, Key::Missing) {
+                    continue;
+                }
+                let better = match &best {
+                    None => true,
+                    Some((_, current)) => {
+                        let ordering = compare_keys(&candidate, current).then_with(|| {
+                            match (&candidate, current) {
+                                (Key::Value(Val::Float(left)), Key::Value(Val::Float(right))) => {
+                                    left.total_cmp(right)
+                                }
+                                _ => Ordering::Equal,
+                            }
+                        });
+                        ordering == wanted
+                    }
+                };
+                if better {
+                    best = Some((path, candidate));
+                }
+            }
+            match best {
+                Some((path, key)) => (cell(path, *position, picked), key),
+                None => (Cell::Null, Key::Missing),
+            }
+        }
+        AggregateFn::Sum | AggregateFn::Avg if is_id => {
+            return Err(Outcome::Undecided(
+                "the total of ids is a number of the backend's own".to_string(),
+            ));
+        }
+        AggregateFn::Sum => match aggregation.kind {
+            Some(Kind::Int) => match i64::try_from(ints()) {
+                Ok(total) => value(Val::Int(total)),
+                Err(_) => return error("an int total is outside the int range"),
+            },
+            Some(Kind::Float) => value(Val::Float(floats()?)),
+            Some(Kind::Decimal) => {
+                let texts = cells.iter().map(|cell| match cell {
+                    Cell::Value(Val::Decimal(text)) => text.as_str(),
+                    other => panic!("a decimal field holds {other:?}"),
+                });
+                value(Val::Decimal(decimal_total(texts)))
+            }
+            Some(Kind::Duration) => {
+                let nanos = cells
+                    .iter()
+                    .map(|cell| match cell {
+                        Cell::Value(Val::Duration(text)) => {
+                            duration_nanos(text).expect("a duration")
+                        }
+                        other => panic!("a duration field holds {other:?}"),
+                    })
+                    .sum::<i128>();
+                value(Val::Duration(duration_text(nanos)))
+            }
+            other => unreachable!("sum was checked against {other:?}"),
+        },
+        AggregateFn::Avg if cells.is_empty() => (Cell::Null, Key::Missing),
+        AggregateFn::Avg => {
+            let count = cells.len() as f64;
+            match aggregation.kind {
+                Some(Kind::Int) => value(Val::Float(ints() as f64 / count)),
+                Some(Kind::Float) => value(Val::Float(floats()? / count)),
+                other => unreachable!("avg was checked against {other:?}"),
+            }
+        }
+    })
+}
+
+/// The exact total of plain decimal texts such as `-2.5` and `10`, in the
+/// canonical form: no trailing zeros after the point, and zero as `0`.
+///
+/// Done as on paper. The values are written one under another with their
+/// points aligned, each column of digits is added up on its own (a digit of
+/// a negative value counts as negative), and the carries are then taken
+/// from the right. No column total comes near the size of an integer, so
+/// the values may have any number of digits.
+fn decimal_total<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> String {
+    let parts = |text: &'a str| {
+        let unsigned = text.trim_start_matches('-');
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        (text.starts_with('-'), whole, fraction)
+    };
+    let width = texts
+        .clone()
+        .map(|text| parts(text).1.len())
+        .max()
+        .unwrap_or(0);
+    let scale = texts
+        .clone()
+        .map(|text| parts(text).2.len())
+        .max()
+        .unwrap_or(0);
+
+    // The column totals, most significant first.
+    let mut columns = vec![0i64; width + scale];
+    for text in texts {
+        let (negative, whole, fraction) = parts(text);
+        let digits = format!("{whole:0>width$}{fraction:0<scale$}");
+        for (column, digit) in columns.iter_mut().zip(digits.bytes()) {
+            let digit = i64::from(digit - b'0');
+            *column += if negative { -digit } else { digit };
+        }
+    }
+
+    // The sign of the total is the sign of its first column that is not
+    // zero. A negative total is written as the total of the negated columns.
+    let negative = columns
+        .iter()
+        .find(|column| **column != 0)
+        .is_some_and(|first| *first < 0);
+    if negative {
+        for column in &mut columns {
+            *column = -*column;
+        }
+    }
+    let mut carry = 0;
+    for column in columns.iter_mut().rev() {
+        let total = *column + carry;
+        *column = total.rem_euclid(10);
+        carry = total.div_euclid(10);
+    }
+    let digit = |column: &i64| char::from(b'0' + *column as u8);
+    let whole = format!(
+        "{carry}{}",
+        columns[..width].iter().map(digit).collect::<String>()
+    );
+    let whole = whole.trim_start_matches('0');
+    let fraction = columns[width..].iter().map(digit).collect::<String>();
+    let fraction = fraction.trim_end_matches('0');
+
+    let mut text = String::new();
+    if negative {
+        text.push('-');
+    }
+    text.push_str(if whole.is_empty() { "0" } else { whole });
+    if !fraction.is_empty() {
+        text.push('.');
+        text.push_str(fraction);
+    }
+    text
+}
+
+/// Nanoseconds as a duration text such as `-PT1.5S`.
+fn duration_text(nanos: i128) -> String {
+    let sign = if nanos < 0 { "-" } else { "" };
+    let (seconds, fraction) = (nanos.abs() / 1_000_000_000, nanos.abs() % 1_000_000_000);
+    if fraction == 0 {
+        format!("{sign}PT{seconds}S")
+    } else {
+        let fraction = format!("{fraction:09}");
+        format!("{sign}PT{seconds}.{}S", fraction.trim_end_matches('0'))
+    }
 }
