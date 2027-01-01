@@ -2525,6 +2525,48 @@ fn select_is_an_additive_typed_arm_of_the_workspace_execute_path() {
             "bool distinct = 8;",
             "optional uint64 limit = 9;",
             "optional uint64 offset = 10;",
+            // Aggregation (ADR 0017, step 2) added this field and changed
+            // none of the ten before it.
+            "repeated SelectAggregate aggregates = 11;",
+        ]
+    );
+    // An aggregate is data too: a function from a closed list and names.
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectAggregate")),
+        [
+            "SelectAggregateFunction function = 1;",
+            "optional string var = 2;",
+            "optional string field = 3;",
+            "optional string name = 4;",
+        ]
+    );
+    let functions = query
+        .split("enum SelectAggregateFunction {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("the enum is declared")
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("SELECT_AGGREGATE_FUNCTION_"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        functions,
+        [
+            "SELECT_AGGREGATE_FUNCTION_UNSPECIFIED = 0;",
+            "SELECT_AGGREGATE_FUNCTION_COUNT = 1;",
+            "SELECT_AGGREGATE_FUNCTION_COUNT_DISTINCT = 2;",
+            "SELECT_AGGREGATE_FUNCTION_SUM = 3;",
+            "SELECT_AGGREGATE_FUNCTION_MIN = 4;",
+            "SELECT_AGGREGATE_FUNCTION_MAX = 5;",
+            "SELECT_AGGREGATE_FUNCTION_AVG = 6;",
+        ]
+    );
+    // The response is unchanged: an aggregate's value is a value cell.
+    assert_eq!(
+        declared_fields(message_body(&query, "SelectResponse")),
+        [
+            "repeated SelectColumnInfo columns = 1;",
+            "repeated SelectRow rows = 2;",
         ]
     );
     assert_eq!(

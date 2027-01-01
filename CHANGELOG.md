@@ -20,6 +20,21 @@ where.
   which makes no find call. The Data tab is unchanged once opened, but its
   records are now loaded when it (or the Design tab) is first shown, not on
   connecting; the Schema tab needs no records at all.
+- **Aggregation in `select`.** A select with `aggregates` groups its matched
+  paths by its columns and returns one row per group, so "minutes and
+  sessions per project" is one request and no client adds anything up (ADR
+  0017, step 2). The functions are `count`, `count distinct`, `sum`, `min`,
+  `max` and `avg`. Missing values are skipped. Totals are computed on typed
+  values and do not depend on match order: an `int` sum outside the `int`
+  range is an error and never a wrapped number, a `decimal` sum is exact, and
+  a function given a field type it does not take is refused by name. An
+  aggregate is bounded by the paths it reads (`max_select_paths`,
+  `GRM_SERVICE_MAX_SELECT_PATHS`) whatever its `limit`. It is in the Rust
+  API (`SelectRequest::aggregates`) and the gRPC service
+  (`SelectRequest.aggregates`, field 11), an addition in both: a select
+  without aggregates is unchanged. `GrpcWorkspaceClient::select` reports not
+  supported against a service that predates it. The Neo4j backend still
+  refuses every select.
 - **`select` over the service and the Rust client.** `select` is the typed
   request that returns rows of several named columns for a traversal, so
   "each project's name with the minutes on the link that reaches it" is one

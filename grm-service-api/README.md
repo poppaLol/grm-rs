@@ -67,6 +67,21 @@ returns `grm_rs::SelectResponse`.
   and how to narrow the request. It returns no rows. The audit record has it
   as a runtime failure with the reason `LimitExceeded`. `grm_rs::SelectRequest`
   documents what is counted. Finds are not bounded by it.
+- A select with `aggregates` groups its matched paths by its `columns` and
+  returns one row per group: `count`, `count distinct`, `sum`, `min`, `max`
+  and `avg`, each named by a typed message, with no expression text (ADR
+  0017, step 2). The value of an aggregate is an ordinary value cell of the
+  type its column declares. A function given a field of a type it does not
+  take, and an `int` or `float` total outside its type's range, are answered
+  `INVALID_ARGUMENT` with a message that names the aggregate.
+- An aggregate is bounded by the paths it reads, not the rows it returns.
+  `limit` and `offset` count groups and never let an aggregated select stop
+  early, so one over the path bound is answered `RESOURCE_EXHAUSTED`
+  whatever its limit. There is never a total over part of the data.
+- `SelectRequest.aggregates` (field 11) is an addition: a request without it
+  is the plain select it always was. A service built before it does not read
+  it and answers the plain select; `GrpcWorkspaceClient::select` sees that
+  the answer lacks the aggregates' columns and reports not supported.
 - A null cell is its own arm of `SelectCell`. A cell with no arm set is a
   kind the reader does not know, and the Rust client refuses it.
 - Explain and profile do not take a select.
