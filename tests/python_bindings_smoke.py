@@ -987,8 +987,176 @@ def check_storage_format_version_option(autocommit_format: str) -> None:
         raise AssertionError("expected open mode to refuse a format version")
 
 
+def check_native_typed_values() -> None:
+    """Python's own datetime, date, Decimal, UUID and bytes are written and
+    filtered as the typed values GRM stores, in their canonical form."""
+    import datetime as dt
+    import uuid
+    from decimal import Decimal
+
+    def tagged(kind: str, value: str) -> dict[str, str]:
+        return {"$grm_type": kind, "value": value}
+
+    session = Session()
+    session.model_create(
+        "Reading",
+        "readingId",
+        [
+            {"name": "at", "type": "datetime", "required": False},
+            {"name": "day", "type": "date", "required": False},
+            {"name": "amount", "type": "decimal", "required": False},
+            {"name": "key", "type": "uuid", "required": False},
+            {"name": "blob", "type": "bytes", "required": False},
+            {"name": "ratio", "type": "float", "required": False},
+            {"name": "label", "type": "string", "required": False},
+        ],
+    )
+    plus_one = dt.timezone(dt.timedelta(hours=1))
+    key = uuid.UUID("123E4567-E89B-12D3-A456-426614174000")
+    created = session.node_create(
+        "Reading",
+        {
+            # 07:58 at +01:00 is the instant 06:58 UTC.
+            "at": dt.datetime(2026, 10, 8, 7, 58, tzinfo=plus_one),
+            "day": dt.date(2026, 10, 8),
+            "amount": Decimal("7.50"),
+            "key": key,
+            "blob": b"\x00\xffgrm",
+        },
+    )
+    assert created["props"] == {
+        "at": tagged("datetime", "2026-10-08T06:58:00Z"),
+        "day": tagged("date", "2026-10-08"),
+        "amount": tagged("decimal", "7.5"),
+        "key": tagged("uuid", "123e4567-e89b-12d3-a456-426614174000"),
+        "blob": tagged("bytes", "AP9ncm0="),
+    }, created["props"]
+
+    # A native value and the tagged value it maps to find the same node.
+    for filters in (
+        {"at": dt.datetime(2026, 10, 8, 6, 58, tzinfo=dt.timezone.utc)},
+        {"at": tagged("datetime", "2026-10-08T06:58:00Z")},
+        {"at>=": dt.datetime(2026, 10, 8, 7, 58, tzinfo=plus_one)},
+        {"day": dt.date(2026, 10, 8)},
+        {"amount": Decimal("7.5")},
+        {"amount<": Decimal("7.51")},
+        {"key": key},
+        {"blob": b"\x00\xffgrm"},
+    ):
+        found = session.node_find("Reading", filters)
+        assert [node["id"] for node in found] == [created["id"]], filters
+    assert session.node_find(
+        "Reading", {"at>": dt.datetime(2026, 10, 8, 6, 58, tzinfo=dt.timezone.utc)}
+    ) == []
+
+    # Canonical forms: microseconds keep only the digits that say something,
+    # an exponent is written out, and zero has no sign.
+    cases: list[tuple[str, Any, dict[str, str]]] = [
+        (
+            "at",
+            dt.datetime(2026, 10, 8, 6, 58, 0, 120000, tzinfo=dt.timezone.utc),
+            tagged("datetime", "2026-10-08T06:58:00.12Z"),
+        ),
+        (
+            "at",
+            dt.datetime(
+                2026, 1, 1, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30))
+            ),
+            tagged("datetime", "2025-12-31T19:00:00Z"),
+        ),
+        ("amount", Decimal("1E+3"), tagged("decimal", "1000")),
+        ("amount", Decimal("-0.00"), tagged("decimal", "0")),
+        ("amount", Decimal("-12.340"), tagged("decimal", "-12.34")),
+        ("amount", Decimal("0.000001"), tagged("decimal", "0.000001")),
+    ]
+    for field, native, expected in cases:
+        node = session.node_create("Reading", {field: native})
+        assert node["props"][field] == expected, (native, node["props"][field])
+        updated = session.node_update("Reading", node["id"], {field: native})
+        assert updated["props"][field] == expected
+
+    # Input that would need a guess is refused, and says why.
+    refusals: list[tuple[Any, type[Exception], str]] = [
+        (dt.datetime(2026, 10, 8, 6, 58), TypeError, "naive datetime"),
+        (Decimal("NaN"), TypeError, "finite"),
+        (Decimal("Infinity"), TypeError, "finite"),
+        (dt.timedelta(seconds=5), TypeError, "timedelta"),
+        (dt.time(6, 58, tzinfo=dt.timezone.utc), TypeError, "graph values"),
+    ]
+    for native, error, text in refusals:
+        for call in (
+            lambda value=native: session.node_create("Reading", {"at": value}),
+            lambda value=native: session.node_find("Reading", {"at": value}),
+        ):
+            try:
+                call()
+            except error as exc:
+                assert text in str(exc), (native, str(exc))
+            else:
+                raise AssertionError(f"expected {native!r} to be refused")
+
+    # A native value is the typed value, not text: it is never re-read as the
+    # field's type. A Decimal is not a float and a date is not a string.
+    for field, native in (("ratio", Decimal("1.5")), ("label", dt.date(2026, 10, 8))):
+        try:
+            session.node_create("Reading", {field: native})
+        except GrmError as exc:
+            assert f"field '{field}'" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"expected {native!r} to be refused for '{field}'")
+
+    # The other places a value is given: batch operations and edges.
+    session.link_create(
+        "Follows",
+        "Reading",
+        "Reading",
+        "followsId",
+        [{"name": "since", "type": "date", "required": True}],
+    )
+    result = session.batch(
+        [
+            {
+                "op": "node_create",
+                "args": {
+                    "model": "Reading",
+                    "props": {"amount": Decimal("2.50")},
+                    "ref": "a",
+                },
+            },
+            {
+                "op": "edge_create",
+                "args": {
+                    "model": "Follows",
+                    "from": "a",
+                    "to": created["id"],
+                    "props": {"since": dt.date(2026, 1, 2)},
+                },
+            },
+        ],
+        response="detailed",
+    )
+    assert result["applied"] is True, result
+    edges = session.edge_find("Follows", {"since": dt.date(2026, 1, 2)})
+    assert len(edges) == 1
+    assert edges[0]["props"]["since"] == tagged("date", "2026-01-02")
+    edge = session.edge_create(
+        "Follows", created["id"], created["id"], {"since": dt.date(2026, 3, 4)}
+    )
+    assert edge["props"]["since"] == tagged("date", "2026-03-04")
+    assert session.explain_edge_find("Follows", {"since": dt.date(2026, 3, 4)})[
+        "command"
+    ] == "edge.find"
+    assert session.profile_edge_find("Follows", {"since": dt.date(2026, 3, 4)})[
+        "result_rows"
+    ] == 1
+    assert session.profile_node_find("Reading", {"amount": Decimal("2.5")})[
+        "result_rows"
+    ] == 1
+
+
 if __name__ == "__main__":
     main()
+    check_native_typed_values()
     check_traversal_filters_pick_matching_paths()
     check_traversal_root_filters_match_the_flat_find()
     check_failed_autocommit_save("json")

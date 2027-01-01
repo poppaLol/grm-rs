@@ -41,6 +41,20 @@ where.
   each as before and nothing different is written to the workspace's files.
   The Rust client has it as
   `GrpcWorkspaceClient::connect_create_or_open_with_format_and_tls`.
+- **Python: native `datetime`, `date`, `Decimal`, `UUID` and `bytes`.**
+  `Session` and `ServiceSession` take them wherever a property or a filter
+  value is given and write them as the typed value GRM stores, in the
+  canonical form the core requires: a datetime as the same instant in UTC, a
+  Decimal as plain digits without trailing zeros. A naive datetime is refused
+  with a `TypeError`, never assumed to be UTC or local time; so are a NaN or
+  infinite Decimal and a `timedelta`. Reads still return tagged dicts. The
+  README has a new "Typed Values" section, and `grm_rs.typing` gains
+  `NativeTypedValue`, `PropertyInput` and `PropertyInputMap`; `FilterMap` and
+  the `values` parameters now take them. `Neo4jSession` refuses the native
+  values as not supported by that backend.
+  **Behaviour change:** a `Decimal` was silently read as a `float`. In
+  `Session` and `ServiceSession` it is now a `decimal`, so passing one for a
+  `float` field is refused; convert it with `float(...)` first.
 
 ### Changed
 

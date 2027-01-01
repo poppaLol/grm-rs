@@ -133,3 +133,46 @@ async def read_async_neo4j(session: AsyncNeo4jGraphSession) -> List[NativeQueryR
 
 
 async_neo4j: AsyncNeo4jGraphSession = AsyncNeo4jSession(neo4j)
+
+
+def use_native_typed_values(session: WorkspaceGraphSession) -> None:
+    import datetime as dt
+    import uuid
+    from decimal import Decimal
+
+    from grm_rs import FilterMap, PropertyInputMap, PropertyMap
+
+    when = dt.datetime(2026, 10, 8, 6, 58, tzinfo=dt.timezone.utc)
+    session.node_create(
+        "Reading",
+        {
+            "at": when,
+            "day": dt.date(2026, 10, 8),
+            "amount": Decimal("7.50"),
+            "key": uuid.uuid4(),
+            "blob": b"grm",
+            "tagged": UUID_VALUE,
+        },
+    )
+    filters: FilterMap = {"at>=": when, "amount": Decimal("7.5")}
+    session.node_find("Reading", filters, end_filters={"day": dt.date(2026, 10, 8)})
+    inputs: PropertyInputMap = {"at": when}
+    session.node_update("Reading", 1, inputs)
+    # What a read returns can be written back as it is.
+    stored: PropertyMap = session.node_find("Reading")[0]["props"]
+    session.node_update("Reading", 1, stored)
+    session.batch(
+        [
+            {
+                "op": "node_create",
+                "args": {"model": "Reading", "props": {"amount": Decimal("1")}},
+            }
+        ]
+    )
+
+
+idempotent_service = ServiceSession(
+    endpoint="http://127.0.0.1:50051",
+    workspace_ref="typing-only",
+    mode="create-or-open",
+)

@@ -131,6 +131,11 @@ IDs are backend-assigned. The returned dictionaries include the assigned `id`,
 so Python code usually keeps the returned node objects instead of assuming
 specific numeric IDs.
 
+Fields of type `datetime`, `date`, `decimal`, `uuid` and `bytes` take Python's
+own `datetime.datetime` (with a timezone), `datetime.date`, `decimal.Decimal`,
+`uuid.UUID` and `bytes`, and are read back as tagged dictionaries. See
+[Typed Values](../../grm-python/README.md#typed-values).
+
 ## Query Nodes And Relationships
 
 Find the user:
