@@ -3,7 +3,7 @@
 Status: Proposed (draft for the owner's review)
 
 Date: 2026-12-27, revised 2026-12-28 and 2026-12-30 as step 1 was built, and
-2027-01-01 as it reached the other surfaces
+2027-01-01 as it reached the other surfaces and step 2 was built
 
 ## Context
 
@@ -150,6 +150,57 @@ How step 1 behaves:
   surface types a value it holds as text before the request runs; a string
   compared with a field of another kind can therefore be refused only
   through the typed request itself.
+
+How step 2 behaves. It is built for the in-memory engine and the gRPC
+workspace service, with the Rust client; the CLI, Python, MCP and the Flight
+Deck gateway cannot send an aggregate yet, and the Neo4j backend refuses
+every select. The first seven points are choices this ADR had left open.
+
+- **Aggregates are a list beside the columns.** The request gains one field,
+  `aggregates`, and is otherwise unchanged, so a select without aggregates
+  means what it meant. With aggregates, `columns` are what the paths are
+  grouped by and may be empty. A row is the grouping cells, then one value
+  per aggregate, in the order written: the two are not interleaved. An
+  aggregate is a function from a closed list and the names of a position and
+  a field. It is not an expression and holds no text.
+- **Counting.** `count` with nothing named counts the matched paths.
+  `count` of a field counts the paths that hold it, and of a whole node or
+  edge it counts the paths. `count distinct` takes a field or a whole node
+  or edge.
+- **Nothing to aggregate.** With no grouping columns there is always exactly
+  one row, also when nothing matched; with them, nothing matched is no rows.
+  A `count` of nothing is 0 and a `sum` of nothing is the zero of the
+  field's type, as in Cypher. `min`, `max` and `avg` of nothing are null.
+- **`avg` takes `int` and `float` and returns a `float`.** It is refused for
+  `decimal` and `duration`, whose mean a float cannot hold exactly. An exact
+  mean of those types is not built. `min` and `max` take a field of any
+  type. An id, and the `from` and `to` of an edge, count as `int` fields.
+- **Totals do not depend on match order.** An `int` total is checked once,
+  at the end: values that pass out of the range and back on the way are
+  summed correctly. A `float` total adds its values in ascending order from
+  `0.0`, is never negative zero, and is an error when it is not finite. For
+  `min` and `max`, negative zero is below positive zero. `count distinct`
+  counts them as one value, as `distinct` does.
+- **Nothing is converted.** A function given a field of a type it does not
+  take is refused from the request and the schema alone, before anything is
+  matched. A stored value that is not of its field's declared type refuses
+  the aggregate: it is neither converted nor skipped.
+- **Order, and `distinct`.** An order term is a grouping column or an
+  aggregate by its name, or a field fixed by a grouping column: the rule a
+  `distinct` select already follows. With no order, groups come back in the
+  order of their first matched path. `distinct` on an aggregated select
+  changes nothing, since no two groups hold the same cells.
+- **Bounds.** As the Bounds rule below says, an aggregate is bounded by the
+  paths it reads. `offset` and `limit` count groups and never let an
+  aggregated select stop matching early, so a limit is not a way under the
+  bound. Since a group needs a path, the bound also limits the rows.
+- **Errors over the service.** A refused aggregate, and a total outside its
+  type's range, are `INVALID_ARGUMENT` with a message that names the
+  aggregate. Over the path bound is `RESOURCE_EXHAUSTED`, as for any select.
+- **Older services.** The field is an addition to the protobuf contract. A
+  service built before it does not read it and would answer the plain
+  select, so the Rust client checks that the answer has the aggregates'
+  columns and reports "not supported" when it does not.
 
 Rules that hold across the steps:
 
@@ -351,8 +402,13 @@ Negative:
    between matched paths would lower that and allow a higher bound. A time
    limit needs a deadline carried through matching, sorting and projection.
 6. **Does `count(*)` over a model with no filter use the existing summary
-   counts,** or scan? A detail, but it is the first query most people will
-   try.
+   counts,** or scan? As built it scans, under the path bound like any
+   other aggregate, so counting a model with more records than the bound
+   fails where the summary call answers. Using the summary counts for that
+   one shape is still open.
+7. **Should `avg` return an exact mean for `decimal` and `duration`?** As
+   built it refuses both. An exact decimal mean needs a rule for how many
+   digits a division keeps.
 
 Settled since the first draft: how a query's work is bounded (section 2),
 the name of the typed request (section 2), whether a step waits for Neo4j
