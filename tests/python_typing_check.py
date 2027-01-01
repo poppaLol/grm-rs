@@ -44,6 +44,8 @@ def main() -> None:
         'Unexpected keyword argument "atomic"',
         "WorkspaceGraphSession",
         "profile_node_find",
+        '"SelectColumn"',
+        "Sequence[SelectOrder]",
     ):
         if expected not in output:
             raise RuntimeError(

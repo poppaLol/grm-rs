@@ -6,6 +6,10 @@ workspace server, and the rows are compared with the reference evaluator's
 expected answer. ``explain_node_find`` and ``profile_node_find`` are checked
 for the same queries.
 
+Every case of ``grm-query-conformance/expected/select_answers.json`` is run
+through ``select`` on the same two sessions, and its rows are compared with
+the select evaluator's.
+
 Nothing here decides an answer, and nothing is skipped: a disagreement must be
 listed in ``grm-query-conformance/known_failures.json`` for its suite, and a
 listed disagreement must still happen. See the README of that crate.
@@ -17,10 +21,12 @@ Run it as CI does, with the wheel installed::
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
@@ -63,7 +69,12 @@ def python_fields(fields: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
-def load_graph(session: Any, graph: Dict[str, Any]) -> None:
+# The `key` of each record of the reference graph by the id a session gave
+# it: nodes, then edges.
+Keys = Tuple[Dict[int, str], Dict[int, str]]
+
+
+def load_graph(session: Any, graph: Dict[str, Any]) -> Keys:
     for model in graph["node_models"]:
         session.model_create(
             model["name"], model["id_field"], python_fields(model["fields"])
@@ -77,16 +88,21 @@ def load_graph(session: Any, graph: Dict[str, Any]) -> None:
             python_fields(link["fields"]),
         )
     node_ids = {}
+    node_keys: Dict[int, str] = {}
+    edge_keys: Dict[int, str] = {}
     for node in graph["nodes"]:
         created = session.node_create(node["model"], python_props(node["props"]))
         node_ids[node["key"]] = created["id"]
+        node_keys[created["id"]] = node["key"]
     for edge in graph["edges"]:
-        session.edge_create(
+        created = session.edge_create(
             edge["model"],
             node_ids[edge["from"]],
             node_ids[edge["to"]],
             python_props(edge["props"]),
         )
+        edge_keys[created["id"]] = edge["key"]
+    return node_keys, edge_keys
 
 
 class NotExpressible(Exception):
@@ -336,6 +352,291 @@ def run_corpus(session: Any, surface: str, answers: List[Dict[str, Any]]) -> Lis
     return find.problems() + explain.problems() + profile.problems()
 
 
+# --- select ---------------------------------------------------------------
+
+
+def model_named(models: List[Dict[str, Any]], name: Optional[str]) -> Optional[Dict[str, Any]]:
+    return next((model for model in models if model["name"] == name), None)
+
+
+def select_positions(
+    graph: Dict[str, Any], query: Query
+) -> Optional[List[Tuple[List[str], bool, Dict[str, Any]]]]:
+    """Each position of the select's chain: its names, whether it is an edge,
+    and its model. ``None`` when a model or a link is not in the graph."""
+    root = model_named(graph["node_models"], query["root"])
+    if root is None:
+        return None
+    names = ["root"]
+    if query["root_alias"] is not None:
+        names.append(query["root_alias"])
+    positions = [(names, False, root)]
+    current = root["name"]
+    for index, step in enumerate(query["steps"]):
+        end = model_named(graph["node_models"], step["end"])
+        if end is None:
+            return None
+        if step["link"] is not None:
+            link = model_named(graph["edge_models"], step["link"])
+        else:
+            link = next(
+                (
+                    candidate
+                    for candidate in graph["edge_models"]
+                    if (candidate["from"], candidate["to"]) in (
+                        (current, end["name"]),
+                        (end["name"], current),
+                    )
+                ),
+                None,
+            )
+        if link is None:
+            return None
+        edge_names = [f"edge{index + 1}"]
+        end_names = [f"end{index + 1}"]
+        if step["edge_alias"] is not None:
+            edge_names.append(step["edge_alias"])
+        if step["end_alias"] is not None:
+            end_names.append(step["end_alias"])
+        if index + 1 == len(query["steps"]):
+            edge_names.append("edge")
+            end_names.append("end")
+        positions.append((edge_names, True, link))
+        positions.append((end_names, False, end))
+        current = end["name"]
+    return positions
+
+
+def reads_as(kind: str, text: str) -> bool:
+    """Whether ``text`` is the text of a value of ``kind``. It need only
+    agree with the core for the values the corpus compares with a field of
+    another kind; the not-expressible list is checked against every suite, so
+    a disagreement fails this one."""
+    if kind == "int":
+        return re.fullmatch(r"[+-]?\d+", text) is not None
+    if kind == "bool":
+        return text in ("true", "false")
+    if kind in ("float", "decimal"):
+        try:
+            return Decimal(text).is_finite()
+        except InvalidOperation:
+            return False
+    return False
+
+
+def select_retypes_a_string(graph: Dict[str, Any], query: Query) -> bool:
+    """``surface::select_retypes_a_string``: a string filter value that the
+    bindings would read as a value of the field's own, different, kind."""
+    positions = select_positions(graph, query)
+    if positions is None:
+        return False
+    filters = [query["root_filters"]]
+    for step in query["steps"]:
+        filters += [step["edge_filters"], step["end_filters"]]
+    for (_, _, model), items in zip(positions, filters):
+        for item in items:
+            declared = model_named(model["fields"], item["field"])
+            if (
+                declared is not None
+                and item["value"]["kind"] == "string"
+                and declared["kind"] != "string"
+                and reads_as(declared["kind"], item["value"]["value"])
+            ):
+                return True
+    return False
+
+
+def select_arguments(query: Query) -> Dict[str, Any]:
+    """The select as ``select(model, **arguments)`` takes it. Only what the
+    query has is passed, as a caller would write it."""
+    arguments: Dict[str, Any] = {}
+    filters = filter_map(query["root_filters"])
+    if filters is not None:
+        arguments["filters"] = filters
+    if query["root_alias"] is not None:
+        arguments["alias"] = query["root_alias"]
+    steps = []
+    for step in query["steps"]:
+        written: Dict[str, Any] = {"dir": step["dir"], "model": step["end"]}
+        if step["link"] is not None:
+            written["link"] = step["link"]
+        for name in ("edge_alias", "end_alias"):
+            if step[name] is not None:
+                written[name] = step[name]
+        for name in ("edge_filters", "end_filters"):
+            step_filters = filter_map(step[name])
+            if step_filters is not None:
+                written[name] = step_filters
+        steps.append(written)
+    if steps:
+        arguments["steps"] = steps
+    arguments["columns"] = [
+        {name: value for name, value in column.items() if value is not None}
+        for column in query["columns"]
+    ]
+    if query["order"]:
+        order = []
+        for term in query["order"]:
+            direction = "desc" if term["desc"] else "asc"
+            if "column" in term["by"]:
+                order.append({"column": term["by"]["column"], "direction": direction})
+            else:
+                order.append(dict(term["by"]["field"], direction=direction))
+        arguments["order"] = order
+    if query["distinct"]:
+        arguments["distinct"] = True
+    if query["limit"] is not None:
+        arguments["limit"] = query["limit"]
+    if query["offset"] is not None:
+        arguments["offset"] = query["offset"]
+    return arguments
+
+
+def id_columns(graph: Dict[str, Any], query: Query) -> List[Optional[str]]:
+    """For each column, ``"node"`` or ``"edge"`` when it holds the ids of
+    such records, as ``engine::id_columns`` works it out."""
+    positions = select_positions(graph, query) or []
+    kinds: List[Optional[str]] = []
+    for column in query["columns"]:
+        kind = None
+        position = next((p for p in positions if column["var"] in p[0]), None)
+        field = column["field"]
+        if position is not None and field is not None:
+            _, is_edge, model = position
+            if model_named(model["fields"], field) is None:
+                if is_edge and field in ("from", "to"):
+                    kind = "node"
+                elif field in ("id", model["id_field"]):
+                    kind = "edge" if is_edge else "node"
+        kinds.append(kind)
+    return kinds
+
+
+def neutral_cell(cell: Any, whole: bool, id_of: Optional[str], keys: Keys) -> List[Any]:
+    """One cell of a result as the answers file writes it."""
+    if cell is None:
+        return cast(List[Any], None)
+    if whole:
+        # An edge has a type and endpoints; a node has labels.
+        return ["edge" if "type" in cell else "node", cell["props"]["key"]]
+    if id_of is not None:
+        return ["id", keys[0 if id_of == "node" else 1][cell]]
+    if isinstance(cell, bool):
+        return ["bool", cell]
+    if isinstance(cell, int):
+        return ["int", cell]
+    if isinstance(cell, float):
+        return ["float", cell]
+    if isinstance(cell, str):
+        return ["string", cell]
+    return [cell["$grm_type"], cell["value"]]
+
+
+def same_cell(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    if left[0] != right[0]:
+        return False
+    if left[0] == "decimal":
+        return Decimal(left[1]) == Decimal(right[1])
+    return bool(left[1] == right[1])
+
+
+def same_row(left: List[Any], right: List[Any]) -> bool:
+    return len(left) == len(right) and all(map(same_cell, left, right))
+
+
+def judge_select(
+    query: Query, expected: Dict[str, Any], run: Callable[[], Tuple[List[str], List[Any]]]
+) -> Verdict:
+    """What ``select::compare::judge_select`` does. ``None`` is agreement."""
+    try:
+        columns, rows = run()
+    except Exception as exc:  # noqa: BLE001 - any failure is the surface's answer.
+        if expected["outcome"] == "error":
+            return None
+        return f"expected rows, the bindings failed: {exc}"
+    if expected["outcome"] == "error":
+        return f"expected an error ({expected['why']}), the bindings returned {rows}"
+
+    groups = expected["groups"]
+    everything = [row for group in groups for row in group]
+    # An unpaged select's rows are its groups laid end to end.
+    page = expected.get("rows", everything)
+
+    def disagreement(what: str) -> str:
+        return f"{what}: expected {page}, the bindings returned {rows}"
+
+    if columns != expected["columns"]:
+        return f"wrong columns: expected {expected['columns']}, the bindings returned {columns}"
+    if any(len(row) != len(columns) for row in rows):
+        return disagreement("a row is not as wide as the columns")
+    if len(rows) < len(page):
+        return disagreement("missing rows")
+    if len(rows) > len(page):
+        return disagreement("extra rows")
+
+    # Walk the runs of the unpaged result. The rows returned at the positions
+    # a run covers must come from that run, each copy once.
+    start = min(query["offset"] or 0, len(everything))
+    end = start + len(rows)
+    run_start = 0
+    for group in groups:
+        run_end = run_start + len(group)
+        first, last = max(run_start, start), min(run_end, end)
+        if first < last:
+            unused = list(group)
+            for row in rows[first - start : last - start]:
+                found = next(
+                    (index for index, candidate in enumerate(unused) if same_row(candidate, row)),
+                    None,
+                )
+                if found is None:
+                    return disagreement(
+                        "wrong rows" if len(groups) == 1 else "wrong rows or wrong order"
+                    )
+                unused.pop(found)
+        run_start = run_end
+    return None
+
+
+def run_select_corpus(
+    session: Any,
+    surface: str,
+    graph: Dict[str, Any],
+    answers: List[Dict[str, Any]],
+    keys: Keys,
+) -> List[str]:
+    suite = Suite(f"{surface}-select")
+    for record in answers:
+        case_id, query, expected = record["id"], record["query"], record["expected"]
+        try:
+            if select_retypes_a_string(graph, query):
+                raise NotExpressible("string-typed-from-schema")
+            arguments = select_arguments(query)
+        except NotExpressible as why:
+            suite.not_expressible(case_id, record["description"], str(why))
+            continue
+        ids = id_columns(graph, query)
+
+        def run() -> Tuple[List[str], List[Any]]:
+            result = session.select(query["root"], **arguments)
+            rows = [
+                [
+                    neutral_cell(cell, column["field"] is None, id_of, keys)
+                    for cell, column, id_of in zip(row, query["columns"], ids)
+                ]
+                for row in result["rows"]
+            ]
+            return [column["name"] for column in result["columns"]], rows
+
+        call = ", ".join(
+            [repr(query["root"])] + [f"{name}={value!r}" for name, value in arguments.items()]
+        )
+        suite.record(case_id, f"session.select({call})", judge_select(query, expected, run))
+    return suite.problems()
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -363,11 +664,13 @@ def service_session(endpoint: str, server: "subprocess.Popen[str]") -> ServiceSe
 def main() -> None:
     graph = read("expected/graph.json")
     answers = read("expected/answers.json")
+    select_answers = read("expected/select_answers.json")
     problems: List[str] = []
 
     embedded = Session()
-    load_graph(embedded, graph)
+    keys = load_graph(embedded, graph)
     problems += run_corpus(embedded, "python-embedded", answers)
+    problems += run_select_corpus(embedded, "python-embedded", graph, select_answers, keys)
 
     subprocess.run(
         ["cargo", "build", "-p", "grm-service-api", "--bin", "grm-local-workspace-server"],
@@ -393,8 +696,11 @@ def main() -> None:
         )
         try:
             service = service_session(f"http://127.0.0.1:{port}", server)
-            load_graph(service, graph)
+            keys = load_graph(service, graph)
             problems += run_corpus(service, "python-service", answers)
+            problems += run_select_corpus(
+                service, "python-service", graph, select_answers, keys
+            )
         finally:
             server.terminate()
             try:
@@ -407,7 +713,10 @@ def main() -> None:
         print(f"{len(problems)} problem(s):")
         print("\n".join(problems))
         sys.exit(1)
-    print(f"python conformance corpus ok: {len(answers)} queries on two surfaces")
+    print(
+        f"python conformance corpus ok: {len(answers)} queries and "
+        f"{len(select_answers)} selects on two surfaces"
+    )
 
 
 if __name__ == "__main__":

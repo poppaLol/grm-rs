@@ -120,6 +120,7 @@ preservation when moving data between backends.
 | Atomic batch writes | yes | yes | yes, one Neo4j transaction |
 | Non-atomic batch writes | no | yes | no |
 | Traversal-shaped `node_find` | no | yes | no |
+| `select`: rows of several columns | no | yes | no |
 | Explain/profile, indexes, import/export | no | yes | no |
 | Native Cypher via `execute_query` and `execute_query_rows` | no | no | yes |
 
@@ -133,7 +134,7 @@ none of them named `n` or `r`, gives rows with no values.
 
 Use `session.capabilities()` for lightweight discovery. The stable capability
 names currently include `graph`, `atomic_batch`, `non_atomic_batch`,
-`workspace`, `traversal`, `explain_profile`, `persistence`, and
+`workspace`, `traversal`, `select`, `explain_profile`, `persistence`, and
 `neo4j_native_query`; applications should test membership rather than assume
 every session has optional methods.
 
@@ -180,6 +181,59 @@ does not fit the field raises `GrmError` naming the field and the type it must
 be. This applies to `filters`, `end_filters` and `edge_filters` of `node_find`,
 `explain_node_find` and `profile_node_find`, and to `edge_find`, on `Session`
 and `ServiceSession`; values given to create and update calls are not converted.
+
+`select` returns rows of several columns for every path a traversal matches,
+so a join is one call. A find returns one node or one edge per row; this
+returns the name of each project a session worked on together with the
+minutes on the link that reaches it, most minutes first:
+
+```python
+result = session.select(
+    "WorkSession",
+    {"date": "2026-10-08"},
+    steps=[
+        {"dir": "out", "link": "WORKED_ON", "model": "Project",
+         "edge_alias": "w", "end_alias": "p"},
+    ],
+    columns=[
+        {"var": "p", "field": "name"},
+        {"var": "w", "field": "minutes", "name": "minutes"},
+    ],
+    order=[{"column": "minutes", "direction": "desc"}],
+)
+assert result == {
+    "columns": [
+        {"name": "p.name", "kind": "value", "type": "string"},
+        {"name": "minutes", "kind": "value", "type": "int"},
+    ],
+    "rows": [["grm-rs", 90], ["flight-deck", 45]],
+}
+```
+
+- Every position of the traversal has a name: `root`, then `edge1` and `end1`
+  for the first step, `edge2` and `end2` for the second, and `edge` and `end`
+  for the last step. `alias=` names the root, and `edge_alias` and `end_alias`
+  on a step name its edge and end node, beside those names.
+- The second argument is the filters on the root. Each step takes its own
+  `edge_filters` and `end_filters`. They are keyed and typed as `node_find`
+  filters are, plain `str` values included.
+- A column is the whole node or edge at `var` (`{"var": "p"}`), which comes
+  back as the dict a find returns, or one `field` of it. An id is a field
+  (`"id"`), and so are `"from"` and `"to"` on an edge. `name` names the column;
+  left out, it is `var` or `var.field`.
+- An `order` term is `{"column": name}` for a column of the result, or
+  `{"var": ..., "field": ...}` for a field of any position, returned or not.
+  Missing values sort last ascending and first descending.
+- There is one row per matched path, so the same values can come back more
+  than once; `distinct=True` drops repeated rows. `limit`, `offset` and `id`
+  (one root) narrow the result. A field a record does not hold is `None`.
+
+`select` is the typed request of ADR 0017: its arguments are data, it takes no
+query text, and a `ServiceSession` sends the service the typed request. A
+select may match a bounded number of paths (100,000 unless the service sets
+another bound) and raises `GrmError`, returning no rows, if it would match
+more. `Session` and `ServiceSession` have it; `Neo4jSession.select` raises
+`GrmError` saying the backend does not support it.
 
 Explain and profile use the same query arguments and return structured plan
 data:
@@ -415,7 +469,7 @@ parameters are paired and are required when the server enforces mutual TLS.
 
 Service workspaces use binary persistence by default. Pass
 `workspace_format="json"` explicitly when you need JSON workspace files. The
-Python service path supports typed traversal-capable `node_find`,
+Python service path supports typed traversal-capable `node_find`, `select`,
 `explain_node_find`, and `profile_node_find` through workspace-scoped service
 requests. Direct unscoped service RPCs, free-form query parity, import/export,
 hosted durability, RBAC, production certificate lifecycle, and multi-writer

@@ -18,6 +18,10 @@ from .typing import (
     NodeModelDescription,
     ProfileResult,
     PropertyInputMap,
+    SelectColumn,
+    SelectOrder,
+    SelectResult,
+    SelectStep,
     ServiceWorkspaceMode,
     TraversalReturn,
     TraversalStep,
@@ -89,6 +93,20 @@ class Session:
         limit: Optional[int] = None,
         offset: Optional[int] = None,
     ) -> List[GraphEntity]: ...
+    def select(
+        self,
+        model_name: str,
+        filters: Optional[FilterMap] = None,
+        *,
+        columns: Sequence[SelectColumn],
+        steps: Optional[Sequence[SelectStep]] = None,
+        order: Optional[Sequence[SelectOrder]] = None,
+        distinct: bool = False,
+        alias: Optional[str] = None,
+        id: Optional[GraphId] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> SelectResult: ...
     def explain_node_find(
         self,
         model_name: str,
@@ -205,6 +223,20 @@ class ServiceSession:
         limit: Optional[int] = None,
         offset: Optional[int] = None,
     ) -> List[GraphEntity]: ...
+    def select(
+        self,
+        model_name: str,
+        filters: Optional[FilterMap] = None,
+        *,
+        columns: Sequence[SelectColumn],
+        steps: Optional[Sequence[SelectStep]] = None,
+        order: Optional[Sequence[SelectOrder]] = None,
+        distinct: bool = False,
+        alias: Optional[str] = None,
+        id: Optional[GraphId] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> SelectResult: ...
     def explain_node_find(
         self,
         model_name: str,
@@ -285,6 +317,20 @@ class Neo4jSession:
     def node_find(
         self, model_name: str, filters: Optional[FilterMap] = None
     ) -> List[GraphEntity]: ...
+    def select(
+        self,
+        model_name: str,
+        filters: Optional[FilterMap] = None,
+        *,
+        columns: Sequence[SelectColumn],
+        steps: Optional[Sequence[SelectStep]] = None,
+        order: Optional[Sequence[SelectOrder]] = None,
+        distinct: bool = False,
+        alias: Optional[str] = None,
+        id: Optional[GraphId] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> SelectResult: ...
     def node_update(
         self, model_name: str, node_id: GraphId, values: Optional[PropertyInputMap] = None
     ) -> Node: ...

@@ -133,6 +133,13 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python tests/python_filter_typing.py
 
+      # select through Session and ServiceSession, and the service's bound on
+      # a select's work. It also starts local workspace servers, so it runs on
+      # Linux only.
+      - name: Run Python select test
+        if: matrix.os == 'ubuntu-latest'
+        run: python tests/python_select.py
+
   # The tests that need a live Neo4j. They are `#[ignore]`d, so the other jobs
   # never run them; this job runs them against a throwaway Neo4j, in a job of its
   # own so a Neo4j failure is labelled as one. It selects them by name: every

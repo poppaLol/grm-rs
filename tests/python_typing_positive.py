@@ -59,6 +59,24 @@ def use_workspace(session: WorkspaceGraphSession) -> int:
         via=[{"dir": "out", "link": "*", "model": "User"}],
         return_="end",
     )
+    rows = session.select(
+        "User",
+        {"name": "Ada"},
+        steps=[{"dir": "out", "model": "User", "edge_alias": "a", "end_alias": "u"}],
+        columns=[
+            {"var": "root", "field": "name"},
+            {"var": "a", "name": "link"},
+            {"var": "u"},
+        ],
+        order=[
+            {"column": "root.name", "direction": "desc"},
+            {"var": "u", "field": "name"},
+        ],
+        distinct=True,
+        limit=5,
+    )
+    column_names: List[str] = [column["name"] for column in rows["columns"]]
+    assert len(column_names) == len(rows["rows"][0]) if rows["rows"] else True
     operations: Sequence[BatchOperation] = [
         {
             "op": "node_create",

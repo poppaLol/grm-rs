@@ -191,6 +191,7 @@ print(result["counts"])
 - Autocommit is off by default; enable it at construction time with `Session(autocommit=True, autocommit_path="test-dbs/session.json")`
 - When autocommit is enabled, `session.autocommit` is `True` and successful mutating operations persist through the shared append-log/checkpoint durability path. Normal schema/node/edge writes append durable records; load/import-style operations checkpoint the session file.
 - Python traversal mirrors CLI `node.find ... via=...` semantics, but uses structured inputs: pass `via=[{"dir": "out", "link": "AUTHORED", "model": "Post"}]`, optional `end_filters`, optional `edge_filters`, and `return_="root"`, `"end"`, or `"edge"`
+- `select` returns rows of several columns for every path a traversal matches: pass `steps=[{"dir": "out", "link": "AUTHORED", "model": "Post", "end_alias": "p"}]` and `columns=[{"var": "root", "field": "name"}, {"var": "p", "field": "title"}]`, and read `result["columns"]` and `result["rows"]`. See [the package README](../grm-python/README.md)
 - `node_create`, `node_find`, `edge_create`, and `edge_find` return plain Python dictionaries/lists
 - Rust-side failures are raised as `grm_rs.GrmError`
 - For local scratch session files, prefer keeping them under `test-dbs/`

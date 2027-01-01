@@ -123,13 +123,18 @@ in gRPC mode: the suites `mcp-local-select` and `mcp-grpc-select` in
 `grm-mcp/tests/conformance_corpus.rs`. A plain string is typed from the
 schema there too, so the same cases are not expressible.
 
-**The gateway and Python do not run select cases yet**, because they cannot
-send a select. That is decided in one place: `SELECT_SURFACES` in
-`src/surface.rs`, the list of surfaces that can. Select cases are in their own
-corpus and their own answers file, which no other surface suite reads, so
-nothing needs a known-failure entry or a not-expressible entry meanwhile. When
-a surface gains select, add it to the list and have its suite run
-`select_cases_for_surface`.
+Python runs it through `Session.select` and `ServiceSession.select`: the
+suites `python-embedded-select` and `python-service-select` in
+`tests/python_conformance_corpus.py`, which reads
+`expected/select_answers.json` and judges rows as `src/select/compare.rs`
+does.
+
+**The gateway does not run select cases yet**, because it cannot send a
+select. That is decided in one place: `SELECT_SURFACES` in `src/surface.rs`,
+the list of surfaces that can. Select cases are in their own corpus and their
+own answers file, which no other surface suite reads, so nothing needs a
+known-failure entry or a not-expressible entry meanwhile. When a surface gains
+select, add it to the list and have its suite run `select_cases_for_surface`.
 
 ## Add a case
 

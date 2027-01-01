@@ -10,13 +10,14 @@ use grm_rs::backend::{BackendIdType, BackendIdentity, GraphBackend};
 use grm_rs::{
     apply_neo4j_batch, apply_session_batch, neo4j_edge_create, neo4j_edge_delete, neo4j_edge_find,
     neo4j_edge_update, neo4j_node_create, neo4j_node_delete, neo4j_node_find, neo4j_node_update,
-    Autocommit, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat, DurableOperation,
-    EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse, EdgeUpdateRequest,
-    ExplainRequest, FieldSpec, FieldValueType, GraphClient, KernelValue, MigrationOperator,
-    Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest, NodeFindRequest, NodeResponse,
-    NodeUpdateRequest, OrderDirection, OrderSpec, PrimitiveKind, ProfileRequest, PropertyPredicate,
-    QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
-    RuntimeResponse, RuntimeSchemaListResponse, RuntimeValueType, SessionBatchParams,
+    neo4j_select, Autocommit, DefineEdgeRequest, DefineNodeRequest, DurabilityFormat,
+    DurableOperation, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeResponse,
+    EdgeUpdateRequest, ExplainRequest, FieldSpec, FieldValueType, GraphClient, KernelValue,
+    MigrationOperator, Neo4jBackend, Neo4jConfig, NodeCreateRequest, NodeDeleteRequest,
+    NodeFindRequest, NodeResponse, NodeUpdateRequest, OrderDirection, OrderSpec, PrimitiveKind,
+    ProfileRequest, PropertyPredicate, QueryRequest, QueryTerm, RuntimeField, RuntimeNodeModel,
+    RuntimeRelModel, RuntimeRequest, RuntimeResponse, RuntimeSchemaListResponse, RuntimeValueType,
+    SelectArguments, SelectCell, SelectRequest, SelectResponse, SessionBatchParams,
     SessionFindResult, SessionState, StoredNode, StoredRel, TraversalDirection, TraversalReturn,
     TraversalStepRequest, WorkspaceCreateOptions,
 };
@@ -155,6 +156,7 @@ impl PySession {
             "atomic_batch",
             "non_atomic_batch",
             "traversal",
+            "select",
             "explain_profile",
             "persistence",
             "soml_primitive_values",
@@ -419,6 +421,38 @@ impl PySession {
             }
         }
         Ok(items.into())
+    }
+
+    /// Run a typed select and return its rows: `{"columns": [...], "rows":
+    /// [[...], ...]}`. The arguments are data; there is no query text.
+    #[pyo3(signature = (model_name, filters=None, *, columns, steps=None, order=None, distinct=false, alias=None, id=None, limit=None, offset=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature mirrors the Python API keyword arguments"
+    )]
+    fn select(
+        &mut self,
+        py: Python<'_>,
+        model_name: &str,
+        filters: Option<&Bound<'_, PyDict>>,
+        columns: &Bound<'_, PyAny>,
+        steps: Option<&Bound<'_, PyAny>>,
+        order: Option<&Bound<'_, PyAny>>,
+        distinct: bool,
+        alias: Option<String>,
+        id: Option<i64>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> PyResult<PyObject> {
+        self.recover_failed_save()?;
+        let mut request = build_select_request(
+            model_name, filters, columns, steps, order, distinct, alias, id, limit, offset,
+        )?;
+        request
+            .type_text_filters(self.state.catalog())
+            .map_err(grm_err)?;
+        let response = block_on(py, self.state.select(request))?;
+        select_response_to_py(py, &response)
     }
 
     #[pyo3(signature = (model_name, filters=None, *, via=None, end_filters=None, edge_filters=None, return_=None, order=None, limit=None, offset=None))]
@@ -818,6 +852,7 @@ impl PyServiceSession {
             "atomic_batch",
             "non_atomic_batch",
             "traversal",
+            "select",
             "explain_profile",
             "soml_primitive_values",
         ]
@@ -978,6 +1013,44 @@ impl PyServiceSession {
             items.append(stored_rel_to_py(py, &rel)?)?;
         }
         Ok(items.into())
+    }
+
+    /// Run a typed select and return its rows: `{"columns": [...], "rows":
+    /// [[...], ...]}`. The arguments are data; there is no query text.
+    #[pyo3(signature = (model_name, filters=None, *, columns, steps=None, order=None, distinct=false, alias=None, id=None, limit=None, offset=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature mirrors the Python API keyword arguments"
+    )]
+    fn select(
+        &mut self,
+        py: Python<'_>,
+        model_name: &str,
+        filters: Option<&Bound<'_, PyDict>>,
+        columns: &Bound<'_, PyAny>,
+        steps: Option<&Bound<'_, PyAny>>,
+        order: Option<&Bound<'_, PyAny>>,
+        distinct: bool,
+        alias: Option<String>,
+        id: Option<i64>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let mut request = build_select_request(
+            model_name, filters, columns, steps, order, distinct, alias, id, limit, offset,
+        )?;
+        // The service accepts typed values only: a filter value given as a
+        // plain string is typed here from the declared field types.
+        if request.has_text_filters() {
+            if let Some(schema) = self.schema_for_typing() {
+                request.type_text_filters(&schema).map_err(grm_err)?;
+            }
+        }
+        let response = self
+            .runtime
+            .block_on(self.client.select(request))
+            .map_err(service_err)?;
+        select_response_to_py(py, &response)
     }
 
     #[pyo3(signature = (model_name, filters=None, *, via=None, end_filters=None, edge_filters=None, return_=None, order=None, limit=None, offset=None))]
@@ -1358,6 +1431,34 @@ impl PyNeo4jSession {
             items.append(stored_node_to_py(py, &node)?)?;
         }
         Ok(items.into())
+    }
+
+    /// A select against Neo4j. The backend does not support it and says so;
+    /// nothing is sent to Neo4j.
+    #[pyo3(signature = (model_name, filters=None, *, columns, steps=None, order=None, distinct=false, alias=None, id=None, limit=None, offset=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature mirrors the Python API keyword arguments"
+    )]
+    fn select(
+        &self,
+        py: Python<'_>,
+        model_name: &str,
+        filters: Option<&Bound<'_, PyDict>>,
+        columns: &Bound<'_, PyAny>,
+        steps: Option<&Bound<'_, PyAny>>,
+        order: Option<&Bound<'_, PyAny>>,
+        distinct: bool,
+        alias: Option<String>,
+        id: Option<i64>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let request = build_select_request(
+            model_name, filters, columns, steps, order, distinct, alias, id, limit, offset,
+        )?;
+        let response = block_on(py, neo4j_select(&self.client, &self.state, request))?;
+        select_response_to_py(py, &response)
     }
 
     #[pyo3(signature = (model_name, from_id, to_id, values=None))]
@@ -1826,6 +1927,112 @@ fn build_node_find_request(
         id: None,
         return_mode: return_.map(parse_python_return).transpose()?,
     })
+}
+
+/// The typed request a `select` call writes. The keyword arguments are put
+/// together as `grm_rs::SelectArguments` and read by the core, so Python
+/// accepts exactly what the other structured surfaces accept. Filter values
+/// may be Python's own typed values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps Python select keyword handling explicit and close to the PyO3 signature"
+)]
+fn build_select_request(
+    model_name: &str,
+    filters: Option<&Bound<'_, PyDict>>,
+    columns: &Bound<'_, PyAny>,
+    steps: Option<&Bound<'_, PyAny>>,
+    order: Option<&Bound<'_, PyAny>>,
+    distinct: bool,
+    alias: Option<String>,
+    id: Option<i64>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+) -> PyResult<SelectRequest> {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("model".into(), json!(model_name));
+    arguments.insert("alias".into(), json!(alias));
+    arguments.insert("id".into(), json!(id));
+    arguments.insert(
+        "filters".into(),
+        Value::Object(extract_json_map(filters)?.into_iter().collect()),
+    );
+    arguments.insert(
+        "steps".into(),
+        select_sequence(steps, "steps", "'dir', 'link' and 'model'")?,
+    );
+    arguments.insert(
+        "columns".into(),
+        select_sequence(Some(columns), "columns", "'var', 'field' and 'name'")?,
+    );
+    arguments.insert(
+        "order".into(),
+        select_sequence(order, "order", "'column', or 'var' and 'field'")?,
+    );
+    arguments.insert("distinct".into(), json!(distinct));
+    arguments.insert("limit".into(), json!(limit));
+    arguments.insert("offset".into(), json!(offset));
+    SelectArguments::from_json(Value::Object(arguments))
+        .and_then(SelectArguments::into_request)
+        .map_err(select_argument_err)
+}
+
+/// A mistake in the shape of a select's arguments is a `TypeError`, as a
+/// mistake in a find's `via` is.
+fn select_argument_err(err: grm_rs::GrmError) -> PyErr {
+    match err {
+        grm_rs::GrmError::Constraint(message) => PyTypeError::new_err(message),
+        other => grm_err(other),
+    }
+}
+
+/// One list argument of a select, each entry a dict.
+fn select_sequence(value: Option<&Bound<'_, PyAny>>, name: &str, keys: &str) -> PyResult<Value> {
+    let mut items = Vec::new();
+    let Some(value) = value else {
+        return Ok(Value::Array(items));
+    };
+    let wrong = || PyTypeError::new_err(format!("{name} must be a list of dicts with {keys} keys"));
+    if value.is_instance_of::<PyString>() || value.is_instance_of::<PyDict>() {
+        return Err(wrong());
+    }
+    for item in value.iter().map_err(|_| wrong())? {
+        let item = item?;
+        if !item.is_instance_of::<PyDict>() {
+            return Err(wrong());
+        }
+        items.push(py_any_to_json_value(&item)?);
+    }
+    Ok(Value::Array(items))
+}
+
+/// A select's rows as Python values: `columns`, each a dict with its `name`,
+/// its `kind` and the `model` or `type` it holds, and `rows`, each a list of
+/// cells in column order. A node or an edge is the dict a find returns, a
+/// value is the value as it stands inside a record, and a field the record
+/// does not hold is `None`.
+fn select_response_to_py(py: Python<'_>, response: &SelectResponse) -> PyResult<PyObject> {
+    let columns = PyList::empty_bound(py);
+    for column in &response.columns {
+        columns.append(json_value_to_py(py, &column.to_plain_json())?)?;
+    }
+    let rows = PyList::empty_bound(py);
+    for row in &response.rows {
+        let cells = PyList::empty_bound(py);
+        for cell in row {
+            cells.append(match cell {
+                SelectCell::Node(node) => stored_node_to_py(py, node)?,
+                SelectCell::Edge(edge) => stored_rel_to_py(py, edge)?,
+                SelectCell::Value(value) => json_value_to_py(py, value)?,
+                SelectCell::Null => py.None(),
+            })?;
+        }
+        rows.append(cells)?;
+    }
+    let result = PyDict::new_bound(py);
+    result.set_item("columns", columns)?;
+    result.set_item("rows", rows)?;
+    Ok(result.into())
 }
 
 fn collect_filter_predicates(
