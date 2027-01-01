@@ -215,6 +215,108 @@ impl NodeFindParams {
     }
 }
 
+/// The arguments of `grm_select`: a typed select (ADR 0017), with its filters
+/// written as the filter maps `grm_node_find` takes. It has no query text in
+/// it; see `grm_rs::SelectArguments`, which this mirrors field for field.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectParams {
+    /// The root node model.
+    pub model: String,
+    /// An alias for the root, beside its default name `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Match only the root with this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    /// Filters on the root, keyed by field and operator suffix, as in
+    /// grm_node_find: `name`, `age>=`, `title~`.
+    #[serde(default)]
+    pub filters: BTreeMap<String, Value>,
+    /// The traversal steps, in order. May be empty.
+    #[serde(default)]
+    pub steps: Vec<SelectStepParam>,
+    /// The columns of each row, in order. At least one.
+    pub columns: Vec<SelectColumnParam>,
+    /// How the rows are ordered. Earlier terms decide first.
+    #[serde(default)]
+    pub order: Vec<SelectOrderParam>,
+    /// Drop repeated rows. Off by default: there is one row per matched path.
+    #[serde(default)]
+    pub distinct: bool,
+    /// Return at most this many rows, counted after `offset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// Skip this many rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectStepParam {
+    /// `out`, `in` or `both`.
+    pub dir: String,
+    /// The link to follow. Left out, or `*`, means the one link that joins
+    /// the two models in this direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// The node model at the end of the step.
+    pub model: String,
+    /// An alias for this step's edge, beside `edge<n>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_alias: Option<String>,
+    /// An alias for the node at the end of this step, beside `end<n>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_alias: Option<String>,
+    /// Filters on this step's edge, keyed as `filters` is.
+    #[serde(default)]
+    pub edge_filters: BTreeMap<String, Value>,
+    /// Filters on the node at the end of this step, keyed as `filters` is.
+    #[serde(default)]
+    pub end_filters: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectColumnParam {
+    /// The position: `root`, `edge<n>`, `end<n>`, `edge` or `end` (the last
+    /// step), or an alias.
+    pub var: String,
+    /// The field to return. Left out, the column is the whole node or edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// The column's name in the result. Left out, it is `var` or `var.field`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Either `column`, or `var` and `field`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectOrderParam {
+    /// Order by this column of the result, by its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// Order by a field of this position, returned or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// `asc` (the default) or `desc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+impl SelectParams {
+    /// The typed request these arguments write. Filter values given as
+    /// plain strings are still text; the caller types them from the schema.
+    pub(crate) fn into_select_request(self) -> grm_rs::Result<grm_rs::SelectRequest> {
+        grm_rs::SelectArguments::from_json(serde_json::to_value(self).map_err(json_error)?)?
+            .into_request()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EdgeCreateParams {
     pub model: String,

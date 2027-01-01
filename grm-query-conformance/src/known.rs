@@ -23,7 +23,7 @@ pub struct KnownFailures {
 pub const ENGINE: &str = "engine";
 
 /// Every suite, with the surface it runs against.
-pub const SUITES: [(&str, &str); 34] = [
+pub const SUITES: [(&str, &str); 36] = [
     ("conformance", ENGINE),
     ("select", ENGINE),
     ("select-pages", ENGINE),
@@ -49,9 +49,11 @@ pub const SUITES: [(&str, &str); 34] = [
     ("mcp-local", "mcp-local"),
     ("mcp-local-explain", "mcp-local"),
     ("mcp-local-profile", "mcp-local"),
+    ("mcp-local-select", "mcp-local"),
     ("mcp-grpc", "mcp-grpc"),
     ("mcp-grpc-explain", "mcp-grpc"),
     ("mcp-grpc-profile", "mcp-grpc"),
+    ("mcp-grpc-select", "mcp-grpc"),
     ("python-embedded", "python-embedded"),
     ("python-embedded-explain", "python-embedded"),
     ("python-embedded-profile", "python-embedded"),

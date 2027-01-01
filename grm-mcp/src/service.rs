@@ -15,7 +15,7 @@ use tonic::transport::Channel;
 use crate::schema::{
     DefineEdgeParams, DefineNodeParams, EdgeCreateParams, EdgeDeleteParams, EdgeFindParams,
     EdgeUpdateParams, FieldParam, NodeCreateParams, NodeDeleteParams, NodeFindParams,
-    NodeUpdateParams,
+    NodeUpdateParams, SelectParams,
 };
 
 #[derive(Clone)]
@@ -187,6 +187,7 @@ impl ServiceMcpBackend {
                     "grm_edge_delete",
                     "grm_node_find",
                     "grm_edge_find",
+                    "grm_select",
                     "grm_explain",
                     "grm_profile"
                 ],
@@ -201,7 +202,7 @@ impl ServiceMcpBackend {
                 "Start the gRPC workspace service with a configured local workspace root.",
                 "Start grm-mcp with GRM_BACKEND=grpc, GRM_SERVICE_ENDPOINT, GRM_WORKSPACE_REF, and GRM_SERVICE_WORKSPACE_MODE=create, create-or-open, or open. GRM_SERVICE_WORKSPACE_FORMAT defaults to binary; set it to json only when you need explicit JSON workspace files. GRM_SERVICE_WORKSPACE_FORMAT_VERSION=1 with GRM_SERVICE_WORKSPACE_MODE=create creates a storage format version 1 workspace (default 0). Set GRM_SERVICE_TLS_CA_CERT and GRM_SERVICE_TLS_DOMAIN_NAME to trust a local TLS service. Set GRM_SERVICE_TLS_CLIENT_CERT and GRM_SERVICE_TLS_CLIENT_KEY when the service requires mutual TLS.",
                 "Call grm_schema_list to verify the workspace schema before writing, then read grm://graph/summary for aggregate workspace counts.",
-                "Use grm_batch_write for ordinary create/update batches, grm_batch_destructive with allow_deletes=true for delete-bearing batches, compatibility grm_batch, or the schema/node/edge CRUD tools; MCP sends these through ExecuteWorkspace. grm_node_find also accepts via, end_filters, edge_filters, return, order, limit, and offset for traversal-shaped node or edge results. grm_explain and grm_profile support typed node.find and edge.find commands through ExecuteWorkspace."
+                "Use grm_batch_write for ordinary create/update batches, grm_batch_destructive with allow_deletes=true for delete-bearing batches, compatibility grm_batch, or the schema/node/edge CRUD tools; MCP sends these through ExecuteWorkspace. grm_node_find also accepts via, end_filters, edge_filters, return, order, limit, and offset for traversal-shaped node or edge results. grm_select returns rows of several columns from a traversal, as a typed request. grm_explain and grm_profile support typed node.find and edge.find commands through ExecuteWorkspace."
             ]
         })
     }
@@ -313,6 +314,32 @@ impl ServiceMcpBackend {
             request,
         )?))
         .await
+    }
+
+    /// A select, sent as the typed protobuf request. Filter values given as
+    /// plain strings are typed here from the declared field types, because
+    /// the service accepts typed values only.
+    pub(crate) async fn select(&self, params: SelectParams) -> GrmResult<Value> {
+        let mut request = params.into_select_request()?;
+        if request.has_text_filters()
+            && let Some(schema) = self.schema_for_typing().await
+        {
+            request.type_text_filters(&schema)?;
+        }
+        let request: grm_service_api::SelectRequest = request.try_into()?;
+        let response = self
+            .execute(proto::runtime_request::Request::Select(request.try_into()?))
+            .await?;
+        let Some(proto::runtime_response::Response::Select(rows)) =
+            response.response.and_then(|runtime| runtime.response)
+        else {
+            return Err(GrmError::Backend(
+                "gRPC service returned an unexpected response to a select".into(),
+            ));
+        };
+        let rows = grm_service_api::select_response_from_proto(rows)
+            .map_err(|error| GrmError::Backend(format!("gRPC service error: {error}")))?;
+        Ok(rows.to_plain_json())
     }
 
     pub(crate) async fn edge_create(&self, params: EdgeCreateParams) -> GrmResult<Value> {
@@ -677,9 +704,10 @@ fn runtime_response_value(response: proto::runtime_response::Response) -> GrmRes
         Response::IndexList(_) => Err(GrmError::NotSupported(
             "gRPC MCP mode does not support index responses yet",
         )),
-        // MCP has no select tool and never sends one.
-        Response::Select(_) => Err(GrmError::NotSupported(
-            "gRPC MCP mode does not support select yet",
+        // `select` reads its own response; no other request is answered
+        // with rows.
+        Response::Select(_) => Err(GrmError::Backend(
+            "gRPC service returned select rows to a request that was not a select".into(),
         )),
     }
 }

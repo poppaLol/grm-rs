@@ -3,7 +3,7 @@
     {
       "reason": "string-typed-from-schema",
       "explanation": "A filter value given as a plain string is the text of the value, and the surface types it from the declared type of its field before the request is run (`SelectRequest::type_text_filters` in src/runtime/value_typing.rs). So the string `1` cannot be compared with an `int` field to be refused: it is read as the int 1. Only the strict typed request, in code or over gRPC, can say it.",
-      "suites": ["cli-service-select"],
+      "suites": ["cli-service-select", "mcp-local-select", "mcp-grpc-select"],
       "cases": [
         {"id": "s-3dae648a51", "repro": "select Item via=out:TAGGED as t:Tag as tag edge1.w=1 columns=root.key"},
         {"id": "s-d94f1ad39a", "repro": "select Item root.n=1 via=out:TAGGED as t:Tag as tag columns=root.key"},

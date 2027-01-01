@@ -611,6 +611,7 @@ fn assert_read_only_tool_annotations(tools: &ListToolsResult) {
         "grm_index_list",
         "grm_node_find",
         "grm_edge_find",
+        "grm_select",
         "grm_explain",
         "grm_profile",
     ] {

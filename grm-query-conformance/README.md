@@ -118,8 +118,13 @@ so a case whose point is a string compared with a field of another kind
 cannot be written there; those cases are listed in `not_expressible.json`
 under `string-typed-from-schema`.
 
-**The gateway, MCP and Python do not run select cases yet**, because they
-cannot send a select. That is decided in one place: `SELECT_SURFACES` in
+MCP runs it through `grm_select` as structured arguments, in local mode and
+in gRPC mode: the suites `mcp-local-select` and `mcp-grpc-select` in
+`grm-mcp/tests/conformance_corpus.rs`. A plain string is typed from the
+schema there too, so the same cases are not expressible.
+
+**The gateway and Python do not run select cases yet**, because they cannot
+send a select. That is decided in one place: `SELECT_SURFACES` in
 `src/surface.rs`, the list of surfaces that can. Select cases are in their own
 corpus and their own answers file, which no other surface suite reads, so
 nothing needs a known-failure entry or a not-expressible entry meanwhile. When

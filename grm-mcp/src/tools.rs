@@ -8,7 +8,7 @@ use grm_rs::{
     NodeUpdateRequest, QueryRequest, RuntimeNodeModel, RuntimeRelModel, RuntimeRequest,
     RuntimeResponse, SessionBatchParams, apply_neo4j_batch_saving_schema, apply_session_batch,
     neo4j_edge_create, neo4j_edge_delete, neo4j_edge_find, neo4j_edge_update, neo4j_node_create,
-    neo4j_node_delete, neo4j_node_find, neo4j_node_update,
+    neo4j_node_delete, neo4j_node_find, neo4j_node_update, neo4j_select,
     runtime::{SessionCommand, parse_command_line},
 };
 use rmcp::handler::server::wrapper::Parameters;
@@ -27,8 +27,8 @@ use crate::help::{AGENT_GUIDE, help_index, known_tools, tool_help, tool_help_ind
 use crate::schema::{
     BatchParams, DefineEdgeParams, DefineNodeParams, EdgeCreateParams, EdgeDeleteParams,
     EdgeFindParams, EdgeUpdateParams, ExportParams, FileFormat, FileFormatParams, NodeCreateParams,
-    NodeDeleteParams, NodeFindParams, NodeUpdateParams, PathParams, QueryParams, ToolHelpParams,
-    json_error, to_object, value_map_to_raw,
+    NodeDeleteParams, NodeFindParams, NodeUpdateParams, PathParams, QueryParams, SelectParams,
+    ToolHelpParams, json_error, to_object, value_map_to_raw,
 };
 use crate::server::GrmMcpServer;
 
@@ -538,6 +538,43 @@ impl GrmMcpServer {
                 }
             };
             serde_json::to_value(response).map_err(json_error)
+        })
+        .await
+        .and_then(|value| Ok(Json(to_object(value)?)))
+    }
+
+    #[tool(
+        description = "Select rows of several columns from a traversal, joined by the service: for example each project's name with the minutes on the link that reaches it. Typed arguments only, no query text. A column is a whole node or edge, or one field of it, at a named position: root, edge<n>, end<n>, edge and end (the last step), or an alias. One row per matched path unless distinct is set. Call grm_tool_help for grm_select for the argument shape.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn grm_select(
+        &self,
+        Parameters(params): Parameters<SelectParams>,
+    ) -> Result<Json<JsonObject>, McpError> {
+        if self.is_service() {
+            let value = self
+                .service_backend()
+                .map_err(to_mcp_error)?
+                .select(params)
+                .await
+                .map_err(to_mcp_error)?;
+            return Ok(Json(to_object(value)?));
+        }
+        if self.is_neo4j() {
+            // The Neo4j backend answers that it does not support a select.
+            let request = params.into_select_request().map_err(to_mcp_error)?;
+            let state = self.saved_state().await.map_err(to_mcp_error)?;
+            let client = self.neo4j_client().map_err(to_mcp_error)?;
+            let response = neo4j_select(client, &state, request)
+                .await
+                .map_err(to_mcp_error)?;
+            return Ok(Json(to_object(response.to_plain_json())?));
+        }
+
+        self.with_state_mut(false, async |state| {
+            let mut request = params.into_select_request()?;
+            request.type_text_filters(state.catalog())?;
+            Ok(state.select(request).await?.to_plain_json())
         })
         .await
         .and_then(|value| Ok(Json(to_object(value)?)))
@@ -1157,9 +1194,9 @@ fn missing_edge_schema(model: &str) -> GrmError {
 impl ServerHandler for GrmMcpServer {
     fn get_info(&self) -> ServerInfo {
         let instructions = if self.read_only {
-            "Use this GRM MCP server for read-only inspection. Mutation, raw query, persistence, import/export, and schema-checkpoint tools are disabled at the MCP router before backend execution. Start with grm_schema_list and grm://backend/status, then use structured node/edge find and supported explain/profile tools."
+            "Use this GRM MCP server for read-only inspection. Mutation, raw query, persistence, import/export, and schema-checkpoint tools are disabled at the MCP router before backend execution. Start with grm_schema_list and grm://backend/status, then use structured node/edge find, grm_select for rows of several columns, and supported explain/profile tools."
         } else if self.is_service() {
-            "Use GRM tools against the configured gRPC workspace service. On startup call grm_schema_list, then inspect grm://backend/status and grm://graph/summary. gRPC MCP mode supports schema define/list, grm_batch_write for schema/node/edge creates and updates, grm_batch_destructive for delete-bearing batches with allow_deletes=true, compatibility grm_batch for schema/node/edge create/update/delete, node_create, node_update, node_delete, edge_create, edge_update, edge_delete, traversal-capable node_find for node or edge results, edge_find, grm_explain, and grm_profile through ExecuteWorkspace. The graph summary resource uses one typed workspace Summary request and returns aggregate counts without entity properties. Direct service RPC families, import/export, and free-form query parity are not supported yet."
+            "Use GRM tools against the configured gRPC workspace service. On startup call grm_schema_list, then inspect grm://backend/status and grm://graph/summary. gRPC MCP mode supports schema define/list, grm_batch_write for schema/node/edge creates and updates, grm_batch_destructive for delete-bearing batches with allow_deletes=true, compatibility grm_batch for schema/node/edge create/update/delete, node_create, node_update, node_delete, edge_create, edge_update, edge_delete, traversal-capable node_find for node or edge results, edge_find, grm_select for rows of several columns, grm_explain, and grm_profile through ExecuteWorkspace. The graph summary resource uses one typed workspace Summary request and returns aggregate counts without entity properties. Direct service RPC families, import/export, and free-form query parity are not supported yet."
         } else if self.is_neo4j() {
             "Use GRM tools to inspect session-local runtime schema and write supported schema-aware operations directly to Neo4j. On startup call grm_schema_list, then inspect grm://backend/status and grm://graph/summary; if schema_template_loaded is true, verify the recovered models before writing. If schema_template_persistence_enabled is true and schema_template_loaded is false, this server started with fresh local schema memory. If runtime schema is empty, ask whether to define or reconstruct schema before grm_batch_write writes. Neo4j mode supports schema define/list/checkpoint, grm_batch_write for schema/node/edge creates and updates, grm_batch_destructive for delete-bearing batches with allow_deletes=true, compatibility grm_batch for schema/node/edge create/update/delete, node_create, node_update, node_delete, edge_create, edge_update, edge_delete, simple node/edge find with schema-aware primitive predicates and ordering, and graph summary counts for the current session-local runtime schema."
         } else {

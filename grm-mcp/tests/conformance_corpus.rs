@@ -1,19 +1,24 @@
 //! The query conformance corpus through the MCP server, in local mode and in
 //! gRPC mode: every query is given to `grm_node_find` as structured
 //! arguments, and to `grm_explain` and `grm_profile` as command text, and the
-//! answers are compared with the reference evaluator's. See
+//! answers are compared with the reference evaluator's. The select corpus
+//! is given to `grm_select` as structured arguments. See
 //! `grm-query-conformance`.
 
 use std::collections::BTreeMap;
 
 use grm_query_conformance::compare::judge;
 use grm_query_conformance::corpus::corpus;
-use grm_query_conformance::engine::engine_value;
+use grm_query_conformance::engine::{engine_value, returned_plain_json};
 use grm_query_conformance::evaluator::evaluate;
 use grm_query_conformance::graph::{Field, Graph, reference_graph};
+use grm_query_conformance::select::compare::judge_select;
+use grm_query_conformance::select::corpus::select_corpus;
+use grm_query_conformance::select::evaluator::evaluate_select;
 use grm_query_conformance::service::{ServiceHarness, WORKSPACE};
 use grm_query_conformance::surface::{
-    SurfaceRun, command_line, finish, judge_explain, judge_profile, keys_from_json, mcp_arguments,
+    NotExpressible, SurfaceRun, command_line, finish, judge_explain, judge_profile, keys_from_json,
+    mcp_arguments, select_arguments, select_cases_for_surface, select_retypes_a_string,
 };
 use grm_query_conformance::value::Val;
 use rmcp::ServiceExt;
@@ -93,9 +98,13 @@ fn props(props: &BTreeMap<&'static str, Val>) -> Value {
         .into()
 }
 
+/// The `key` of each record of the reference graph by the id a backend gave
+/// it: nodes, then edges.
+type Keys = (BTreeMap<i64, String>, BTreeMap<i64, String>);
+
 /// Load the reference graph through the MCP tools. A local-mode server has
-/// no other way in.
-async fn load(client: &Client, graph: &Graph) {
+/// no other way in. Returns the keys of what it created, by id.
+async fn load(client: &Client, graph: &Graph) -> Keys {
     let must = |what: String, result: Result<Value, String>| {
         result.unwrap_or_else(|err| panic!("{what}: {err}"))
     };
@@ -124,6 +133,8 @@ async fn load(client: &Client, graph: &Graph) {
         );
     }
     let mut node_ids = BTreeMap::new();
+    let mut node_keys = BTreeMap::new();
+    let mut edge_keys = BTreeMap::new();
     for node in &graph.nodes {
         let arguments = json!({"model": node.model, "props": props(&node.props)});
         let created = must(
@@ -134,6 +145,7 @@ async fn load(client: &Client, graph: &Graph) {
             .as_i64()
             .unwrap_or_else(|| panic!("node {} has no id: {created}", node.key));
         node_ids.insert(node.key, id);
+        node_keys.insert(id, node.key.to_string());
     }
     for edge in &graph.edges {
         let arguments = json!({
@@ -142,11 +154,57 @@ async fn load(client: &Client, graph: &Graph) {
             "to": node_ids[edge.to],
             "props": props(&edge.props),
         });
-        must(
+        let created = must(
             format!("create edge {}", edge.key),
             call(client, "grm_edge_create", &arguments).await,
         );
+        let id = created["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("edge {} has no id: {created}", edge.key));
+        edge_keys.insert(id, edge.key.to_string());
     }
+    (node_keys, edge_keys)
+}
+
+/// Every case of the select corpus through one server's `grm_select`.
+async fn run_select_corpus(
+    client: &Client,
+    graph: &Graph,
+    surface: &str,
+    suite: &'static str,
+    (node_keys, edge_keys): &Keys,
+) -> SurfaceRun {
+    let cases = select_cases_for_surface(graph, surface);
+    assert_eq!(
+        cases.len(),
+        select_corpus(graph).len(),
+        "MCP runs the whole select corpus"
+    );
+    let mut select = SurfaceRun::new(suite);
+    for case in cases {
+        let query = &case.query;
+        let arguments = if select_retypes_a_string(graph, query) {
+            Err(NotExpressible::StringTypedFromSchema)
+        } else {
+            select_arguments(query)
+        };
+        match arguments {
+            Ok(arguments) => {
+                let returned = call(client, "grm_select", &arguments)
+                    .await
+                    .and_then(|result| {
+                        returned_plain_json(graph, query, &result, node_keys, edge_keys)
+                    });
+                select.record(
+                    &case.id,
+                    format!("grm_select {arguments}"),
+                    judge_select(query, &evaluate_select(graph, query), &returned),
+                );
+            }
+            Err(why) => select.not_expressible(&case.id, &case.description, why),
+        }
+    }
+    select
 }
 
 /// Every corpus query through one server. `suites` names the find, explain
@@ -200,15 +258,16 @@ async fn run_corpus(client: &Client, graph: &Graph, suites: [&'static str; 3]) -
 async fn local_mode_mcp_matches_the_reference_evaluator() {
     let graph = reference_graph();
     let client = server(None).await;
-    load(&client, &graph).await;
+    let keys = load(&client, &graph).await;
     let runs = run_corpus(
         &client,
         &graph,
         ["mcp-local", "mcp-local-explain", "mcp-local-profile"],
     )
     .await;
+    let select = run_select_corpus(&client, &graph, "mcp-local", "mcp-local-select", &keys).await;
     client.cancel().await.expect("stop grm-mcp");
-    finish(runs);
+    finish(runs.into_iter().chain([select]));
 }
 
 #[tokio::test]
@@ -222,7 +281,9 @@ async fn grpc_mode_mcp_matches_the_reference_evaluator() {
         ["mcp-grpc", "mcp-grpc-explain", "mcp-grpc-profile"],
     )
     .await;
+    let keys = (service.node_keys.clone(), service.edge_keys.clone());
+    let select = run_select_corpus(&client, &graph, "mcp-grpc", "mcp-grpc-select", &keys).await;
     client.cancel().await.expect("stop grm-mcp");
     service.stop().await;
-    finish(runs);
+    finish(runs.into_iter().chain([select]));
 }

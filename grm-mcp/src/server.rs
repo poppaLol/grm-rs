@@ -273,7 +273,7 @@ impl GrmMcpServer {
         self.is_service().then(|| {
             McpError::internal_error(
                 format!(
-                    "{tool} is not supported in gRPC MCP mode yet; supported tools are grm_schema_list, grm_schema_define_node, grm_schema_define_edge, grm_batch_write for schema/node/edge creates and updates, grm_batch_destructive for delete-bearing batches with allow_deletes=true, compatibility grm_batch for schema/node/edge create/update/delete, grm_node_create, grm_node_update, grm_node_delete, grm_edge_create, grm_edge_update, grm_edge_delete, traversal-capable grm_node_find for node or edge results, simple grm_edge_find, grm_explain, and grm_profile"
+                    "{tool} is not supported in gRPC MCP mode yet; supported tools are grm_schema_list, grm_schema_define_node, grm_schema_define_edge, grm_batch_write for schema/node/edge creates and updates, grm_batch_destructive for delete-bearing batches with allow_deletes=true, compatibility grm_batch for schema/node/edge create/update/delete, grm_node_create, grm_node_update, grm_node_delete, grm_edge_create, grm_edge_update, grm_edge_delete, traversal-capable grm_node_find for node or edge results, simple grm_edge_find, grm_select, grm_explain, and grm_profile"
                 ),
                 None,
             )
