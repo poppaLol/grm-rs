@@ -91,6 +91,17 @@ where.
   finds them by hash. The rows returned and their order are unchanged, and
   so is what makes two rows the same: a node or an edge by id, a value by
   its stored form, null equal to null.
+- **A refused typed value says why.** A tagged value (`{"$grm_type": ...,
+  "value": ...}` from Python, MCP or another structured caller) is checked and
+  never rewritten, and the error for one that is valid but not canonical read
+  only `must be datetime`. It now shows both spellings: `field 't' for model
+  'X' must be a canonical datetime: got "2026-10-08T07:58:00+01:00", expected
+  "2026-10-08T06:58:00Z"`. A value that does not parse gives the parser's
+  reason (`must be decimal: expected canonical finite decimal value, got
+  '7.50'`), and one tagged as another type says so (`must be datetime, got
+  date`). This applies to writes, filters and imports, for all six tagged
+  types; which values are accepted is unchanged. Rust callers can build the
+  same text with `value_kind_requirement`.
 
 ## 0.4.0
 
