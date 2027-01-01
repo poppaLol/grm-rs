@@ -147,7 +147,8 @@ impl SelectQuery {
     }
 
     /// The query on one line, for a person to read. It is the case's
-    /// description. A select has no command text, so this is not a
+    /// description. It is not the command text the CLI accepts
+    /// ([`crate::surface::select_command_line`] writes that), so it is not a
     /// reproduction any surface accepts: the `query` record is.
     pub fn describe(&self) -> String {
         let filters = |prefix: &str, filters: &[Filter]| {

@@ -7,7 +7,7 @@
 //! record to its `key`, an id to the `key` of the record it identifies, a
 //! value to its typed form.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use grm_rs::{
     DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, FieldSpec, FieldValueType,
@@ -365,6 +365,139 @@ pub fn returned_rows(
             .collect(),
         rows,
     })
+}
+
+/// A select's rows as a surface's JSON gives them, in the neutral form.
+///
+/// `columns` are the column names the surface reported and `rows` its rows,
+/// each a list of cells in column order. A cell is what
+/// `grm_rs::SelectResponse::to_plain_json` writes: `null`, a typed value as
+/// it stands inside a record, or for a whole node or edge an object with its
+/// `props`. Which of those a column holds is read from the query, as the id
+/// columns are.
+pub fn returned_json_rows(
+    graph: &Graph,
+    query: &SelectQuery,
+    columns: Vec<String>,
+    rows: &[Vec<Value>],
+    node_keys: &BTreeMap<i64, String>,
+    edge_keys: &BTreeMap<i64, String>,
+) -> Result<Returned, String> {
+    let ids = id_columns(graph, query);
+    let record_key = |cell: &Value| {
+        cell.pointer("/props/key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("a record cell has no key: {cell}"))
+    };
+    let rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    if cell.is_null() {
+                        return Ok(Cell::Null);
+                    }
+                    let whole_record = query
+                        .columns
+                        .get(index)
+                        .is_some_and(|column| column.field.is_none());
+                    if whole_record {
+                        return match cell.get("kind").and_then(Value::as_str) {
+                            Some("node") => record_key(cell).map(Cell::Node),
+                            Some("edge") => record_key(cell).map(Cell::Edge),
+                            _ => Err(format!("{cell} is not a node or an edge")),
+                        };
+                    }
+                    match ids.get(index).copied().flatten() {
+                        None => neutral_value(cell).map(Cell::Value),
+                        Some(kind) => {
+                            let keys = match kind {
+                                IdOf::Node => node_keys,
+                                IdOf::Edge => edge_keys,
+                            };
+                            cell.as_i64()
+                                .and_then(|id| keys.get(&id))
+                                .map(|key| Cell::Id(key.clone()))
+                                .ok_or_else(|| format!("{cell} is not a known id"))
+                        }
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Returned { columns, rows })
+}
+
+/// A select's answer as `grm_rs::SelectResponse::to_plain_json` writes it
+/// (`columns`, each with a `name`, and `rows`), in the neutral form.
+pub fn returned_plain_json(
+    graph: &Graph,
+    query: &SelectQuery,
+    result: &Value,
+    node_keys: &BTreeMap<i64, String>,
+    edge_keys: &BTreeMap<i64, String>,
+) -> Result<Returned, String> {
+    let list = |name: &str| {
+        result
+            .get(name)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("'{name}' is not a list: {result}"))
+    };
+    let columns = list("columns")?
+        .iter()
+        .map(|column| {
+            column
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("a column has no name: {column}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let rows = list("rows")?
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .cloned()
+                .ok_or_else(|| format!("a row is not a list: {row}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    returned_json_rows(graph, query, columns, &rows, node_keys, edge_keys)
+}
+
+/// A select's rows as JSON objects from column name to cell, which is how
+/// the CLI prints them as `jsonl`, in the neutral form. An object has no
+/// column order, so the columns are taken to be the query's when every row
+/// holds exactly those names, and are the names the rows do hold otherwise,
+/// which the judge then reports as the wrong columns.
+pub fn returned_json_objects(
+    graph: &Graph,
+    query: &SelectQuery,
+    objects: &[Value],
+    node_keys: &BTreeMap<i64, String>,
+    edge_keys: &BTreeMap<i64, String>,
+) -> Result<Returned, String> {
+    let names = query
+        .columns
+        .iter()
+        .map(|column| column.output_name())
+        .collect::<Vec<_>>();
+    let mut rows = Vec::with_capacity(objects.len());
+    for object in objects {
+        let object = object
+            .as_object()
+            .ok_or_else(|| format!("a row is not an object: {object}"))?;
+        let held = object.keys().cloned().collect::<BTreeSet<_>>();
+        if held != names.iter().cloned().collect::<BTreeSet<_>>() || held.len() != names.len() {
+            return Ok(Returned {
+                columns: held.into_iter().collect(),
+                rows: Vec::new(),
+            });
+        }
+        rows.push(names.iter().map(|name| object[name].clone()).collect());
+    }
+    returned_json_rows(graph, query, names, &rows, node_keys, edge_keys)
 }
 
 impl Engine {

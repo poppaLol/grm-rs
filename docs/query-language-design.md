@@ -32,6 +32,27 @@ node.find <ModelName> [<node-term> ...]
 edge.find <LinkName> [<edge-term> ...]
 ```
 
+`select` returns rows of several columns and has its own terms:
+
+```text
+select [<alias>=]<RootModel> [<select-term> ...]
+
+<select-term> := [<position>.]<predicate>
+               | via=<out|in|both>:[<alias>=]<LinkName|*>:[<alias>=]<EndModel>
+               | return=[<name>=]<position>[.<field>][,...]
+               | order=<column>|<position>.<field>:asc|desc[,...]
+               | distinct=true|false
+               | id=<int>
+               | limit=<int>
+               | offset=<int>
+               | format=default|table|jsonl
+```
+
+A `<position>` is `root`, `edge<n>`, `end<n>`, `edge` or `end` (the last
+step), or an alias. The text is read into the typed `select` request of ADR
+0017 where it is typed (`grm_rs::runtime::select_surface`); the service takes
+the typed request only.
+
 Node query terms:
 
 ```text

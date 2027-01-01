@@ -5,21 +5,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use grm_rs::runtime::{
-    CliColors, KeyValueArg, RowShape, SessionCommand, TableHeaderKind, binding_id_or_text,
-    ensure_binding_available, parse_command_line, parse_int_id, parse_link_define_args,
-    parse_model_define_args, reject_introspection_format_terms, resolve_binding_or_id,
-    resolve_endpoint_filter_bindings, unknown_link_error, unknown_model_error, write_edge_deleted,
-    write_edge_model_defined, write_edge_row, write_explain_heading, write_found_edges,
-    write_found_edges_table, write_found_nodes, write_found_nodes_table, write_link_list,
-    write_link_show, write_model_list, write_model_show, write_node_deleted,
-    write_node_model_defined, write_node_row, write_plan_steps, write_profile_heading,
-    write_profile_totals, write_table,
+    CliColors, KeyValueArg, RowShape, SelectOutputFormat, SessionCommand, TableHeaderKind,
+    binding_id_or_text, ensure_binding_available, parse_command_line, parse_int_id,
+    parse_link_define_args, parse_model_define_args, reject_introspection_format_terms,
+    resolve_binding_or_id, resolve_endpoint_filter_bindings, unknown_link_error,
+    unknown_model_error, write_edge_deleted, write_edge_model_defined, write_edge_row,
+    write_explain_heading, write_found_edges, write_found_edges_table, write_found_nodes,
+    write_found_nodes_table, write_link_list, write_link_show, write_model_list, write_model_show,
+    write_node_deleted, write_node_model_defined, write_node_row, write_plan_steps,
+    write_profile_heading, write_profile_totals, write_select_rows, write_table,
 };
 use grm_rs::{
     CliSession, EdgeCreateRequest, EdgeDeleteRequest, EdgeFindRequest, EdgeUpdateRequest,
     ExplainRequest, NodeCreateRequest, NodeDeleteRequest, NodeFindModels, NodeFindRequest,
     NodeUpdateRequest, ProfileRequest, QueryRequest, QueryTerm, RuntimeNodeModel, RuntimeRelModel,
-    RuntimeSchemaListResponse, StoredNode, StoredRel, TraversalReturn,
+    RuntimeSchemaListResponse, SelectRequest, StoredNode, StoredRel, TraversalReturn,
 };
 use grm_service_api::{
     DurabilityFormat, GrpcClientTlsOptions, GrpcWorkspaceClient, GrpcWorkspaceClientError,
@@ -931,6 +931,24 @@ impl<'a> ServiceCliSession<'a> {
                     &self.colors,
                 )?;
             }
+            SessionCommand::Select { root, mut terms } => {
+                // The command text becomes the typed request here, with its
+                // filter text typed from the schema. The service is sent the
+                // typed request and no text.
+                let format = SelectOutputFormat::from_terms(&terms)?;
+                for term in terms.iter_mut().filter(|term| term.key == "id") {
+                    term.value = binding_id_or_text(&self.bindings, &term.value);
+                }
+                let mut request = SelectRequest::from_command_terms(&root, terms)?;
+                self.known_model(&request.model).await?;
+                if request.has_text_filters()
+                    && let Some(schema) = self.schema_for_typing().await
+                {
+                    request.type_text_filters(schema)?;
+                }
+                let response = self.client.select(request).await.map_err(service_error)?;
+                write_select_rows(writer, &response, format, &self.colors)?;
+            }
             SessionCommand::SessionExplainNodeFind {
                 model_name,
                 terms,
@@ -1281,7 +1299,7 @@ impl<'a> ServiceCliSession<'a> {
         if verbose {
             writeln!(
                 writer,
-                "Supported traversal subset: node.find via/end/edge filters with return=root|end|edge, plus session.explain/profile for node.find and edge.find. Unsupported in gRPC CLI mode: local session save/load/import/export, transactions, free-form query parity, and session.indexes"
+                "Supported traversal subset: node.find via/end/edge filters with return=root|end|edge, select for rows of columns, plus session.explain/profile for node.find and edge.find. Unsupported in gRPC CLI mode: local session save/load/import/export, transactions, free-form query parity, and session.indexes"
             )?;
         }
         Ok(())
@@ -1365,6 +1383,15 @@ fn write_service_help<W: Write>(writer: &mut W, colors: &CliColors) -> grm_rs::R
         writer,
         "  {} <ModelName> [field=value|field!=value|field>value|field>=value|field<value|field<=value|field~value ...] [via=<out|in|both>:<LinkName|*>:<EndModel> ...] [end.<field>=value ...] [edge.<field>=value ...] [return=root|end|edge] [order=<field>:asc|desc[,<field>:asc|desc ...]] [limit=<n>] [offset=<n>] [format=default|jsonl|table]",
         colors.property_name("node.find")
+    )?;
+    writeln!(
+        writer,
+        "  {} [<alias>=]<RootModel> [via=<out|in|both>:[<alias>=]<LinkName|*>:[<alias>=]<EndModel> ...] [[<position>.]field=value|field!=value|field>value|field>=value|field<value|field<=value|field~value ...] return=[<name>=]<position>[.<field>][,...] [order=<column>|<position>.<field>:asc|desc[,...]] [distinct=true|false] [id=<id|binding>] [limit=<n>] [offset=<n>] [format=default|table|jsonl]",
+        colors.property_name("select")
+    )?;
+    writeln!(
+        writer,
+        "    positions: root, edge<n>, end<n>, edge and end (the last step), or an alias"
     )?;
     writeln!(
         writer,
@@ -1671,6 +1698,11 @@ fn service_status_text(status: &tonic::Status) -> String {
     match status.code() {
         // The message is the engine error as the local session would print it.
         tonic::Code::InvalidArgument if !message.is_empty() => message.to_string(),
+        // A bound on one request's work, such as the paths a select may
+        // match: the message is the engine error too.
+        tonic::Code::ResourceExhausted if message.starts_with("limit exceeded: ") => {
+            message.to_string()
+        }
         // The service sends an unsupported operation as its bare reason.
         tonic::Code::Unimplemented => format!("operation not supported by backend: {message}"),
         code if message.is_empty() => format!("service error ({code:?})"),
@@ -1941,6 +1973,20 @@ mod tests {
         assert_eq!(
             text(tonic::Status::unavailable("")).to_string(),
             "service error (Unavailable)"
+        );
+        // A select over the service's bound on matched paths reads as it
+        // does in a local session.
+        let too_many = grm_rs::GrmError::LimitExceeded("too many paths".into()).to_string();
+        assert_eq!(
+            text(tonic::Status::resource_exhausted(too_many.clone())).to_string(),
+            too_many
+        );
+        assert_eq!(
+            text(tonic::Status::resource_exhausted(
+                "batch operation limit exceeded"
+            ))
+            .to_string(),
+            "service error (ResourceExhausted): batch operation limit exceeded"
         );
     }
 }
