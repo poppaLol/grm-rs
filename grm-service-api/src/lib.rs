@@ -865,11 +865,21 @@ impl GrpcWorkspaceClient {
     /// needs.
     ///
     /// Against a service that predates select the call fails with
-    /// `GrmError::NotSupported`.
+    /// `GrmError::NotSupported`. So does an aggregated select against a
+    /// service that predates aggregation: such a service would answer the
+    /// plain select, and its rows are never returned as the totals that were
+    /// asked for.
     pub async fn select(
         &mut self,
         request: grm_rs::SelectRequest,
     ) -> GrpcWorkspaceClientResult<grm_rs::SelectResponse> {
+        let aggregated =
+            (!request.aggregates.is_empty()).then(|| select::aggregated_column_names(&request));
+        let aggregates_not_supported = || {
+            GrpcWorkspaceClientError::Runtime(grm_rs::GrmError::NotSupported(
+                select::AGGREGATES_UNKNOWN_TO_SERVICE,
+            ))
+        };
         let response = match self
             .execute_service_request(ServiceRequest::Select(request.try_into()?))
             .await
@@ -881,11 +891,21 @@ impl GrpcWorkspaceClient {
                     grm_rs::GrmError::NotSupported(select::SELECT_UNKNOWN_TO_SERVICE),
                 ));
             }
+            Err(GrpcWorkspaceClientError::Status(status))
+                if aggregated.is_some() && select::aggregates_unknown_to_service(&status) =>
+            {
+                return Err(aggregates_not_supported());
+            }
             response => response?,
         };
         let Some(proto::runtime_response::Response::Select(response)) = response.response else {
             return Err(GrpcWorkspaceClientError::UnexpectedResponse("Select"));
         };
+        if let Some(expected) = &aggregated
+            && !select::answers_the_aggregates(&response, expected)
+        {
+            return Err(aggregates_not_supported());
+        }
         select_response_from_proto(response)
     }
 

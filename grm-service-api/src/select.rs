@@ -14,7 +14,8 @@ use super::{
     missing_proto_field, proto, proto_field_value_type_from_runtime, proto_order_direction,
     proto_order_direction_from_service, proto_property_value, proto_stored_edge, proto_stored_node,
     proto_traversal_direction, proto_traversal_direction_from_service,
-    runtime_value_type_from_proto, stored_edge_from_proto, stored_node_from_proto, usize_to_u64,
+    runtime_value_type_from_proto, stored_edge_from_proto, stored_node_from_proto,
+    unknown_proto_enum, usize_to_u64,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +30,10 @@ pub struct SelectRequest {
     pub distinct: bool,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// The aggregates of an aggregated select (ADR 0017, step 2). Empty for
+    /// a plain select. An aggregate names a function, a position and a
+    /// field, so the runtime's own type is the service's shape for it.
+    pub aggregates: Vec<grm_rs::SelectAggregate>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,7 +90,7 @@ impl TryFrom<SelectRequest> for grm_rs::SelectRequest {
             distinct: request.distinct,
             limit: convert_u64_option_to_usize(request.limit, "limit")?,
             offset: convert_u64_option_to_usize(request.offset, "offset")?,
-            aggregates: Vec::new(),
+            aggregates: request.aggregates,
         })
     }
 }
@@ -94,13 +99,6 @@ impl TryFrom<grm_rs::SelectRequest> for SelectRequest {
     type Error = grm_rs::GrmError;
 
     fn try_from(request: grm_rs::SelectRequest) -> grm_rs::Result<Self> {
-        // The protobuf contract has no aggregates yet. Refuse one here, so
-        // it is never sent as the plain select it would be read as.
-        if !request.aggregates.is_empty() {
-            return Err(grm_rs::GrmError::NotSupported(
-                "an aggregated select cannot be sent to a service yet",
-            ));
-        }
         Ok(Self {
             model: request.model,
             alias: request.alias,
@@ -112,6 +110,7 @@ impl TryFrom<grm_rs::SelectRequest> for SelectRequest {
             distinct: request.distinct,
             limit: request.limit.map(usize_to_u64).transpose()?,
             offset: request.offset.map(usize_to_u64).transpose()?,
+            aggregates: request.aggregates,
         })
     }
 }
@@ -209,6 +208,11 @@ impl TryFrom<proto::SelectRequest> for SelectRequest {
             distinct: request.distinct,
             limit: request.limit,
             offset: request.offset,
+            aggregates: request
+                .aggregates
+                .into_iter()
+                .map(aggregate_from_proto)
+                .collect::<grm_rs::Result<_>>()?,
         })
     }
 }
@@ -228,7 +232,59 @@ impl TryFrom<SelectRequest> for proto::SelectRequest {
             distinct: request.distinct,
             limit: request.limit,
             offset: request.offset,
+            aggregates: request
+                .aggregates
+                .into_iter()
+                .map(proto_aggregate)
+                .collect(),
         })
+    }
+}
+
+/// An aggregate as the service received it. A function that is unset, or
+/// that this service does not know, is refused: it is never read as a
+/// function the service does know.
+fn aggregate_from_proto(
+    aggregate: proto::SelectAggregate,
+) -> grm_rs::Result<grm_rs::SelectAggregate> {
+    use grm_rs::SelectAggregateFunction as Function;
+    use proto::SelectAggregateFunction as Proto;
+
+    let function = match Proto::try_from(aggregate.function)
+        .map_err(|_| unknown_proto_enum("SelectAggregateFunction", aggregate.function))?
+    {
+        Proto::Unspecified => return Err(missing_proto_field("SelectAggregate.function")),
+        Proto::Count => Function::Count,
+        Proto::CountDistinct => Function::CountDistinct,
+        Proto::Sum => Function::Sum,
+        Proto::Min => Function::Min,
+        Proto::Max => Function::Max,
+        Proto::Avg => Function::Avg,
+    };
+    Ok(grm_rs::SelectAggregate {
+        function,
+        var: aggregate.var,
+        field: aggregate.field,
+        name: aggregate.name,
+    })
+}
+
+fn proto_aggregate(aggregate: grm_rs::SelectAggregate) -> proto::SelectAggregate {
+    use grm_rs::SelectAggregateFunction as Function;
+    use proto::SelectAggregateFunction as Proto;
+
+    proto::SelectAggregate {
+        function: match aggregate.function {
+            Function::Count => Proto::Count,
+            Function::CountDistinct => Proto::CountDistinct,
+            Function::Sum => Proto::Sum,
+            Function::Min => Proto::Min,
+            Function::Max => Proto::Max,
+            Function::Avg => Proto::Avg,
+        } as i32,
+        var: aggregate.var,
+        field: aggregate.field,
+        name: aggregate.name,
     }
 }
 
@@ -479,6 +535,57 @@ pub(super) fn select_unknown_to_service(status: &tonic::Status) -> bool {
 pub(super) const SELECT_UNKNOWN_TO_SERVICE: &str = "this service does not support select: it predates the typed select request and must be \
      upgraded";
 
+/// What the columns of an aggregated select must be called, in order: the
+/// grouping columns, then the aggregates.
+pub(super) fn aggregated_column_names(request: &grm_rs::SelectRequest) -> Vec<String> {
+    request
+        .columns
+        .iter()
+        .map(grm_rs::SelectColumn::output_name)
+        .chain(
+            request
+                .aggregates
+                .iter()
+                .map(grm_rs::SelectAggregate::output_name),
+        )
+        .collect()
+}
+
+/// Whether `response` answers an aggregated select whose columns must be
+/// `expected`.
+///
+/// A service that predates aggregation does not read the request's
+/// aggregates and answers the plain select: one row per matched path, with a
+/// column for each grouping column and none for an aggregate. Those rows are
+/// not the answer to what was asked, so [`select`] refuses them. An answer
+/// with exactly the columns asked for can only come from a service that read
+/// the aggregates, since an aggregate always adds a column.
+///
+/// [`select`]: super::GrpcWorkspaceClient::select
+pub(super) fn answers_the_aggregates(
+    response: &proto::SelectResponse,
+    expected: &[String],
+) -> bool {
+    response.columns.len() == expected.len()
+        && response
+            .columns
+            .iter()
+            .zip(expected)
+            .all(|(column, name)| &column.name == name)
+}
+
+/// What a service that predates aggregation answers to an aggregated select
+/// with no grouping columns: to it, a select with no columns at all.
+pub(super) fn aggregates_unknown_to_service(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::InvalidArgument
+        && status
+            .message()
+            .contains("a select needs at least one column")
+}
+
+pub(super) const AGGREGATES_UNKNOWN_TO_SERVICE: &str =
+    "this service does not support aggregation in a select: it predates it and must be upgraded";
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -524,6 +631,11 @@ mod tests {
             distinct: true,
             limit: None,
             offset: None,
+            // Aggregates name positions and fields too, never models.
+            aggregates: vec![
+                grm_rs::SelectAggregate::sum("edge1", "minutes").named("Hidden"),
+                grm_rs::SelectAggregate::count_rows(),
+            ],
         }
     }
 
@@ -614,6 +726,221 @@ mod tests {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn aggregates_add_nothing_to_what_a_select_must_be_allowed() {
+        let aggregated = select("User", vec![step(Some("Authored"), "Post")]);
+        assert!(!aggregated.aggregates.is_empty());
+        let plain = SelectRequest {
+            aggregates: vec![],
+            ..aggregated.clone()
+        };
+        assert_eq!(
+            security_operations(&ServiceRequest::Select(aggregated.clone()), "w"),
+            security_operations(&ServiceRequest::Select(plain.clone()), "w")
+        );
+        assert_eq!(
+            validate_secured_operation_scope(&ServiceRequest::Select(aggregated)),
+            validate_secured_operation_scope(&ServiceRequest::Select(plain))
+        );
+    }
+
+    #[test]
+    fn aggregates_cross_the_protobuf_contract_unchanged() {
+        use grm_rs::SelectAggregateFunction as Function;
+
+        let aggregates = vec![
+            grm_rs::SelectAggregate::count_rows(),
+            grm_rs::SelectAggregate::count("w", "minutes").named("held"),
+            grm_rs::SelectAggregate::count_distinct_records("p"),
+            grm_rs::SelectAggregate::sum("w", "minutes"),
+            grm_rs::SelectAggregate::min("w", "minutes"),
+            grm_rs::SelectAggregate::max("w", "minutes"),
+            grm_rs::SelectAggregate::avg("w", "minutes").named(""),
+        ];
+        // Every function is there, so a new one cannot be left unmapped.
+        for function in [
+            Function::Count,
+            Function::CountDistinct,
+            Function::Sum,
+            Function::Min,
+            Function::Max,
+            Function::Avg,
+        ] {
+            assert!(aggregates.iter().any(|one| one.function == function));
+        }
+        let request = SelectRequest {
+            aggregates: aggregates.clone(),
+            ..select("User", vec![])
+        };
+        let wire = proto::SelectRequest::try_from(request.clone()).unwrap();
+        assert_eq!(wire.aggregates.len(), aggregates.len());
+        assert_eq!(wire.aggregates[0].var, None);
+        assert_eq!(
+            wire.aggregates[2].function,
+            proto::SelectAggregateFunction::CountDistinct as i32
+        );
+        let back = SelectRequest::try_from(wire).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(
+            grm_rs::SelectRequest::try_from(back).unwrap().aggregates,
+            aggregates
+        );
+
+        // A request from a client that predates aggregates has none.
+        let old = proto::SelectRequest {
+            model: "User".into(),
+            columns: vec![proto::SelectColumn {
+                var: "root".into(),
+                field: None,
+                name: None,
+            }],
+            ..Default::default()
+        };
+        assert!(SelectRequest::try_from(old).unwrap().aggregates.is_empty());
+    }
+
+    #[test]
+    fn an_aggregate_with_no_function_or_an_unknown_one_is_refused() {
+        let with_function = |function: i32| proto::SelectRequest {
+            model: "User".into(),
+            aggregates: vec![proto::SelectAggregate {
+                function,
+                var: None,
+                field: None,
+                name: None,
+            }],
+            ..Default::default()
+        };
+        // Unset is zero on the wire. It is not read as a count.
+        let unset = SelectRequest::try_from(with_function(0)).unwrap_err();
+        assert_eq!(
+            unset.to_string(),
+            missing_proto_field("SelectAggregate.function").to_string()
+        );
+        // A function a newer client knows and this service does not.
+        let unknown = SelectRequest::try_from(with_function(99)).unwrap_err();
+        assert!(
+            unknown
+                .to_string()
+                .contains("unknown SelectAggregateFunction enum value 99"),
+            "{unknown}"
+        );
+        assert!(SelectRequest::try_from(with_function(1)).is_ok());
+    }
+
+    #[test]
+    fn the_answer_of_a_service_without_aggregates_is_recognised() {
+        let column = |name: &str| proto::SelectColumnInfo {
+            name: name.into(),
+            kind: Some(proto::select_column_info::Kind::ValueType(
+                proto::FieldValueType::Int as i32,
+            )),
+        };
+        let response = |names: &[&str]| proto::SelectResponse {
+            columns: names.iter().map(|name| column(name)).collect(),
+            rows: vec![],
+        };
+        let request = grm_rs::SelectRequest {
+            model: "WorkSession".into(),
+            columns: vec![grm_rs::SelectColumn::field("end", "name")],
+            aggregates: vec![
+                grm_rs::SelectAggregate::sum("edge", "minutes").named("minutes"),
+                grm_rs::SelectAggregate::count_rows(),
+            ],
+            ..Default::default()
+        };
+        let expected = aggregated_column_names(&request);
+        assert_eq!(expected, ["end.name", "minutes", "count(*)"]);
+
+        // What a service that read the aggregates answers.
+        assert!(answers_the_aggregates(
+            &response(&["end.name", "minutes", "count(*)"]),
+            &expected
+        ));
+        // What a service that did not read them answers: the plain select.
+        assert!(!answers_the_aggregates(&response(&["end.name"]), &expected));
+        // Anything else is not the answer either.
+        assert!(!answers_the_aggregates(
+            &response(&["end.name", "count(*)", "minutes"]),
+            &expected
+        ));
+        assert!(!answers_the_aggregates(&response(&[]), &expected));
+
+        // With no grouping columns the older service sees a select with no
+        // columns, and refuses it.
+        assert!(aggregates_unknown_to_service(
+            &tonic::Status::invalid_argument("a select needs at least one column")
+        ));
+        assert!(!aggregates_unknown_to_service(
+            &tonic::Status::invalid_argument("unknown field 'nope' for model 'Post'")
+        ));
+        assert!(!aggregates_unknown_to_service(
+            &tonic::Status::permission_denied("a select needs at least one column")
+        ));
+    }
+
+    /// `SelectRequest` as a service built before aggregation declares it:
+    /// fields 1 to 10, and no field 11.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct SelectRequestBeforeAggregates {
+        #[prost(string, tag = "1")]
+        model: String,
+        #[prost(message, repeated, tag = "6")]
+        columns: Vec<proto::SelectColumn>,
+        #[prost(uint64, optional, tag = "9")]
+        limit: Option<u64>,
+    }
+
+    #[test]
+    fn a_service_without_aggregates_reads_the_plain_select_and_the_client_can_tell() {
+        use prost::Message;
+
+        let request = grm_rs::SelectRequest {
+            model: "WorkSession".into(),
+            columns: vec![grm_rs::SelectColumn::field("root", "label")],
+            aggregates: vec![grm_rs::SelectAggregate::count_rows()],
+            limit: Some(3),
+            ..Default::default()
+        };
+        let expected = aggregated_column_names(&request);
+        let sent = proto::SelectRequest::try_from(SelectRequest::try_from(request).unwrap())
+            .unwrap()
+            .encode_to_vec();
+
+        // The older service decodes what it knows and does not see the rest.
+        let read = SelectRequestBeforeAggregates::decode(sent.as_slice()).unwrap();
+        assert_eq!(read.model, "WorkSession");
+        assert_eq!(read.columns.len(), 1);
+        assert_eq!(read.limit, Some(3));
+
+        // So it answers with the columns it read, which are not the columns
+        // of the aggregated select, and the client refuses the answer.
+        let answer = proto::SelectResponse {
+            columns: read
+                .columns
+                .iter()
+                .map(|column| proto::SelectColumnInfo {
+                    name: format!("{}.{}", column.var, column.field.as_deref().unwrap()),
+                    kind: None,
+                })
+                .collect(),
+            rows: vec![],
+        };
+        assert!(!answers_the_aggregates(&answer, &expected));
+
+        // A client built before aggregation sends no field 11, and this
+        // service reads its request as the plain select it is.
+        let old_request = SelectRequestBeforeAggregates {
+            model: "WorkSession".into(),
+            columns: read.columns,
+            limit: None,
+        }
+        .encode_to_vec();
+        let read = proto::SelectRequest::decode(old_request.as_slice()).unwrap();
+        assert!(read.aggregates.is_empty());
+        assert_eq!(read.columns.len(), 1);
     }
 
     #[test]

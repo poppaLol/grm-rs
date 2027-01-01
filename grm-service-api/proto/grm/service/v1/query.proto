@@ -147,6 +147,50 @@ message SelectRequest {
   // Return at most this many rows, counted after `offset`.
   optional uint64 limit = 9;
   optional uint64 offset = 10;
+  // The aggregates of each row (ADR 0017, step 2). Empty: a plain select of
+  // one row per matched path. With at least one, the matched paths are
+  // grouped by `columns`, which may then be empty, and each row is the cells
+  // of `columns` followed by one value per aggregate. `limit` and `offset`
+  // then count groups. They never reduce the paths read, which stay bounded
+  // by the service's limit on the paths one select may match.
+  //
+  // A service older than this field does not read it and would answer the
+  // plain select. Its answer has a column for each of `columns` and none for
+  // an aggregate, so a client can tell, and must refuse it.
+  repeated SelectAggregate aggregates = 11;
+}
+
+// One aggregate: a function over the matched paths of a group. It is data,
+// like the rest of a select: a function from a closed list and the names of
+// a position and a field.
+message SelectAggregate {
+  SelectAggregateFunction function = 1;
+  // The position the function reads, by default name or alias. Unset is
+  // allowed only for a count, which then counts the matched paths.
+  optional string var = 2;
+  // The field the function reads. Unset means the whole node or edge, which
+  // only a count and a count of different values accept.
+  optional string field = 3;
+  // The column's name in the result. Unset: what was written, such as
+  // `count(*)`, `count(distinct p.name)` or `sum(w.minutes)`.
+  optional string name = 4;
+}
+
+// What an aggregate computes. Zero is not a function: an aggregate whose
+// function is unset, or is one this service does not know, is refused and
+// never read as another function.
+enum SelectAggregateFunction {
+  SELECT_AGGREGATE_FUNCTION_UNSPECIFIED = 0;
+  // How many matched paths, or how many of them hold the value.
+  SELECT_AGGREGATE_FUNCTION_COUNT = 1;
+  // How many different values.
+  SELECT_AGGREGATE_FUNCTION_COUNT_DISTINCT = 2;
+  // The total of an int, float, decimal or duration field, in that type.
+  SELECT_AGGREGATE_FUNCTION_SUM = 3;
+  SELECT_AGGREGATE_FUNCTION_MIN = 4;
+  SELECT_AGGREGATE_FUNCTION_MAX = 5;
+  // The mean of an int or float field, as a float.
+  SELECT_AGGREGATE_FUNCTION_AVG = 6;
 }
 
 // One step of a select: follow an edge to a node. Fields 1 to 3 are those of
