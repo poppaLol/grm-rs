@@ -19,6 +19,7 @@ use crate::engine::engine_value;
 use crate::evaluator::Outcome;
 use crate::graph::Graph;
 use crate::query::{Filter, Op, Query, Ret};
+use crate::select::aggregate_corpus::aggregate_corpus;
 use crate::select::corpus::{SelectCase, select_corpus};
 use crate::select::query::{Column, OrderBy, SelectQuery};
 use crate::value::{Kind, Val};
@@ -65,6 +66,31 @@ pub fn select_on_surface(surface: &str) -> bool {
 pub fn select_cases_for_surface(graph: &Graph, surface: &str) -> Vec<SelectCase> {
     if select_on_surface(surface) {
         select_corpus(graph)
+    } else {
+        Vec::new()
+    }
+}
+
+/// AGGREGATED SELECTS ON THE OTHER SURFACES: THE ONE LIST.
+///
+/// The surfaces that can send a select with aggregates (ADR 0017 step 2).
+/// It is a list of its own because a surface may be able to send a plain
+/// select before it can send an aggregate. The gRPC workspace service takes
+/// both. A surface listed here must also be in [`SELECT_SURFACES`].
+///
+/// When a surface gains aggregates, add it here and have its suite run
+/// [`aggregate_cases_for_surface`]. Aggregated selects live in their own
+/// corpus ([`crate::select::aggregate_corpus::aggregate_corpus`]) and their
+/// own answers file (`expected/select_aggregate_answers.json`), so a surface
+/// that is not listed needs no known-failure or not-expressible entries.
+pub const AGGREGATE_SURFACES: [&str; 1] = ["grpc-service"];
+
+/// The aggregated select cases a suite of `surface` runs: the whole
+/// aggregate corpus when the surface is in [`AGGREGATE_SURFACES`], none
+/// otherwise.
+pub fn aggregate_cases_for_surface(graph: &Graph, surface: &str) -> Vec<SelectCase> {
+    if select_on_surface(surface) && AGGREGATE_SURFACES.contains(&surface) {
+        aggregate_corpus(graph)
     } else {
         Vec::new()
     }

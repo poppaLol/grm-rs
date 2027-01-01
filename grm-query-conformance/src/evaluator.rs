@@ -430,7 +430,7 @@ fn instant(text: &str) -> Option<i128> {
 }
 
 /// A duration such as `-PT1.5S` as nanoseconds.
-fn duration_nanos(text: &str) -> Option<i128> {
+pub(crate) fn duration_nanos(text: &str) -> Option<i128> {
     let negative = text.starts_with('-');
     let seconds = text
         .trim_start_matches('-')

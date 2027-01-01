@@ -12,16 +12,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use grm_rs::{
     DefineEdgeRequest, DefineNodeRequest, EdgeCreateRequest, FieldSpec, FieldValueType,
     NodeCreateRequest, NodeFindRequest, OrderDirection, OrderSpec, PredicateOp, PrimitiveKind,
-    ProfileRequest, PropertyPredicate, QueryRequest, SelectCell, SelectColumn, SelectOrderBy,
-    SelectRequest, SelectResponse, SessionFindResult, SessionState, TraversalDirection,
-    TraversalReturn, TraversalStepRequest, typed_json_object,
+    ProfileRequest, PropertyPredicate, QueryRequest, SelectAggregate, SelectAggregateFunction,
+    SelectCell, SelectColumn, SelectOrderBy, SelectRequest, SelectResponse, SessionFindResult,
+    SessionState, TraversalDirection, TraversalReturn, TraversalStepRequest, typed_json_object,
 };
 use serde_json::Value;
 
 use crate::graph::{Field, Graph, KEY};
 use crate::query::{Dir, Filter, Op, Query, Ret};
 use crate::select::compare::Returned;
-use crate::select::query::{Cell, OrderBy, SelectQuery};
+use crate::select::query::{AggregateFn, Cell, OrderBy, SelectQuery};
 use crate::value::{Kind, Val};
 
 /// One returned row. `from` and `to` are the endpoint keys of an edge row.
@@ -200,7 +200,23 @@ pub fn select_request(query: &SelectQuery) -> SelectRequest {
         distinct: query.distinct,
         limit: query.limit,
         offset: query.offset,
-        aggregates: Vec::new(),
+        aggregates: query
+            .aggregates
+            .iter()
+            .map(|aggregate| SelectAggregate {
+                function: match aggregate.function {
+                    AggregateFn::Count => SelectAggregateFunction::Count,
+                    AggregateFn::CountDistinct => SelectAggregateFunction::CountDistinct,
+                    AggregateFn::Sum => SelectAggregateFunction::Sum,
+                    AggregateFn::Min => SelectAggregateFunction::Min,
+                    AggregateFn::Max => SelectAggregateFunction::Max,
+                    AggregateFn::Avg => SelectAggregateFunction::Avg,
+                },
+                var: aggregate.var.clone(),
+                field: aggregate.field.clone(),
+                name: aggregate.name.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -282,12 +298,25 @@ fn id_columns(graph: &Graph, query: &SelectQuery) -> Vec<Option<IdOf>> {
         current = step.end.clone();
     }
 
-    query
+    // The cells that hold ids: a column over an id, and the least or the
+    // greatest id of a group. A count of ids is a plain number.
+    let columns = query
         .columns
         .iter()
-        .map(|column| {
-            let field = column.field.as_deref()?;
-            let (_, is_edge, model) = names.iter().find(|(name, _, _)| *name == column.var)?;
+        .map(|column| (Some(column.var.as_str()), column.field.as_deref()));
+    let aggregates = query.aggregates.iter().map(|aggregate| {
+        if matches!(aggregate.function, AggregateFn::Min | AggregateFn::Max) {
+            (aggregate.var.as_deref(), aggregate.field.as_deref())
+        } else {
+            (None, None)
+        }
+    });
+    columns
+        .chain(aggregates)
+        .map(|(var, field)| {
+            let field = field?;
+            let var = var?;
+            let (_, is_edge, model) = names.iter().find(|(name, _, _)| name == var)?;
             let (declared, id_field) = if *is_edge {
                 let model = graph.edge_model(model)?;
                 (&model.fields, model.id_field)

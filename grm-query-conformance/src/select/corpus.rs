@@ -54,13 +54,13 @@ pub fn steps_of(shape: &Shape) -> Vec<SelectStep> {
 /// directions over `LINKS`. It runs in the families that are about row
 /// counts, and is left out of the two that sweep fields and filters, where
 /// it would add bulk to the answers file and nothing else.
-fn is_bulky(shape: &Shape) -> bool {
+pub(super) fn is_bulky(shape: &Shape) -> bool {
     shape.via.len() == 3 && shape.via.iter().all(|step| step.dir == Dir::Both)
 }
 
 /// The model at each position of a shape: the root, then each step's link
 /// and end model. The one wildcard step resolves to `OWNS`.
-fn position_models(shape: &Shape) -> Vec<String> {
+pub(super) fn position_models(shape: &Shape) -> Vec<String> {
     let mut models = vec![shape.root.to_string()];
     for step in &shape.via {
         models.push(step.link.clone().unwrap_or_else(|| "OWNS".to_string()));
@@ -71,7 +71,7 @@ fn position_models(shape: &Shape) -> Vec<String> {
 
 /// The default name of each position of a chain of `steps` steps: `root`,
 /// then `edge<n>` and `end<n>`.
-fn position_names(steps: usize) -> Vec<String> {
+pub(super) fn position_names(steps: usize) -> Vec<String> {
     let mut names = vec!["root".to_string()];
     for step in 1..=steps {
         names.push(format!("edge{step}"));
@@ -90,7 +90,7 @@ fn optional_fields(graph: &Graph, model: &str) -> Vec<&'static str> {
 }
 
 /// A field of the model with few distinct values, and some missing.
-fn duplicate_field(model: &str) -> &'static str {
+pub(super) fn duplicate_field(model: &str) -> &'static str {
     match model {
         "Item" => "grp",
         "Tag" => "weight",
@@ -111,7 +111,7 @@ fn total_order(names: &[String]) -> Vec<SelectOrder> {
         .collect()
 }
 
-fn page(query: &mut SelectQuery, counter: usize) {
+pub(super) fn page(query: &mut SelectQuery, counter: usize) {
     (query.limit, query.offset) = match counter % 6 {
         0 => (None, None),
         1 => (Some(2), None),
@@ -122,7 +122,7 @@ fn page(query: &mut SelectQuery, counter: usize) {
     };
 }
 
-fn pick(filters: &[Filter], counter: usize) -> Vec<Filter> {
+pub(super) fn pick(filters: &[Filter], counter: usize) -> Vec<Filter> {
     // Contains on a non-string field is undecided, and `catalogue` writes it
     // only for strings and for `key`, which is a string.
     if filters.is_empty() {
